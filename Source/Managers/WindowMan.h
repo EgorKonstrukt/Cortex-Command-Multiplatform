@@ -105,13 +105,21 @@ namespace RTE {
 		/// @param enable Whether to enable VSync.
 		void SetVSyncEnabled(bool enable);
 
-		/// Gets whether the final screen upscale uses smooth (bilinear) filtering instead of nearest-neighbor.
-		/// @return Whether smooth screen scaling is enabled.
-		bool GetSmoothScreenScaling() const { return m_SmoothScreenScaling; }
+		/// How the final screen buffer is scaled to the window.
+		enum ScreenScalingFilter {
+			Nearest = 0, //!< Crisp pixels, current default.
+			Bilinear, //!< Smooth but blurry everywhere.
+			SharpBilinear, //!< Smooth only at texel edges, keeps texel centers sharp.
+			ScreenScalingFilterCount
+		};
 
-		/// Sets whether the final screen upscale uses smooth (bilinear) filtering instead of nearest-neighbor.
-		/// @param enable Whether to use smooth scaling.
-		void SetSmoothScreenScaling(bool enable);
+		/// Gets the filter used for the final screen upscale.
+		/// @return The active screen scaling filter.
+		int GetScreenScalingFilter() const { return m_ScreenScalingFilter; }
+
+		/// Sets the filter used for the final screen upscale and applies it immediately.
+		/// @param filter One of ScreenScalingFilter.
+		void SetScreenScalingFilter(int filter);
 
 		/// Gets whether the game window is currently in fullscreen.
 		/// @return Whether the game window is currently in fullscreen.
@@ -219,6 +227,7 @@ namespace RTE {
 		GLuint m_ScreenVBO; //!< Vertex Buffer Object for the screen quad.
 
 		std::unique_ptr<Shader> m_ScreenBlitShader; //!< Blit shader to combine the menu layer and post process layers and show them on screen.
+		std::unique_ptr<Shader> m_ScreenUpscaleShader; //!< Shader used for the sharp-bilinear upscale of the screen buffer to the window.
 
 		bool m_AnyWindowHasFocus; //!< Whether any game window has focus.
 		bool m_ResolutionChanged; //!< Whether the resolution was changed through the settings.
@@ -245,7 +254,7 @@ namespace RTE {
 		bool m_Fullscreen; //!< Whether the game window is currently in fullscreen.
 
 		bool m_EnableVSync; //!< Whether vertical synchronization is enabled.
-		bool m_SmoothScreenScaling; //!< Whether the final screen upscale uses bilinear filtering instead of nearest-neighbor.
+		int m_ScreenScalingFilter; //!< Filter used when the screen buffer is scaled to the window, one of ScreenScalingFilter.
 		bool m_UseMultiDisplays; //!< Whether the multi-display arrangement should be ignored and only the display the main window is currently positioned at should be used for fullscreen.
 		bool m_LaunchMinimised; //!< Whether the game window starts out minimised, so that launching the game doesn't take input focus or cover other windows.
 

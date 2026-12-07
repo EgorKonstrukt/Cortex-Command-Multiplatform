@@ -121,7 +121,7 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("ResolutionY", { reader >> g_WindowMan.m_ResY; });
 	MatchProperty("ResolutionMultiplier", { reader >> g_WindowMan.m_ResMultiplier; });
 	MatchProperty("EnableVSync", { reader >> g_WindowMan.m_EnableVSync; });
-	MatchProperty("SmoothScreenScaling", { reader >> g_WindowMan.m_SmoothScreenScaling; });
+	MatchProperty("ScreenScalingFilter", { reader >> g_WindowMan.m_ScreenScalingFilter; });
 	MatchProperty("Fullscreen", { reader >> g_WindowMan.m_Fullscreen; });
 	MatchProperty("UseMultiDisplays", { reader >> g_WindowMan.m_UseMultiDisplays; });
 	MatchProperty("LaunchMinimised", { reader >> g_WindowMan.m_LaunchMinimised; });
@@ -237,7 +237,7 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("ResolutionMultiplier", g_WindowMan.m_ResMultiplier);
 	writer.NewPropertyWithValue("Fullscreen", g_WindowMan.m_Fullscreen);
 	writer.NewPropertyWithValue("EnableVSync", g_WindowMan.m_EnableVSync);
-	writer.NewPropertyWithValue("SmoothScreenScaling", g_WindowMan.m_SmoothScreenScaling);
+	writer.NewPropertyWithValue("ScreenScalingFilter", g_WindowMan.m_ScreenScalingFilter);
 	writer.NewPropertyWithValue("UseMultiDisplays", g_WindowMan.m_UseMultiDisplays);
 	writer.NewPropertyWithValue("LaunchMinimised", g_WindowMan.m_LaunchMinimised);
 	writer.NewPropertyWithValue("TwoPlayerSplitscreenVertSplit", g_FrameMan.m_TwoPlayerVSplit);

@@ -73,7 +73,7 @@ void WindowMan::Clear() {
 	m_ResMultiplier = 1;
 	m_Fullscreen = false;
 	m_EnableVSync = true;
-	m_SmoothScreenScaling = false;
+	m_ScreenScalingFilter = ScreenScalingFilter::Nearest;
 	m_UseMultiDisplays = false;
 	m_LaunchMinimised = false;
 }
@@ -147,6 +147,7 @@ void WindowMan::Initialize() {
 
 	CreateBackBufferTexture();
 	m_ScreenBlitShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenBlit.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenBlit.frag"));
+	m_ScreenUpscaleShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenUpscale.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenUpscale.frag"));
 
 	// SDL is kinda dumb about the taskbar icon so we need to poll after creating the window for it to show up, otherwise there's no icon till it starts polling in the main menu loop.
 	SDL_PollEvent(nullptr);
@@ -262,8 +263,9 @@ void WindowMan::CreateBackBufferTexture() {
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_ResX, m_ResY), FloatRect(0, 0, m_ResX, m_ResY));
 
 	// The screen buffer is stretched to the window size, so its filter decides whether the upscale is smooth or blocky.
+	// Sharp bilinear does its own edge smoothing in the shader, but still needs hardware bilinear for the ramp.
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
-	const GLint screenFilter = m_SmoothScreenScaling ? GL_LINEAR : GL_NEAREST;
+	const GLint screenFilter = (m_ScreenScalingFilter == ScreenScalingFilter::Nearest) ? GL_NEAREST : GL_LINEAR;
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
 
@@ -285,11 +287,11 @@ int WindowMan::GetWindowResY() {
 	return h;
 }
 
-void WindowMan::SetSmoothScreenScaling(bool enable) {
-	m_SmoothScreenScaling = enable;
+void WindowMan::SetScreenScalingFilter(int filter) {
+	m_ScreenScalingFilter = std::clamp(filter, 0, static_cast<int>(ScreenScalingFilter::ScreenScalingFilterCount) - 1);
 	if (m_ScreenBuffer) {
 		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
-		const GLint screenFilter = enable ? GL_LINEAR : GL_NEAREST;
+		const GLint screenFilter = (m_ScreenScalingFilter == ScreenScalingFilter::Nearest) ? GL_NEAREST : GL_LINEAR;
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
 	}
@@ -812,8 +814,17 @@ void WindowMan::UploadFrame() {
 		rlMatrixMode(RL_MODELVIEW);
 		rlLoadIdentity();
 		GL_CHECK(glViewport(m_PrimaryWindowViewport->x, m_PrimaryWindowViewport->y, m_PrimaryWindowViewport->w, m_PrimaryWindowViewport->h));
+		const bool sharpUpscale = m_ScreenScalingFilter == ScreenScalingFilter::SharpBilinear;
+		if (sharpUpscale) {
+			m_ScreenUpscaleShader->Begin();
+			m_ScreenUpscaleShader->SetVector2f("rteTextureSize", glm::vec2(static_cast<float>(m_ResX), static_cast<float>(m_ResY)));
+			m_ScreenUpscaleShader->SetVector2f("rteOutputSize", glm::vec2(static_cast<float>(m_PrimaryWindowViewport->w), static_cast<float>(m_PrimaryWindowViewport->h)));
+		}
 		DrawTextureRec(m_ScreenBuffer->GetColorTexture(), {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(-m_ResY)}, {0.0f, 0.0f}, {255, 255, 255, 255});
 		rlDrawRenderBatchActive();
+		if (sharpUpscale) {
+			m_ScreenUpscaleShader->End();
+		}
 	} else {
 		for (size_t i = 0; i < m_MultiDisplayWindows.size(); ++i) {
 			SDL_GL_MakeCurrent(m_MultiDisplayWindows.at(i).get(), m_GLContext.get());
