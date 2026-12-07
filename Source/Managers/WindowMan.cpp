@@ -73,6 +73,7 @@ void WindowMan::Clear() {
 	m_ResMultiplier = 1;
 	m_Fullscreen = false;
 	m_EnableVSync = true;
+	m_SmoothScreenScaling = false;
 	m_UseMultiDisplays = false;
 	m_LaunchMinimised = false;
 }
@@ -259,6 +260,13 @@ void WindowMan::InitializeOpenGL() {
 
 void WindowMan::CreateBackBufferTexture() {
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_ResX, m_ResY), FloatRect(0, 0, m_ResX, m_ResY));
+
+	// The screen buffer is stretched to the window size, so its filter decides whether the upscale is smooth or blocky.
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
+	const GLint screenFilter = m_SmoothScreenScaling ? GL_LINEAR : GL_NEAREST;
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
+
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_BackBuffer32Texture));
 	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_ResX, m_ResY, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
@@ -275,6 +283,16 @@ int WindowMan::GetWindowResY() {
 	int w, h;
 	SDL_GetWindowSizeInPixels(m_PrimaryWindow.get(), &w, &h);
 	return h;
+}
+
+void WindowMan::SetSmoothScreenScaling(bool enable) {
+	m_SmoothScreenScaling = enable;
+	if (m_ScreenBuffer) {
+		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
+		const GLint screenFilter = enable ? GL_LINEAR : GL_NEAREST;
+		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
+		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
+	}
 }
 
 void WindowMan::SetVSyncEnabled(bool enable) {

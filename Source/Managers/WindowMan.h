@@ -105,6 +105,14 @@ namespace RTE {
 		/// @param enable Whether to enable VSync.
 		void SetVSyncEnabled(bool enable);
 
+		/// Gets whether the final screen upscale uses smooth (bilinear) filtering instead of nearest-neighbor.
+		/// @return Whether smooth screen scaling is enabled.
+		bool GetSmoothScreenScaling() const { return m_SmoothScreenScaling; }
+
+		/// Sets whether the final screen upscale uses smooth (bilinear) filtering instead of nearest-neighbor.
+		/// @param enable Whether to use smooth scaling.
+		void SetSmoothScreenScaling(bool enable);
+
 		/// Gets whether the game window is currently in fullscreen.
 		/// @return Whether the game window is currently in fullscreen.
 		bool IsFullscreen() { return m_Fullscreen; }
@@ -237,6 +245,7 @@ namespace RTE {
 		bool m_Fullscreen; //!< Whether the game window is currently in fullscreen.
 
 		bool m_EnableVSync; //!< Whether vertical synchronization is enabled.
+		bool m_SmoothScreenScaling; //!< Whether the final screen upscale uses bilinear filtering instead of nearest-neighbor.
 		bool m_UseMultiDisplays; //!< Whether the multi-display arrangement should be ignored and only the display the main window is currently positioned at should be used for fullscreen.
 		bool m_LaunchMinimised; //!< Whether the game window starts out minimised, so that launching the game doesn't take input focus or cover other windows.
 
