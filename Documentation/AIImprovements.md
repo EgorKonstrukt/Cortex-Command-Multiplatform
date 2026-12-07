@@ -40,6 +40,12 @@ Previously the score was distance in screen widths, a class/armed bonus and heal
 - `ThrowTarget` holds a grenade throw while a teammate is within a 100 px safety radius of the
   aim point. Thrown devices have no AI blast radius getter, so the radius is fixed.
 
+### AI debug overlay (`NativeHumanAI.lua`)
+
+When an actor has the number value `AIDebug = 1`, its AI draws the current behavior name, target
+preset, distance and health above the actor through `PrimitiveMan`. Nothing is drawn otherwise,
+and the flag is read once when the AI is created.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
@@ -58,8 +64,6 @@ Previously the score was distance in screen widths, a class/armed bonus and heal
   fire state. Real role assignment needs a shared squad state, which does not exist yet.
 - **Skill affecting decisions**: skill currently affects aim speed and noise only. Making it
   affect reaction time and prediction quality would change the difficulty balance.
-- **Debug overlay**: needs a UI surface for AI state. The engine has no text overlay available
-  from Lua beyond the console.
 
 ## Validation
 

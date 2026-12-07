@@ -65,6 +65,9 @@ function NativeHumanAI:Create(Owner)
 		Members.SpotTargets = HumanBehaviors.LookForTargets;
 	end
 
+	-- draw the current behavior and target above the actor when AIDebug is set on it
+	Members.debugAI = Owner:NumberValueExists("AIDebug") and Owner:GetNumberValue("AIDebug") > 0;
+
 	-- check if this team is controlled by a human
 	if ActivityMan:GetActivity():IsHumanTeam(Owner.Team) then
 		Members.isPlayerOwned = true;
@@ -683,6 +686,17 @@ function NativeHumanAI:Update(Owner)
 		self.Ctrl:SetState(Controller.MOVE_LEFT, true);
 	elseif self.lateralMoveState == Actor.LAT_RIGHT then
 		self.Ctrl:SetState(Controller.MOVE_RIGHT, true);
+	end
+
+	if self.debugAI then
+		local targetText = "-";
+		local targetDist = -1;
+		if self.Target and MovableMan:ValidMO(self.Target) then
+			targetText = self.Target.PresetName or "?";
+			targetDist = SceneMan:ShortestDistance(Owner.Pos, self.Target.Pos, false).Largest;
+		end
+		local text = string.format("%s | target %s | dist %.0f | hp %.0f", self.BehaviorName or "None", targetText, targetDist, Owner.Health);
+		PrimitiveMan:DrawTextPrimitive(Owner.AboveHUDPos, text, true, 1);
 	end
 end
 
