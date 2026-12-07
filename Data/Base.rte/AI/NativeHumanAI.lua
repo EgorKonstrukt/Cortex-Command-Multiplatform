@@ -38,6 +38,12 @@ function NativeHumanAI:Create(Owner)
 
 	Members.TargetLostTimer = Timer();
 	Members.TargetLostTimer:SetSimTimeLimitMS(1000);
+
+	-- remember where a target was last seen so the AI can go check instead of idling
+	Members.LastTargetPos = nil;
+	Members.LastTargetPosTimer = Timer();
+	Members.LastTargetPosTimer:SetSimTimeLimitMS(8000);
+	Members.lastHealth = Owner.Health;
 	
 	-- customizable variables, trend started by pawnis on 01/09/2023 :)
 	
@@ -118,6 +124,7 @@ function NativeHumanAI:Update(Owner)
 			self.Target = nil;
 			self.UnseenTarget = nil;
 			self.OldTargetPos = nil;
+			self.LastTargetPos = nil;
 			self.PickupHD = nil;
 
 			self.fire = false;
@@ -150,6 +157,19 @@ function NativeHumanAI:Update(Owner)
 	if self.UnseenTarget and not MovableMan:ValidMO(self.UnseenTarget) then
 		self.UnseenTarget = nil;
 	end
+
+	-- react to being hurt by something we are not fighting: remember where the hit came from
+	if Owner.Health < self.lastHealth and not self.Target then
+		local hitWhatMOID = Owner.HitWhatMOID;
+		if hitWhatMOID ~= rte.NoMOID then
+			local attacker = MovableMan:GetMOFromID(MovableMan:GetRootMOID(hitWhatMOID));
+			if attacker and attacker.Team ~= Owner.Team then
+				self.LastTargetPos = Vector(attacker.Pos.X, attacker.Pos.Y);
+				self.LastTargetPosTimer:Reset();
+			end
+		end
+	end
+	self.lastHealth = Owner.Health;
 
 	-- switch to the next behavior, if available
 	if self.NextBehavior then
@@ -189,6 +209,14 @@ function NativeHumanAI:Update(Owner)
 		self.NextGoTo = nil;
 		self.NextGoToCleanup = nil;
 		self.NextGoToName = nil;
+	end
+
+	-- if we lost a target recently, go check where it was seen instead of idling
+	if not self.Target and not self.Behavior and not self.GoToBehavior and self.LastTargetPos and not self.LastTargetPosTimer:IsPastSimTimeLimit() then
+		Owner:ClearAIWaypoints();
+		Owner:AddAISceneWaypoint(self.LastTargetPos);
+		self:CreateGoToBehavior(Owner);
+		self.LastTargetPos = nil;
 	end
 
 	-- check if the AI mode has changed or if we need a new behavior
@@ -276,6 +304,8 @@ function NativeHumanAI:Update(Owner)
 		--TODO: decide whether to attack based on the material strength of found MO
 		if self.Behavior ~= nil and self.Target and MovableMan:ValidMO(self.Target) and FoundMO.ID == self.Target.ID then	-- found the same target
 			self.OldTargetPos = Vector(self.Target.Pos.X, self.Target.Pos.Y);
+			self.LastTargetPos = Vector(self.Target.Pos.X, self.Target.Pos.Y);
+			self.LastTargetPosTimer:Reset();
 			self.TargetOffset = SceneMan:ShortestDistance(self.Target.Pos, HitPoint, false);
 			self.TargetLostTimer:Reset();
 			self.ReloadTimer:Reset();
@@ -302,6 +332,8 @@ function NativeHumanAI:Update(Owner)
 					if SharedBehaviors.CalculateThreatLevel(FoundMO, Owner) > SharedBehaviors.CalculateThreatLevel(self.Target, Owner) + 0.5 then
 						self.OldTargetPos = Vector(self.Target.Pos.X, self.Target.Pos.Y);
 						self.Target = FoundMO;
+						self.LastTargetPos = Vector(FoundMO.Pos.X, FoundMO.Pos.Y);
+						self.LastTargetPosTimer:Reset();
 						self.TargetOffset = SceneMan:ShortestDistance(self.Target.Pos, HitPoint, false); -- this is the distance vector from the target center to the point we hit with our ray
 						if self.NextBehaviorName ~= "ShootTarget" then
 							self:CreateAttackBehavior(Owner);
@@ -310,6 +342,8 @@ function NativeHumanAI:Update(Owner)
 				else
 					self.OldTargetPos = nil;
 					self.Target = FoundMO;
+					self.LastTargetPos = Vector(FoundMO.Pos.X, FoundMO.Pos.Y);
+					self.LastTargetPosTimer:Reset();
 					self.TargetOffset = SceneMan:ShortestDistance(self.Target.Pos, HitPoint, false); -- this is the distance vector from the target center to the point we hit with our ray
 					self:CreateAttackBehavior(Owner);
 				end

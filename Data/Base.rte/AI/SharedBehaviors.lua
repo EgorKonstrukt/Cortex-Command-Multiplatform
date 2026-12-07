@@ -1035,8 +1035,9 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 end
 
 function SharedBehaviors.CalculateThreatLevel(MO, Owner)
-	-- prioritize closer targets
-	local priority = -SceneMan:ShortestDistance(Owner.Pos, MO.Pos, false).Largest / FrameMan.PlayerScreenWidth;
+	-- prioritize closer targets, measured in screen widths
+	local dist = SceneMan:ShortestDistance(Owner.Pos, MO.Pos, false).Largest;
+	local priority = -dist / FrameMan.PlayerScreenWidth;
 
 	-- prioritize the weaker humans over crabs
 	if MO.ClassName == "AHuman" then
@@ -1055,7 +1056,52 @@ function SharedBehaviors.CalculateThreatLevel(MO, Owner)
 		priority = priority * 0.3;
 	end
 
+	-- a target that can already reach us is more dangerous than one that has to close in first
+	if IsActor(MO) and MO.FirearmIsReady then
+		local reach = MO.AimDistance or 0;
+		if reach > 0 then
+			priority = priority + math.max(0.0, 1.0 - dist / (reach + 100.0)) * 0.75;
+		end
+
+		-- an armed target that is actively shooting deserves attention
+		local controller = MO:GetController();
+		if controller and controller:IsState(Controller.WEAPON_FIRE) then
+			priority = priority + 0.35;
+		end
+	end
+
 	return priority - MO.Health / 500; -- prioritize damaged targets
+end
+
+-- returns true when no teammate is in the line of fire between start and endPos
+function SharedBehaviors.IsLineOfFireClear(Owner, start, endPos)
+	if Owner.Team < Activity.TEAM_1 then
+		return true; -- no team to protect
+	end
+
+	local hitMOID = SceneMan:CastMORay(start, SceneMan:ShortestDistance(start, endPos, false), {Owner.ID}, Activity.NOTEAM, rte.grassID, true, 2);
+	if hitMOID ~= rte.NoMOID then
+		-- only block on a teammate body, not on projectiles or other debris of our own team
+		local hitRootMO = MovableMan:GetMOFromID(MovableMan:GetRootMOID(hitMOID));
+		if hitRootMO and IsActor(hitRootMO) and hitRootMO.Team == Owner.Team and hitRootMO.ID ~= Owner.RootID then
+			return false;
+		end
+	end
+	return true;
+end
+
+-- returns true when no teammate would be caught in an explosion of the given radius at pos
+function SharedBehaviors.IsBlastAreaClear(Owner, pos, radius)
+	if Owner.Team < Activity.TEAM_1 then
+		return true; -- no team to protect
+	end
+
+	for MO in MovableMan:GetMOsInRadius(pos, radius, Activity.NOTEAM, true) do
+		if IsActor(MO) and MO.Team == Owner.Team and MO.ID ~= Owner.RootID then
+			return false;
+		end
+	end
+	return true;
 end
 
 -- get the projectile properties from the magazine

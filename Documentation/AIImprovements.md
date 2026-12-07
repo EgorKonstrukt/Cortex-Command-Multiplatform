@@ -1,0 +1,68 @@
+# AI behavior improvements
+
+Branch: `ai/behavior-improvements`.
+
+The actor AI lives in Lua under `Data/Base.rte/AI`: `NativeHumanAI.lua` drives an actor,
+`HumanBehaviors.lua` and `SharedBehaviors.lua` hold the behavior coroutines, and the crab, rocket,
+dropship and turret AIs follow the same pattern.
+
+This pass focuses on changes that are deterministic, cheap and do not need new engine bindings.
+
+## Implemented
+
+### Threat-aware target selection (`SharedBehaviors.CalculateThreatLevel`)
+
+Previously the score was distance in screen widths, a class/armed bonus and health. It now also:
+
+- Weighs how much of the target's own weapon range reaches the owner. An armed enemy that can
+  already hit us is prioritized over one that has to close in.
+- Adds a bonus for an armed target that is actively firing (`Controller.WEAPON_FIRE`).
+- Keeps the existing health term and the +0.5 switch threshold in `NativeHumanAI`, which acts as
+  hysteresis so the AI does not flip between equal targets.
+
+### Target memory and investigation (`NativeHumanAI.lua`)
+
+- The last seen target position is stored every update and kept for 8 seconds.
+- When the current target is lost and the AI goes idle, it walks to that position to check it
+  instead of immediately returning to sentry. The existing `PinArea` behavior still aims at the
+  old position first.
+- Being hurt by something the AI is not fighting records the hit source position (from
+  `HitWhatMOID`) and sends the AI to investigate it.
+- The memory is cleared on a new target, on player interference and when the investigation starts.
+
+### Friendly fire avoidance (`HumanBehaviors.ShootTarget`)
+
+- Before firing, at most every 100 ms, the AI casts a ray from the muzzle to the aim point. If the
+  first body in the line is a teammate (root MO, not the owner), it holds fire.
+- For weapons with a blast radius it also checks whether any teammate is inside the blast area
+  around the aim point.
+- Projectiles and debris of the same team are ignored by only blocking on actor roots.
+- `ThrowTarget` holds a grenade throw while a teammate is within a 100 px safety radius of the
+  aim point. Thrown devices have no AI blast radius getter, so the radius is fixed.
+
+## Tuning knobs
+
+- `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
+  health divisor `500`. Raise the range weight to make the AI defend itself more, lower it to make
+  it push objectives more.
+- `NativeHumanAI:Update`: the `+ 0.5` target switch threshold (hysteresis), the 8 s memory limit
+  (`LastTargetPosTimer`) and the 100 ms friendly-fire check interval in `ShootTarget`.
+- Aim quality still comes from the existing skill system (`GetTeamShootingSkill`, `aimSkill`,
+  `aimSpeed`), so difficulty settings keep working.
+
+## Not done, and why
+
+- **Cover and peek-and-shoot**: needs a map of candidate cover points and movement evaluation;
+  too easy to make the AI worse without playtesting.
+- **Squad roles and shared targets**: the squad code already copies the leader's movement, aim and
+  fire state. Real role assignment needs a shared squad state, which does not exist yet.
+- **Skill affecting decisions**: skill currently affects aim speed and noise only. Making it
+  affect reaction time and prediction quality would change the difficulty balance.
+- **Debug overlay**: needs a UI surface for AI state. The engine has no text overlay available
+  from Lua beyond the console.
+
+## Validation
+
+Headless runs of Brain vs Brain, Skirmish Defense and Tutorial Mission for several thousand
+updates complete without Lua errors. A determinism trace run reaches the requested update count.
+Visual quality and balance still need in-game testing, which cannot be automated.

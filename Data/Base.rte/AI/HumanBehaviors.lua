@@ -910,6 +910,9 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 	local LOSTimer = Timer();
 	LOSTimer:SetSimTimeLimitMS(170);
 
+	local FriendlyCheckTimer = Timer();
+	FriendlyCheckTimer:SetSimTimeLimitMS(100);
+
 	local ImproveAimTimer = Timer();
 	local ShootTimer = Timer();
 	local shootDelay = RangeRand(440, 590) * AI.aimSpeed + 150;
@@ -1222,7 +1225,14 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 				end
 
 				if openFire > 0 then
-					AI.fire = true;
+					-- hold fire if a teammate is in the line of fire or inside the blast radius
+					if FriendlyCheckTimer:IsPastSimTimeLimit() then
+						FriendlyCheckTimer:Reset();
+						if not SharedBehaviors.IsLineOfFireClear(Owner, Weapon.MuzzlePos, AimPoint) or (PrjDat and PrjDat.blast > 0 and not SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, PrjDat.blast)) then
+							openFire = 0;
+						end
+					end
+					AI.fire = openFire > 0;
 				else
 					AI.fire = false;
 				end
@@ -1341,7 +1351,9 @@ function HumanBehaviors.ThrowTarget(AI, Owner, Abort)
 
 		if LOS then	-- don't sharp aim until LOS has been confirmed
 			if Owner.ThrowableIsReady then
-				if not ThrowTimer:IsPastSimMS(aimTime) then
+				-- don't throw explosives into a teammate; a fixed safety radius is used since thrown devices have no AI blast radius
+				local throwIsSafe = not AimPoint or SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, 100);
+				if not ThrowTimer:IsPastSimMS(aimTime) and throwIsSafe then
 					AI.Ctrl.AnalogAim = Vector(1,0):RadRotate(aim+RangeRand(-0.04, 0.04));
 					AI.fire = true;
 				else
