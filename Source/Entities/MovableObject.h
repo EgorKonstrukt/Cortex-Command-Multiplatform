@@ -998,6 +998,10 @@ namespace RTE {
 		/// @return Returns this MO's unique persistent ID
 		int64_t GetUniqueID() const { return m_UniqueID; }
 
+		/// Returns this MO's unique persistent ID in its cached string form, for script calls.
+		/// @return Returns this MO's unique persistent ID as a string.
+		const std::string& GetUniqueIDString() const { return m_UniqueIDString; }
+
 		/// Gets the preset name and unique ID of this MO, often useful for error messages.
 		/// @return A string containing the unique ID and preset name of this MO.
 		std::string GetPresetNameAndUniqueID() const { return m_PresetName + ", UID: " + std::to_string(m_UniqueID); }
@@ -1287,6 +1291,8 @@ namespace RTE {
 
 		// This object's unique persistent ID
 		int64_t m_UniqueID;
+		// Cached string form of m_UniqueID, rebuilt whenever the ID is assigned
+		std::string m_UniqueIDString;
 		// In which radis should we look to remove orphaned terrain on terrain penetration,
 		// must not be greater than SceneMan::ORPHANSIZE, or will be truncated
 		int m_RemoveOrphanTerrainRadius;

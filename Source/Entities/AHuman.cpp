@@ -21,6 +21,7 @@
 #include "AllegroBitmap.h"
 
 #include "PrimitiveMan.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -1555,6 +1556,7 @@ void AHuman::UpdateLimbPathSpeed() {
 
 void AHuman::PreControllerUpdate() {
 	ZoneScoped;
+	PROFILE_SCOPE("AHuman PreControllerUpdate");
 
 	Actor::PreControllerUpdate();
 

@@ -79,6 +79,54 @@ which also benefits `Atom::Travel` and every other pixel query.
 nothing to position or mix, so FMOD was doing ~60 ms of pointless work per 1,000 updates (FMOD
 system update plus 3D channel positioning).
 
+### 3.4 Atom travel terrain access
+
+`Atom::Travel` and `AtomGroup::PushTravel` repeated `SceneMan::WrapPosition` and
+`SceneMan::GetTerrMatter` for every stepped pixel and every Atom. Both loops now hoist the material
+bitmap, its dimensions, wrap flags and debug flag, and read terrain through a local inline helper.
+`GetTerrMatter` itself was simplified in the same way. This removes the per-pixel assert, call chain
+and bitmap lookup from the physics inner loops.
+
+### 3.5 Script dispatch
+
+- `RunScriptedFunctionInAppropriateScripts` returns immediately when an object has no scripted
+  functions, before hashing the function name.
+- The unique ID string is cached on the object instead of being rebuilt with `std::to_string` for
+  every script call.
+- The self object is pushed with a single table lookup. The old path looked the entry up twice
+  (once to test it, once to push it) and took the recursive mutex twice per call.
+- Script timing clocks and the timing map are only updated when the on-screen stats or the
+  profiler are active, and the sorted-timings view is only rebuilt when it is shown.
+- Per-object script measurements in the movable update loops are skipped when stats are hidden.
+
+### 3.6 Rendering
+
+- The background shader was cloned from its preset every frame. It is now cached on `FrameMan`.
+- `Shader::GetUniformLocation` and all name-based uniform setters cache `glGetUniformLocation`
+  results, removing a driver round-trip per uniform set.
+
+### 3.7 Per-class preset load profile
+
+`PresetMan` now accumulates loading time per entity class and writes it next to the main report as
+`<report>.presets.txt`. The first breakdown shows the cost is spread out rather than concentrated in
+one class:
+
+| Class | Time | Count |
+| --- | ---: | ---: |
+| Scene | 339 ms | 121 |
+| TerrainObject | 133 ms | 427 |
+| MOSRotating | 115 ms | 1,655 |
+| HDFirearm | 93 ms | 125 |
+| BunkerAssembly | 84 ms | 192 |
+| MOSParticle | 83 ms | 2,097 |
+| Attachable | 58 ms | 136 |
+| AEmitter | 55 ms | 1,303 |
+| AHuman | 50 ms | 34 |
+| Icon | 39 ms | 93 |
+
+This supports the conclusion that startup needs an architectural change (lazy or parallel preset
+loading) rather than a micro-optimization of one class.
+
 ## 4. Backlog
 
 Priorities are based on measured share, expected gain, and risk. P0 items are the next ones to
@@ -86,26 +134,27 @@ attack, P3 is opportunistic.
 
 ### P0 - Lua and AI execution (largest single cost)
 
-- HumanAI is 30 microseconds per call. Profile it per function (Lua function-level breakdown or
-  Tracy Lua zones), then move its hottest inner loops into C++ bindings or reduce how often it runs.
+- `HumanAI.lua` is a thin wrapper: it forwards to `NativeHumanAI.lua`, a 640-line Lua AI. The 30
+  microseconds per call are therefore Lua work, not a C++ bottleneck.
+- Profile `NativeHumanAI:Update` per section (behavior selection, target search, path handling,
+  movement) and move its hottest inner loops into C++ bindings, or cache decisions that are
+  recomputed every update.
 - Check whether both `ThreadedUpdateAI` and `UpdateAI` run for the same actor in the same update.
   If they do, evaluate whether one of them is redundant for a given AI mode.
 - Reduce the number of script entry points per movable object. Each call currently goes through
   `RunScriptedFunctionInAppropriateScripts`, a string-keyed map lookup, a recursive mutex, a global
   table lookup by string ID and a Lua call.
-- Cache `std::to_string(m_UniqueID)` per object instead of rebuilding it on every script call.
-- Make the script timing block conditional on profiling being enabled. It currently reads two clocks
-  and updates a map for every call in every build.
 - Consider batching calls per Lua state: one Lua dispatcher call for all objects of a state instead
   of one C++ -> Lua transition per object.
 - Audit LuaJIT settings (JIT enabled, GC step size, string interning) for the AI states.
 
 ### P0 - Startup loading (~1.5-1.8 s)
 
-- Preset instance creation is the dominant cost (`Preset Instance Load`, ~1.6 s over ~3,200
-  top-level presets). Add a per-class timing breakdown to find the expensive classes.
+- The per-class profile (section 3.7) shows the cost is spread over Scene, TerrainObject,
+  MOSRotating, HDFirearm, BunkerAssembly and hundreds of smaller classes. Micro-optimizing a single
+  class will not move the needle.
 - Evaluate parallel module loading. Modules are mostly independent until preset cross-references
-  are resolved; a two-phase load (parse in parallel, resolve serially) would fit the existing
+  are resolved; a two-phase load (parse in parallel, resolve serially) fits the existing
   architecture.
 - Evaluate lazy preset instantiation: load the index, instantiate a preset the first time it is
   requested. This trades memory and complexity for startup time.
@@ -143,8 +192,10 @@ zones on a windowed run before changing anything.
 
 - The `MOSRotating::Update` recursion (attachables and wounds are full movable objects) is a large
   share of the actor subtree. Profile per attachable type and look for repeated work.
-- `PreControllerUpdate` self time is mostly subclass logic in `AHuman`/`ACrab` around the base
-  call. Add scopes there and optimize the limb/body update.
+- `AHuman::PreControllerUpdate` measured 5.7 microseconds per call (about 1.1 s per 20k updates).
+  Most of it is limb push-travel and walk-angle work. Add scopes around `PushAsLimb`,
+  `FlailAsLimb`, `UpdateWalkAngle` and `UpdateLimbPathSpeed` and optimize the largest one.
+- `ACrab::PreControllerUpdate` has the same structure and should be measured the same way.
 
 ### P2 - Script dispatch overhead
 

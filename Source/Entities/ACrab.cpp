@@ -18,6 +18,7 @@
 
 #include "GUI.h"
 #include "AllegroBitmap.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -768,6 +769,7 @@ void ACrab::OnNewMovePath() {
 
 void ACrab::PreControllerUpdate() {
 	ZoneScoped;
+	PROFILE_SCOPE("ACrab PreControllerUpdate");
 
 	Actor::PreControllerUpdate();
 

@@ -476,7 +476,9 @@ void RunGameLoop() {
 			g_MovableMan.Update();
 			{
 				PROFILE_SCOPE("Update Sorted Script Timings");
-				g_PerformanceMan.UpdateSortedScriptTimings(g_LuaMan.GetScriptTimings());
+				if (g_PerformanceMan.IsShowingPerformanceStats()) {
+					g_PerformanceMan.UpdateSortedScriptTimings(g_LuaMan.GetScriptTimings());
+				}
 			}
 
 			{
@@ -644,6 +646,7 @@ int main(int argc, char** argv) {
 		Profiler::Instance().WriteReports();
 		if (Profiler::Instance().IsEnabled()) {
 			g_LuaMan.WriteScriptProfileReport(Profiler::Instance().GetReportPath() + ".scripts.txt");
+			g_PresetMan.WritePresetLoadProfile(Profiler::Instance().GetReportPath() + ".presets.txt");
 		}
 	}
 

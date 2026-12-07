@@ -117,6 +117,7 @@ void MovableObject::Clear() {
 	m_PostEffectEnabled = false;
 
 	m_UniqueID = 0;
+	m_UniqueIDString.clear();
 
 	m_RemoveOrphanTerrainRadius = 0;
 	m_RemoveOrphanTerrainMaxArea = 0;
@@ -165,6 +166,7 @@ int MovableObject::Create() {
 		m_EffectStopTime = m_Lifetime;
 
 	m_UniqueID = MovableObject::GetNextUniqueID();
+	m_UniqueIDString = std::to_string(m_UniqueID);
 
 	m_MOIDHit = g_NoMOID;
 	m_TerrainMatHit = g_MaterialAir;
@@ -194,6 +196,7 @@ int MovableObject::Create(const float mass,
 	m_GetsHitByMOs = getHitByMOs;
 
 	m_UniqueID = MovableObject::GetNextUniqueID();
+	m_UniqueIDString = std::to_string(m_UniqueID);
 
 	m_MOIDHit = g_NoMOID;
 	m_TerrainMatHit = g_MaterialAir;
@@ -283,6 +286,7 @@ int MovableObject::Create(const MovableObject& reference) {
 	m_ObjectValueMap = reference.m_ObjectValueMap;
 
 	m_UniqueID = MovableObject::GetNextUniqueID();
+	m_UniqueIDString = std::to_string(m_UniqueID);
 	g_MovableMan.RegisterObject(this);
 
 	return 0;
@@ -621,7 +625,7 @@ int MovableObject::ReloadScripts() {
 
 int MovableObject::InitializeObjectScripts() {
 	std::lock_guard<std::recursive_mutex> lock(m_ThreadedLuaState->GetMutex());
-	m_ScriptObjectName = "_ScriptedObjects[\"" + std::to_string(m_UniqueID) + "\"]";
+	m_ScriptObjectName = "_ScriptedObjects[\"" + m_UniqueIDString + "\"]";
 	m_ThreadedLuaState->RegisterMO(this);
 	m_ThreadedLuaState->SetTempEntity(this);
 	if (m_ThreadedLuaState->RunScriptString("_ScriptedObjects = _ScriptedObjects or {}; " + m_ScriptObjectName + " = To" + GetClassName() + "(LuaMan.TempEntity); ") < 0) {
@@ -697,7 +701,7 @@ int MovableObject::RunScriptedFunctionInAppropriateScripts(const std::string& fu
 				std::lock_guard<std::recursive_mutex> lock(usedState.GetMutex(), std::adopt_lock);
 				{
 					PROFILE_SCOPE("Lua Run Script Function");
-					status = usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", std::to_string(m_UniqueID), functionEntityArguments, functionLiteralArguments, functionObjectArguments);
+					status = usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", m_UniqueIDString, functionEntityArguments, functionLiteralArguments, functionObjectArguments);
 				}
 				if (status < 0 && stopOnError) {
 					return status;
@@ -718,7 +722,7 @@ int MovableObject::RunFunctionOfScript(const std::string& scriptPath, const std:
 
 	for (const LuaFunction& luaFunction: m_FunctionsAndScripts.at(functionName)) {
 		const LuaObjectWrapper* luaObjectWrapper = luaFunction.m_LuaFunction.get();
-		if (scriptPath == luaObjectWrapper->GetFilePath() && usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", std::to_string(m_UniqueID), functionEntityArguments, functionLiteralArguments) < 0) {
+		if (scriptPath == luaObjectWrapper->GetFilePath() && usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", m_UniqueIDString, functionEntityArguments, functionLiteralArguments) < 0) {
 			g_ConsoleMan.PrintString("ERROR: An error occured while trying to run the " + functionName + " function for script at path " + scriptPath);
 			return -2;
 		}

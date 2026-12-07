@@ -235,6 +235,11 @@ namespace RTE {
 		/// @return An unsigned char specifying the requested pixel's material index.
 		unsigned char GetTerrMatter(int pixelX, int pixelY);
 
+		/// Tells whether pixel check debug visualization is active, so hot loops can keep their fast path and only
+		/// route through GetTerrMatter/GetMOIDPixel when the debug layer actually needs the pixels.
+		/// @return Whether pixel checks are drawn to the debug layer.
+		bool IsDrawPixelCheckVisualizationsEnabled() const { return m_pDebugLayer && m_DrawPixelCheckVisualizations; }
+
 		/// Gets a MOID from pixel coordinates in the Scene. LockScene() must be called before using this method.
 		/// @param pixelX The X coordinate of the Scene pixel to test.
 		/// @param pixelY The Y coordinate of the Scene pixel to test.

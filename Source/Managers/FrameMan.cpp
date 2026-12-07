@@ -185,6 +185,8 @@ void FrameMan::CreatePresetColorTables() {
 }
 
 void FrameMan::Destroy() {
+	m_BackgroundShader.reset();
+	m_BackgroundShaderSource = nullptr;
 	for (const GUIScreen* guiScreen: m_GUIScreens) {
 		delete guiScreen;
 	}
@@ -815,8 +817,13 @@ void FrameMan::Draw() {
 	PROFILE_SCOPE("FrameMan Draw");
 
 	// rlSetShader(rlGetShaderIdDefault(), rlGetShaderLocsDefault());
-	Shader backgroundShader;
-	g_PresetMan.GetEntityPreset("Shader", "Background")->Clone(&backgroundShader);
+	const Entity* backgroundShaderPreset = g_PresetMan.GetEntityPreset("Shader", "Background");
+	if (!m_BackgroundShader || m_BackgroundShaderSource != backgroundShaderPreset) {
+		m_BackgroundShader = std::make_unique<Shader>();
+		backgroundShaderPreset->Clone(m_BackgroundShader.get());
+		m_BackgroundShaderSource = backgroundShaderPreset;
+	}
+	Shader& backgroundShader = *m_BackgroundShader;
 	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 	clear_to_color(m_BackBuffer8.get(), 0);
 	m_BackBuffer->Begin(true);

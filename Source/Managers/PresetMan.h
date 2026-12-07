@@ -66,6 +66,10 @@ namespace RTE {
 		/// @return
 		bool LoadAllDataModules();
 
+		/// Writes the per-class preset loading times accumulated while loading data modules, sorted by total time.
+		/// @param filePath Path of the file to write.
+		void WritePresetLoadProfile(const std::string& filePath) const;
+
 		/// Sets the single module to be loaded after the official modules. This will be the ONLY non-official module to be loaded.
 		/// @param moduleName Name of the module to load.
 		void SetSingleModuleToLoad(std::string moduleName) { m_SingleModuleToLoad = std::move(moduleName); }
@@ -372,6 +376,12 @@ namespace RTE {
 
 		std::array<std::string, 3> m_LastReloadedEntityPresetInfo; //!< Array storing the last reloaded Entity preset info (ClassName, PresetName and DataModule). Used for quick reloading via key combination.
 		bool m_ReloadEntityPresetCalledThisUpdate; //!< A flag for whether or not ReloadEntityPreset was called this update.
+
+		struct LoadTiming {
+			long long TimeMicroseconds = 0; //!< Total time spent creating presets of this class.
+			int CallCount = 0; //!< Number of presets of this class.
+		};
+		std::unordered_map<std::string, LoadTiming> m_PresetLoadTimings; //!< Per-class preset loading times, for the profiler report.
 
 		/// Iterates through the working directory to find any files matching the zipped module package extension (.rte.zip) and proceeds to extract them.
 		void FindAndExtractZippedModules() const;

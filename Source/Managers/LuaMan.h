@@ -212,6 +212,12 @@ namespace RTE {
 		/// @return Whether that table var has been defined yet in the Lua state.
 		bool TableEntryIsDefined(const std::string& tableName, const std::string& indexName);
 
+		/// Pushes the self object for a script call on the Lua stack, if the global table entry exists.
+		/// @param tableName The name of the global table holding the self objects.
+		/// @param indexName The key of the self object inside that table.
+		/// @return 1 if a value was pushed, 0 otherwise.
+		int PushScriptSelfObject(const std::string& tableName, const std::string& indexName);
+
 		/// Clears internal Lua package tables from all user-defined modules. Those must be reloaded with ReloadAllScripts().
 		void ClearUserModuleCache();
 

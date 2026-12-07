@@ -607,12 +607,7 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuaObjectWrapper* functionObj
 	functionObject->GetLuaObject()->push(m_State);
 
 	int argumentCount = functionEntityArguments.size() + functionLiteralArguments.size() + functionObjectArguments.size();
-	if (!selfGlobalTableName.empty() && TableEntryIsDefined(selfGlobalTableName, selfGlobalTableKey)) {
-		lua_getglobal(m_State, selfGlobalTableName.c_str());
-		lua_getfield(m_State, -1, selfGlobalTableKey.c_str());
-		lua_remove(m_State, -2);
-		argumentCount++;
-	}
+	argumentCount += PushScriptSelfObject(selfGlobalTableName, selfGlobalTableKey);
 
 	for (const Entity* functionEntityArgument: functionEntityArguments) {
 		LuaAdaptersEntityCast::s_EntityToLuaObjectPushFunctions.at(functionEntityArgument->GetClassName())(const_cast<Entity*>(functionEntityArgument), m_State);
@@ -643,12 +638,16 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuaObjectWrapper* functionObj
 
 	// Function object may be deleted during the Lua call, making `path` above invalid.
 	// Find and store the script timings entry now and write to it afterward.
+	// Script timings are only needed for the on-screen stats or the profiler report.
 	PerformanceMan::ScriptTiming* timing = nullptr;
+	if (g_PerformanceMan.IsShowingPerformanceStats() || Profiler::Instance().IsEnabled()) {
+		timing = &m_ScriptTimings[path];
+	}
 
-	// Every state tracks its own script timings; they are merged into the run total once per sim update.
-	timing = &m_ScriptTimings[path];
-
-	std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point begin;
+	if (timing) {
+		begin = std::chrono::steady_clock::now();
+	}
 	{
 		ZoneScoped;
 		ZoneName(path.c_str(), path.length());
@@ -664,9 +663,9 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuaObjectWrapper* functionObj
 			}
 		}
 	}
-	std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
 
 	if (timing) {
+		const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
 		timing->m_Time += std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count();
 		timing->m_CallCount++;
 	}
@@ -688,12 +687,7 @@ int LuaStateWrapper::RunScriptConditionalTestFunctionObject(const LuaObjectWrapp
 	functionObject->GetLuaObject()->push(m_State);
 
 	int argumentCount = functionEntityArguments.size() + functionLiteralArguments.size() + functionObjectArguments.size();
-	if (!selfGlobalTableName.empty() && TableEntryIsDefined(selfGlobalTableName, selfGlobalTableKey)) {
-		lua_getglobal(m_State, selfGlobalTableName.c_str());
-		lua_getfield(m_State, -1, selfGlobalTableKey.c_str());
-		lua_remove(m_State, -2);
-		argumentCount++;
-	}
+	argumentCount += PushScriptSelfObject(selfGlobalTableName, selfGlobalTableKey);
 
 	for (const Entity* functionEntityArgument: functionEntityArguments) {
 		LuaAdaptersEntityCast::s_EntityToLuaObjectPushFunctions.at(functionEntityArgument->GetClassName())(const_cast<Entity*>(functionEntityArgument), m_State);
@@ -722,7 +716,11 @@ int LuaStateWrapper::RunScriptConditionalTestFunctionObject(const LuaObjectWrapp
 	}
 
 	const std::string& path = functionObject->GetFilePath();
-	std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+	const bool trackTiming = g_PerformanceMan.IsShowingPerformanceStats() || Profiler::Instance().IsEnabled();
+	std::chrono::steady_clock::time_point begin;
+	if (trackTiming) {
+		begin = std::chrono::steady_clock::now();
+	}
 	{
 		ZoneScoped;
 		ZoneName(path.c_str(), path.length());
@@ -738,10 +736,10 @@ int LuaStateWrapper::RunScriptConditionalTestFunctionObject(const LuaObjectWrapp
 			lua_pop(m_State, 1);
 		}
 	}
-	std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
 
 	// only track time in non-MT scripts, for now
-	if (&g_LuaMan.GetMasterScriptState() == this) {
+	if (trackTiming && &g_LuaMan.GetMasterScriptState() == this) {
+		const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
 		m_ScriptTimings[path].m_Time += std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count();
 		m_ScriptTimings[path].m_CallCount++;
 	}
@@ -972,24 +970,32 @@ bool LuaStateWrapper::GlobalIsDefined(const std::string& globalName) {
 	return isDefined;
 }
 
+int LuaStateWrapper::PushScriptSelfObject(const std::string& tableName, const std::string& indexName) {
+	if (tableName.empty()) {
+		return 0;
+	}
+	lua_getglobal(m_State, tableName.c_str());
+	if (!lua_istable(m_State, -1)) {
+		lua_pop(m_State, 1);
+		return 0;
+	}
+	lua_getfield(m_State, -1, indexName.c_str());
+	lua_remove(m_State, -2);
+	if (lua_isnil(m_State, -1)) {
+		lua_pop(m_State, 1);
+		return 0;
+	}
+	return 1;
+}
+
 bool LuaStateWrapper::TableEntryIsDefined(const std::string& tableName, const std::string& indexName) {
 	std::lock_guard<std::recursive_mutex> lock(m_Mutex);
 
-	// Push the table onto the stack, checking if it even exists.
-	lua_getglobal(m_State, tableName.c_str());
-	if (!lua_istable(m_State, -1)) {
-		// Clean up and report that there was nothing properly defined here.
+	const int pushed = PushScriptSelfObject(tableName, indexName);
+	if (pushed) {
 		lua_pop(m_State, 1);
-		return false;
 	}
-	// Push the value at the requested index onto the stack so we can check if it's anything.
-	lua_getfield(m_State, -1, indexName.c_str());
-	// Now report if it is nil/null or not
-	bool isDefined = !lua_isnil(m_State, -1);
-	// Pop both the var and the table so this operation is balanced and leaves the stack as it was.
-	lua_pop(m_State, 2);
-
-	return isDefined;
+	return pushed != 0;
 }
 
 bool LuaStateWrapper::ErrorExists() const {

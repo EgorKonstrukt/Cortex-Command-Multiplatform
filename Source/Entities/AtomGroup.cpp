@@ -812,6 +812,46 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 	thread_local std::deque<std::pair<Atom*, Vector>> penetratingAtoms;
 	penetratingAtoms.clear();
 
+	// Hoist scene access state out of the per-step loop; it reads terrain for every Atom on every step.
+	BITMAP* materialBitmap = g_SceneMan.GetTerrain()->GetMaterialBitmap();
+	const int terrainWidth = materialBitmap ? materialBitmap->w : g_SceneMan.GetSceneWidth();
+	const int terrainHeight = materialBitmap ? materialBitmap->h : g_SceneMan.GetSceneHeight();
+	const bool sceneWrapsX = g_SceneMan.SceneWrapsX();
+	const bool sceneWrapsY = g_SceneMan.SceneWrapsY();
+	const bool drawPixelCheckDebug = g_SceneMan.IsDrawPixelCheckVisualizationsEnabled();
+
+	auto wrapPosition = [&](int& pixelX, int& pixelY) -> bool {
+		const int oldX = pixelX;
+		const int oldY = pixelY;
+		if (sceneWrapsX && terrainWidth > 0 && (pixelX < 0 || pixelX >= terrainWidth)) {
+			pixelX %= terrainWidth;
+			if (pixelX < 0) {
+				pixelX += terrainWidth;
+			}
+		}
+		if (sceneWrapsY && terrainHeight > 0 && (pixelY < 0 || pixelY >= terrainHeight)) {
+			pixelY %= terrainHeight;
+			if (pixelY < 0) {
+				pixelY += terrainHeight;
+			}
+		}
+		return oldX != pixelX || oldY != pixelY;
+	};
+
+	auto readTerrainMatter = [&](int pixelX, int pixelY) -> unsigned char {
+		if (drawPixelCheckDebug) {
+			return g_SceneMan.GetTerrMatter(pixelX, pixelY);
+		}
+		if (!materialBitmap) {
+			return g_MaterialAir;
+		}
+		wrapPosition(pixelX, pixelY);
+		if (pixelX < 0 || pixelX >= terrainWidth || pixelY < 0 || pixelY >= terrainHeight) {
+			return g_MaterialAir;
+		}
+		return materialBitmap->line[pixelY][pixelX];
+	};
+
 	// Before the very first step of the first leg of this travel, we find that we're already intersecting with another MO, then we completely ignore collisions with that MO for this entire travel.
 	// This is to prevent MO's from getting stuck in each other.
 	if (hitMOs) {
@@ -909,7 +949,7 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 			}
 			error += delta2[sub];
 
-			didWrap = g_SceneMan.WrapPosition(intPos[X], intPos[Y]) || didWrap;
+			didWrap = wrapPosition(intPos[X], intPos[Y]) || didWrap;
 
 			// SCENE COLLISION DETECTION /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -938,7 +978,7 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 					// Count the number of Atoms of this group that hit MOs this step. Used to properly distribute the mass of the owner MO in later collision responses during this step.
 					atomsHitMOsCount++;
 					// If no MO has ever been hit yet during this step, then keep checking for terrain hits.
-				} else if (atomsHitMOsCount == 0 && g_SceneMan.GetTerrMatter(intPos[X] + flippedOffset.GetFloorIntX(), intPos[Y] + flippedOffset.GetFloorIntY())) {
+				} else if (atomsHitMOsCount == 0 && readTerrainMatter(intPos[X] + flippedOffset.GetFloorIntX(), intPos[Y] + flippedOffset.GetFloorIntY())) {
 					hitTerrAtoms.push_back({atom, flippedOffset});
 				}
 
@@ -978,7 +1018,7 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 					intPos[sub] -= increment[sub];
 				}
 				// Undo wrap, if necessary.
-				didWrap = !g_SceneMan.WrapPosition(intPos[X], intPos[Y]) && didWrap;
+				didWrap = !wrapPosition(intPos[X], intPos[Y]) && didWrap;
 
 				// Set the mass and other data pertaining to the hitor, aka this AtomGroup's owner MO.
 				hitData.TotalMass[HITOR] = mass;
@@ -1101,7 +1141,7 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 				}
 
 				// Undo wrap, if necessary.
-				didWrap = !g_SceneMan.WrapPosition(intPos[X], intPos[Y]) && didWrap;
+				didWrap = !wrapPosition(intPos[X], intPos[Y]) && didWrap;
 
 				// Call the call-on-bounce function, if requested.
 				// if (m_OwnerMOSR && callOnBounce) { halted = m_OwnerMOSR->OnBounce(position); }
@@ -1119,13 +1159,13 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 
 					Vector newVel = forceVel;
 
-					unsigned char hitMaterialID = g_SceneMan.GetTerrMatter(hitPos[X], hitPos[Y]);
+					unsigned char hitMaterialID = readTerrainMatter(hitPos[X], hitPos[Y]);
 					hitMaterial = g_SceneMan.GetMaterialFromID(hitMaterialID);
 
 					// Check for and react upon a collision in the dominant direction of travel.
-					if (delta[dom] && ((dom == X && g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y])) || (dom == Y && g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y])))) {
+					if (delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
 						hit[dom] = true;
-						unsigned char domMaterialID = (dom == X) ? g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y]) : g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y]);
+						unsigned char domMaterialID = (dom == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						domMaterial = g_SceneMan.GetMaterialFromID(domMaterialID);
 
 						// Bounce according to the collision.
@@ -1133,9 +1173,9 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 					}
 
 					// Check for and react upon a collision in the submissive direction of travel.
-					if (subStepped && delta[sub] && ((sub == X && g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y])) || (sub == Y && g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y])))) {
+					if (subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
 						hit[sub] = true;
-						unsigned char subMaterialID = (sub == X) ? g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y]) : g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y]);
+						unsigned char subMaterialID = (sub == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						subMaterial = g_SceneMan.GetMaterialFromID(subMaterialID);
 
 						// Bounce according to the collision.

@@ -701,6 +701,44 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 	int removeOrphansMaxArea = m_OwnerMO->m_RemoveOrphanTerrainMaxArea;
 	float removeOrphansRate = m_OwnerMO->m_RemoveOrphanTerrainRate;
 
+	// Hoist scene access state out of the per-step loop. The loop used to call WrapPosition and GetTerrMatter for
+	// every stepped pixel, which repeated the same assertions, bounds checks and bitmap lookups.
+	BITMAP* materialBitmap = g_SceneMan.GetTerrain()->GetMaterialBitmap();
+	const int terrainWidth = materialBitmap ? materialBitmap->w : g_SceneMan.GetSceneWidth();
+	const int terrainHeight = materialBitmap ? materialBitmap->h : g_SceneMan.GetSceneHeight();
+	const bool sceneWrapsX = g_SceneMan.SceneWrapsX();
+	const bool sceneWrapsY = g_SceneMan.SceneWrapsY();
+	const bool drawPixelCheckDebug = g_SceneMan.IsDrawPixelCheckVisualizationsEnabled();
+
+	auto wrapPosition = [&](int& pixelX, int& pixelY) {
+		if (sceneWrapsX && terrainWidth > 0 && (pixelX < 0 || pixelX >= terrainWidth)) {
+			pixelX %= terrainWidth;
+			if (pixelX < 0) {
+				pixelX += terrainWidth;
+			}
+		}
+		if (sceneWrapsY && terrainHeight > 0 && (pixelY < 0 || pixelY >= terrainHeight)) {
+			pixelY %= terrainHeight;
+			if (pixelY < 0) {
+				pixelY += terrainHeight;
+			}
+		}
+	};
+
+	auto readTerrainMatter = [&](int pixelX, int pixelY) -> unsigned char {
+		if (drawPixelCheckDebug) {
+			return g_SceneMan.GetTerrMatter(pixelX, pixelY);
+		}
+		if (!materialBitmap) {
+			return g_MaterialAir;
+		}
+		wrapPosition(pixelX, pixelY);
+		if (pixelX < 0 || pixelX >= terrainWidth || pixelY < 0 || pixelY >= terrainHeight) {
+			return g_MaterialAir;
+		}
+		return materialBitmap->line[pixelY][pixelX];
+	};
+
 	// Bake in the Atom offset.
 	position += m_Offset;
 
@@ -775,7 +813,7 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 		// Bresenham's line drawing algorithm execution
 		for (domSteps = 0; domSteps < delta[dom] && !(hit[X] || hit[Y]); ++domSteps) {
 			// Check for the special case if the Atom is starting out embedded in terrain. This can happen if something large gets copied to the terrain and embeds some Atoms.
-			if (!m_OwnerMO->m_IgnoreTerrain && domSteps == 0 && g_SceneMan.GetTerrMatter(intPos[X], intPos[Y]) != g_MaterialAir) {
+			if (!m_OwnerMO->m_IgnoreTerrain && domSteps == 0 && readTerrainMatter(intPos[X], intPos[Y]) != g_MaterialAir) {
 				++hitCount;
 				hit[X] = hit[Y] = true;
 				if (g_SceneMan.TryPenetrate(intPos[X], intPos[Y], velocity * mass * sharpness, velocity, retardation, 0.5F, m_NumPenetrations, removeOrphansRadius, removeOrphansMaxArea, removeOrphansRate)) {
@@ -803,7 +841,7 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 			}
 			error += delta2[sub];
 
-			g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
+			wrapPosition(intPos[X], intPos[Y]);
 
 			///////////////////////////////////////////////////////////////////////////////////////////////////
 			// Atom-MO collision detection and response.
@@ -911,7 +949,7 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 			// Atom-Terrain collision detection and response.
 
 			// If there was no MO collision detected, then check for terrain hits.
-			else if (!m_OwnerMO->m_IgnoreTerrain && (hitMaterialID = g_SceneMan.GetTerrMatter(intPos[X], intPos[Y]))) {
+			else if (!m_OwnerMO->m_IgnoreTerrain && (hitMaterialID = readTerrainMatter(intPos[X], intPos[Y]))) {
 				if (hitMaterialID != g_MaterialAir) {
 					m_OwnerMO->SetHitWhatTerrMaterial(hitMaterialID);
 				}
@@ -948,7 +986,7 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 					}
 
 					// Undo scene wrapping, if necessary
-					g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
+					wrapPosition(intPos[X], intPos[Y]);
 
 					// Check if particle is sticky and should adhere to where it collided
 					if (!m_OwnerMO->IsMissionCritical() && velocity.MagnitudeIsGreaterThan(1.0F)) {
@@ -980,9 +1018,9 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 					}
 
 					// Check for and react upon a collision in the dominant direction of travel.
-					if (delta[dom] && ((dom == X && g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y])) || (dom == Y && g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y])))) {
+					if (delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
 						hit[dom] = true;
-						domMaterialID = (dom == X) ? g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y]) : g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y]);
+						domMaterialID = (dom == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						domMaterial = g_SceneMan.GetMaterialFromID(domMaterialID);
 
 						// Bounce according to the collision.
@@ -990,9 +1028,9 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 					}
 
 					// Check for and react upon a collision in the submissive direction of travel.
-					if (subStepped && delta[sub] && ((sub == X && g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y])) || (sub == Y && g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y])))) {
+					if (subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
 						hit[sub] = true;
-						subMaterialID = (sub == X) ? g_SceneMan.GetTerrMatter(hitPos[X], intPos[Y]) : g_SceneMan.GetTerrMatter(intPos[X], hitPos[Y]);
+						subMaterialID = (sub == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						subMaterial = g_SceneMan.GetMaterialFromID(subMaterialID);
 
 						// Bounce according to the collision.

@@ -1307,6 +1307,9 @@ void MovableMan::Update() {
 
 	m_SimUpdateFrameNumber++;
 
+	// Per-object script timings are only needed while the on-screen performance stats are visible.
+	const bool measureScriptUpdates = g_PerformanceMan.IsShowingPerformanceStats();
+
 	// ---TEMP ---
 	// These are here for multithreaded AI, but will be unnecessary when multithreaded-sim-and-render is in!
 	// Clear the MO color layer only if this is a drawn update. Nothing gets drawn when headless, so neither is the MO color layer.
@@ -1447,9 +1450,13 @@ void MovableMan::Update() {
 			for (Actor* actor: m_Actors) {
 				actor->Update();
 
-				g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 				actor->UpdateScripts();
-				g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 
 				actor->ApplyImpulses();
 			}
@@ -1465,9 +1472,13 @@ void MovableMan::Update() {
 			for (iIt = m_Items.begin(); iIt != m_Items.end(); ++iIt, ++count) {
 				(*iIt)->Update();
 
-				g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 				(*iIt)->UpdateScripts();
-				g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 
 				(*iIt)->ApplyImpulses();
 				if (count <= itemLimit) {
@@ -1484,9 +1495,13 @@ void MovableMan::Update() {
 			for (MovableObject* particle: m_Particles) {
 				particle->Update();
 
-				g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 				particle->UpdateScripts();
-				g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				if (measureScriptUpdates) {
+					g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
+				}
 
 				particle->ApplyImpulses();
 				particle->RestDetection();

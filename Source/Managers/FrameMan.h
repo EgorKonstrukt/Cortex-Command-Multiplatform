@@ -366,6 +366,8 @@ namespace RTE {
 		std::unique_ptr<SDL_Surface, SurfaceDeleter> m_ScreenDumpBuffer; //!< Temporary buffer for making quick screencaps. This is used for color conversion between 32bpp and 24bpp so we can save the file.
 		std::unique_ptr<BITMAP, BitmapDeleter> m_WorldDumpBuffer; //!< Temporary buffer for making whole scene screencaps.
 		std::unique_ptr<BITMAP, BitmapDeleter> m_ScenePreviewDumpGradient; //!< BITMAP for the scene preview sky gradient (easier to load from a pre-made file because it's dithered).
+		std::unique_ptr<Shader> m_BackgroundShader; //!< Cached background shader, cloned from its preset on first use instead of every frame.
+		const void* m_BackgroundShaderSource = nullptr; //!< Preset the cached background shader was cloned from, used to detect hot reloads.
 		std::unique_ptr<BITMAP, BitmapDeleter> m_ScreenDumpNamePlaceholder; //!< Dummy BITMAP for keeping naming continuity when saving ScreenDumps with multi-threading.
 
 		std::shared_ptr<RenderTarget> m_BackBuffer; //!< Main render backbuffer.

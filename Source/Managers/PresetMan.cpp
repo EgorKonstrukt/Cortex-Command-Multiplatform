@@ -43,6 +43,7 @@ void PresetMan::Clear() {
 	m_TotalGroupRegister.clear();
 	m_LastReloadedEntityPresetInfo.fill("");
 	m_ReloadEntityPresetCalledThisUpdate = false;
+	m_PresetLoadTimings.clear();
 }
 
 /*
@@ -177,6 +178,22 @@ bool PresetMan::LoadAllDataModules() {
 		g_ConsoleMan.PrintString("Module load duration is: " + std::to_string(moduleLoadElapsedTime.count()) + "ms");
 	}
 	return true;
+}
+
+void PresetMan::WritePresetLoadProfile(const std::string& filePath) const {
+	std::vector<std::pair<std::string, LoadTiming>> sortedTimings(m_PresetLoadTimings.begin(), m_PresetLoadTimings.end());
+	std::sort(sortedTimings.begin(), sortedTimings.end(), [](const auto& left, const auto& right) { return left.second.TimeMicroseconds > right.second.TimeMicroseconds; });
+
+	std::ofstream report(filePath, std::ios::out | std::ios::trunc);
+	if (!report.is_open()) {
+		return;
+	}
+	report << "Preset loading time by class, sorted by total time\n";
+	report << std::left << std::setw(48) << "Class" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Count" << std::setw(12) << "Avg us" << "\n";
+	for (const auto& [className, timing]: sortedTimings) {
+		report << std::left << std::setw(48) << className << std::right << std::setw(12) << std::fixed << std::setprecision(3) << static_cast<double>(timing.TimeMicroseconds) / 1000.0 << std::setw(10) << timing.CallCount << std::setw(12)
+		       << std::setprecision(1) << (timing.CallCount > 0 ? static_cast<double>(timing.TimeMicroseconds) / static_cast<double>(timing.CallCount) : 0.0) << "\n";
+	}
 }
 
 const DataModule* PresetMan::GetDataModule(int whichModule) {
@@ -363,7 +380,14 @@ const Entity* PresetMan::GetEntityPreset(Reader& reader) {
 
 		// Try to read in the preset instance's data from the reader
 		PROFILE_SCOPE("Preset Instance Load");
-		if (pNewInstance && pNewInstance->Create(reader, false) < 0) {
+		const std::chrono::steady_clock::time_point loadStart = std::chrono::steady_clock::now();
+		const int createResult = pNewInstance ? pNewInstance->Create(reader, false) : -1;
+		if (pNewInstance) {
+			LoadTiming& timing = m_PresetLoadTimings[pNewInstance->GetClassName()];
+			timing.TimeMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - loadStart).count();
+			timing.CallCount++;
+		}
+		if (pNewInstance && createResult < 0) {
 			// Abort loading if we can't create entity and it's not in a module that allows ignoring missing items.
 			if (!g_PresetMan.GetDataModule(whichModule)->GetIgnoreMissingItems())
 				RTEAbort("Reading of a preset instance \"" + pNewInstance->GetPresetName() + "\" of class " + pNewInstance->GetClassName() + " failed in file " + reader.GetCurrentFilePath() + ", shortly before line #" + reader.GetCurrentFileLine());

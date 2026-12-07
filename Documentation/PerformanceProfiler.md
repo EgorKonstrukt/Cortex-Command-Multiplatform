@@ -15,7 +15,10 @@ The profiler lives in `Source/System/Profiler.h` and `Source/System/Profiler.cpp
 | `-profile-csv <file>` | Records and writes a CSV export to `<file>` (also enables profiling). |
 
 The text report defaults to `ProfileReport.txt` when only `-profile` is given. When a report path is
-set, a per-script breakdown is written next to it as `<file>.scripts.txt`.
+set, two extra reports are written next to it:
+
+- `<file>.scripts.txt` - per-script Lua time and call count, sorted by total time.
+- `<file>.presets.txt` - per-class preset loading time, sorted by total time.
 
 Profiling is off by default. When off, a `PROFILE_SCOPE` costs one relaxed atomic load and one
 branch.

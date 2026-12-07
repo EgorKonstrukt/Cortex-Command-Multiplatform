@@ -7,6 +7,7 @@
 #include "raylib/rlgl.h"
 
 #include <array>
+#include <unordered_map>
 
 namespace RTE {
 	class Shader: public Entity {
@@ -211,6 +212,8 @@ namespace RTE {
 		void ApplyDefaultUniforms();
 
 		std::array<int, RL_SHADER_LOC_COUNT> m_Locations{};
+
+		mutable std::unordered_map<std::string, int32_t> m_UniformLocationCache; //!< Cached glGetUniformLocation results, keyed by uniform name.
 
 		GLint m_TextureUniform{0}; //!< Location of the texture uniform (sampler2d rteTexture).
 		GLint m_ColorUniform{0}; //!< Location of the colormod uniform (vec4 rteColor).
