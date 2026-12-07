@@ -5,6 +5,7 @@
 #include "SceneMan.h"
 #include "FrameMan.h"
 #include "Draw.h"
+#include "Profiler.h"
 
 using namespace RTE;
 
@@ -433,6 +434,7 @@ void MOSprite::SetAllSpritePixelIndexes(int whichFrame, int colorIndex, int igno
 }
 
 void MOSprite::Update() {
+	PROFILE_SCOPE("MOSprite Update");
 	MovableObject::Update();
 
 	// First, check that the sprite has enough frames to even have an animation and override the setting if not

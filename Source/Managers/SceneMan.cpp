@@ -17,6 +17,7 @@
 #include "Atom.h"
 #include "Material.h"
 #include "SoundContainer.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -361,10 +362,8 @@ BITMAP* SceneMan::GetDebugBitmap() const {
 unsigned char SceneMan::GetTerrMatter(int pixelX, int pixelY) {
 	RTEAssert(m_pCurrentScene, "Trying to get terrain matter before there is a scene or terrain!");
 
-	WrapPosition(pixelX, pixelY);
-
-	if (m_pDebugLayer && m_DrawPixelCheckVisualizations) {
-		m_pDebugLayer->SetPixel(pixelX, pixelY, 5);
+	if (!m_pCurrentScene) {
+		return g_MaterialAir;
 	}
 
 	BITMAP* pTMatBitmap = m_pCurrentScene->GetTerrain()->GetMaterialBitmap();
@@ -372,9 +371,30 @@ unsigned char SceneMan::GetTerrMatter(int pixelX, int pixelY) {
 		return g_MaterialAir;
 	}
 
+	const int bitmapWidth = pTMatBitmap->w;
+	const int bitmapHeight = pTMatBitmap->h;
+
+	// Same wrapping rules as SceneLayer::WrapPosition, done inline to avoid the per-pixel call chain.
+	if (m_pCurrentScene->WrapsX() && (pixelX < 0 || pixelX >= bitmapWidth)) {
+		pixelX %= bitmapWidth;
+		if (pixelX < 0) {
+			pixelX += bitmapWidth;
+		}
+	}
+	if (m_pCurrentScene->WrapsY() && (pixelY < 0 || pixelY >= bitmapHeight)) {
+		pixelY %= bitmapHeight;
+		if (pixelY < 0) {
+			pixelY += bitmapHeight;
+		}
+	}
+
+	if (m_pDebugLayer && m_DrawPixelCheckVisualizations) {
+		m_pDebugLayer->SetPixel(pixelX, pixelY, 5);
+	}
+
 	// If it's still below or to the sides out of bounds after
 	// what is supposed to be wrapped, shit is out of bounds.
-	if (pixelX < 0 || pixelX >= pTMatBitmap->w || pixelY >= pTMatBitmap->h)
+	if (pixelX < 0 || pixelX >= bitmapWidth || pixelY >= bitmapHeight)
 		return g_MaterialAir;
 
 	// If above terrain bitmap, return air material.
@@ -1043,6 +1063,7 @@ void SceneMan::RestoreUnseenBox(const int posX, const int posY, const int width,
 }
 
 bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray, Vector& endPos, int strengthLimit, int skip) {
+	PROFILE_SCOPE("SceneMan CastTerrainPenetrationRay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool stopped = false;
@@ -1132,6 +1153,7 @@ bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray,
 
 // TODO Every raycast should use some shared line drawing method (or maybe something more efficient if it exists, that needs looking into) instead of having a ton of duplicated code.
 bool SceneMan::CastUnseenRay(int team, const Vector& start, const Vector& ray, Vector& endPos, int strengthLimit, int skip, bool reveal) {
+	PROFILE_SCOPE("SceneMan CastUnseenRay");
 	if (!m_pCurrentScene->GetUnseenLayer(team))
 		return false;
 
@@ -1246,6 +1268,7 @@ bool SceneMan::CastUnseeRay(int team, const Vector& start, const Vector& ray, Ve
 }
 
 bool SceneMan::CastMaterialRay(const Vector& start, const Vector& ray, unsigned char material, Vector& result, int skip, bool wrap) {
+	PROFILE_SCOPE("SceneMan CastMaterialRay");
 
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
@@ -1340,6 +1363,7 @@ float SceneMan::CastMaterialRay(const Vector& start, const Vector& ray, unsigned
 }
 
 bool SceneMan::CastNotMaterialRay(const Vector& start, const Vector& ray, unsigned char material, Vector& result, int skip, bool checkMOs) {
+	PROFILE_SCOPE("SceneMan CastNotMaterialRay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool foundPixel = false;
@@ -1433,6 +1457,7 @@ float SceneMan::CastNotMaterialRay(const Vector& start, const Vector& ray, unsig
 }
 
 float SceneMan::CastStrengthSumRay(const Vector& start, const Vector& end, int skip, unsigned char ignoreMaterial) {
+	PROFILE_SCOPE("SceneMan CastStrengthSumRay");
 	Vector ray = g_SceneMan.ShortestDistance(start, end);
 	float strengthSum = 0;
 
@@ -1517,6 +1542,7 @@ float SceneMan::CastMaxStrengthRay(const Vector& start, const Vector& end, int s
 }
 
 const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const Vector& end, int skip, unsigned char ignoreMaterial) {
+	PROFILE_SCOPE("SceneMan CastMaxStrengthRayMaterial");
 	Vector ray = g_SceneMan.ShortestDistance(start, end);
 	const Material* strongestMaterial = GetMaterialFromID(MaterialColorKeys::g_MaterialAir);
 
@@ -1532,6 +1558,19 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 		return strongestMaterial;
 	}
 
+	// Hoist the terrain access state out of the per-pixel loop. The loop used to go through
+	// GetTerrMatter, which repeats these checks, an assert and two calls for every pixel.
+	BITMAP* materialBitmap = m_pCurrentScene ? m_pCurrentScene->GetTerrain()->GetMaterialBitmap() : nullptr;
+	const int bitmapWidth = materialBitmap ? materialBitmap->w : 0;
+	const int bitmapHeight = materialBitmap ? materialBitmap->h : 0;
+	const bool wrapX = m_pCurrentScene && m_pCurrentScene->WrapsX();
+	const bool wrapY = m_pCurrentScene && m_pCurrentScene->WrapsY();
+	const bool drawRayCastDebug = m_pDebugLayer && m_DrawRayCastVisualizations;
+
+	// Integrity by material ID, so the loop doesn't chase material pointers for every solid pixel.
+	const std::array<float, c_PaletteEntriesNumber>& materialIntegrity = GetMaterialIntegrityCache();
+	float strongestIntegrity = materialIntegrity[g_MaterialAir];
+
 	/////////////////////////////////////////////////////
 	// Bresenham's line drawing algorithm preparation
 
@@ -1575,22 +1614,37 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 
 		// Only check pixel if we're not due to skip any, or if this is the last pixel
 		if (++skipped > skip || domSteps + 1 == delta[dom]) {
-			// Scene wrapping, if necessary
-			g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
+			int pixelX = intPos[X];
+			int pixelY = intPos[Y];
 
-			// Sum all strengths
-			unsigned char materialID = GetTerrMatter(intPos[X], intPos[Y]);
-			if (materialID != g_MaterialAir && materialID != ignoreMaterial) {
-				const Material* foundMaterial = GetMaterialFromID(materialID);
-				if (foundMaterial->GetIntegrity() > strongestMaterial->GetIntegrity()) {
-					strongestMaterial = foundMaterial;
+			// Scene wrapping, same rules as SceneLayer::WrapPosition.
+			if (wrapX && bitmapWidth > 0 && (pixelX < 0 || pixelX >= bitmapWidth)) {
+				pixelX %= bitmapWidth;
+				if (pixelX < 0) {
+					pixelX += bitmapWidth;
+				}
+			}
+			if (wrapY && bitmapHeight > 0 && (pixelY < 0 || pixelY >= bitmapHeight)) {
+				pixelY %= bitmapHeight;
+				if (pixelY < 0) {
+					pixelY += bitmapHeight;
+				}
+			}
+			intPos[X] = pixelX;
+			intPos[Y] = pixelY;
+
+			if (materialBitmap && pixelX >= 0 && pixelX < bitmapWidth && pixelY >= 0 && pixelY < bitmapHeight) {
+				const unsigned char materialID = materialBitmap->line[pixelY][pixelX];
+				if (materialID != g_MaterialAir && materialID != ignoreMaterial && materialIntegrity[materialID] > strongestIntegrity) {
+					strongestMaterial = GetMaterialFromID(materialID);
+					strongestIntegrity = materialIntegrity[materialID];
 				}
 			}
 
 			skipped = 0;
 
-			if (m_pDebugLayer && m_DrawRayCastVisualizations) {
-				m_pDebugLayer->SetPixel(intPos[X], intPos[Y], 13);
+			if (drawRayCastDebug) {
+				m_pDebugLayer->SetPixel(pixelX, pixelY, 13);
 			}
 		}
 	}
@@ -1599,11 +1653,11 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 }
 
 bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float strength, Vector& result, int skip, unsigned char ignoreMaterial, bool wrap) {
+	PROFILE_SCOPE("SceneMan CastStrengthRay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool foundPixel = false;
 	unsigned char materialID;
-	Material const* foundMaterial;
 
 	intPos[X] = std::floor(start.m_X);
 	intPos[Y] = std::floor(start.m_Y);
@@ -1613,6 +1667,16 @@ bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float str
 	if (delta[X] == 0 && delta[Y] == 0)
 		return false;
 
+	// Hoisted terrain access state. GetTerrMatter used to repeat these checks and calls for every pixel.
+	BITMAP* materialBitmap = m_pCurrentScene ? m_pCurrentScene->GetTerrain()->GetMaterialBitmap() : nullptr;
+	const int bitmapWidth = materialBitmap ? materialBitmap->w : 0;
+	const int bitmapHeight = materialBitmap ? materialBitmap->h : 0;
+	const bool wrapX = m_pCurrentScene && m_pCurrentScene->WrapsX();
+	const bool wrapY = m_pCurrentScene && m_pCurrentScene->WrapsY();
+	const bool drawRayCastDebug = m_pDebugLayer && m_DrawRayCastVisualizations;
+	const std::array<float, c_PaletteEntriesNumber>& materialIntegrity = GetMaterialIntegrityCache();
+	(void) wrap;
+
 	/////////////////////////////////////////////////////
 	// Bresenham's line drawing algorithm preparation
 
@@ -1656,30 +1720,38 @@ bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float str
 
 		// Only check pixel if we're not due to skip any, or if this is the last pixel
 		if (++skipped > skip || domSteps + 1 == delta[dom]) {
-			// Scene wrapping, if necessary
-			if (wrap)
-				g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
+			int pixelX = intPos[X];
+			int pixelY = intPos[Y];
 
-			materialID = GetTerrMatter(intPos[X], intPos[Y]);
-			// Ignore the ignore material
-			if (materialID != ignoreMaterial) {
-				// Get the material object
-				foundMaterial = GetMaterialFromID(materialID);
+			if (wrapX && bitmapWidth > 0 && (pixelX < 0 || pixelX >= bitmapWidth)) {
+				pixelX %= bitmapWidth;
+				if (pixelX < 0) {
+					pixelX += bitmapWidth;
+				}
+			}
+			if (wrapY && bitmapHeight > 0 && (pixelY < 0 || pixelY >= bitmapHeight)) {
+				pixelY %= bitmapHeight;
+				if (pixelY < 0) {
+					pixelY += bitmapHeight;
+				}
+			}
+			intPos[X] = pixelX;
+			intPos[Y] = pixelY;
 
-				// See if we found a pixel of equal or more strength than the threshold
-				if (foundMaterial->GetIntegrity() >= strength) {
-					// Save result and report success
+			if (materialBitmap && pixelX >= 0 && pixelX < bitmapWidth && pixelY >= 0 && pixelY < bitmapHeight) {
+				materialID = materialBitmap->line[pixelY][pixelX];
+				// Ignore the ignore material, and stop on a pixel of equal or more strength than the threshold.
+				if (materialID != ignoreMaterial && materialIntegrity[materialID] >= strength) {
 					foundPixel = true;
-					result.SetXY(intPos[X], intPos[Y]);
-					// Save last ray pos
-					s_LastRayHitPos.SetXY(intPos[X], intPos[Y]);
+					result.SetXY(pixelX, pixelY);
+					s_LastRayHitPos.SetXY(pixelX, pixelY);
 					break;
 				}
 			}
 			skipped = 0;
 
-			if (m_pDebugLayer && m_DrawRayCastVisualizations) {
-				m_pDebugLayer->SetPixel(intPos[X], intPos[Y], 13);
+			if (drawRayCastDebug) {
+				m_pDebugLayer->SetPixel(pixelX, pixelY, 13);
 			}
 		}
 	}
@@ -1692,6 +1764,7 @@ bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float str
 }
 
 bool SceneMan::CastWeaknessRay(const Vector& start, const Vector& ray, float strength, Vector& result, int skip, bool wrap) {
+	PROFILE_SCOPE("SceneMan CastWeaknessRay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool foundPixel = false;
@@ -1782,6 +1855,7 @@ bool SceneMan::CastWeaknessRay(const Vector& start, const Vector& ray, float str
 }
 
 MOID SceneMan::CastMORay(const Vector& start, const Vector& ray, const std::vector<MOID>& ignoreMOIDs, int ignoreTeam, unsigned char ignoreMaterial, bool ignoreAllTerrain, int skip) {
+	PROFILE_SCOPE("SceneMan CastMORay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	MOID hitMOID = g_NoMOID;
@@ -1883,6 +1957,7 @@ MOID SceneMan::CastMORay(const Vector& start, const Vector& ray, const std::vect
 }
 
 bool SceneMan::CastFindMORay(const Vector& start, const Vector& ray, MOID targetMOID, Vector& resultPos, unsigned char ignoreMaterial, bool ignoreAllTerrain, int skip, bool findChildMOIDs) {
+	PROFILE_SCOPE("SceneMan CastFindMORay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	MOID hitMOID = g_NoMOID;
@@ -1975,6 +2050,7 @@ bool SceneMan::CastFindMORay(const Vector& start, const Vector& ray, MOID target
 }
 
 const std::vector<MovableObject*>*  SceneMan::CastAllMOsRay(const Vector& start, const Vector& ray, const std::vector<MOID>& ignoreMOIDs, int ignoreTeam, unsigned char ignoreMaterial, bool ignoreAllTerrain, int skip) const {
+	PROFILE_SCOPE("SceneMan CastAllMOsRay");
 	std::vector<MovableObject*>* vectorForLua = new std::vector<MovableObject*>();
 
 	const SpatialPartitionGrid& partitionGrid = GetMOIDGrid();
@@ -2077,6 +2153,7 @@ const std::vector<MovableObject*>*  SceneMan::CastAllMOsRay(const Vector& start,
 }
 
 float SceneMan::CastObstacleRay(const Vector& start, const Vector& ray, Vector& obstaclePos, Vector& freePos, const std::vector<MOID>& ignoreMOIDs, int ignoreTeam, unsigned char ignoreMaterial, int skip) {
+	PROFILE_SCOPE("SceneMan CastObstacleRay");
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool hitObstacle = false;

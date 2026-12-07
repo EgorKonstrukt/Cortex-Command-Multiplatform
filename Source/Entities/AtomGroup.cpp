@@ -5,6 +5,7 @@
 #include "MOSRotating.h"
 #include "LimbPath.h"
 #include "ConsoleMan.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -323,6 +324,7 @@ float AtomGroup::Travel(float travelTime, bool callOnBounce, bool callOnSink) {
 // TODO: Break down and rework this trainwreck.
 float AtomGroup::Travel(Vector& position, Vector& velocity, Matrix& rotation, float& angularVel, bool& didWrap, Vector& totalImpulse, float mass, float travelTime, bool callOnBounce, bool callOnSink) {
 	ZoneScoped;
+	PROFILE_SCOPE("AtomGroup Travel");
 
 	RTEAssert(m_OwnerMOSR, "Tried to travel an AtomGroup that has no parent!");
 

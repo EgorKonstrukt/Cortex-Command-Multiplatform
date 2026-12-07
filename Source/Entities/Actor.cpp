@@ -25,6 +25,7 @@
 
 #include "GUI.h"
 #include "AllegroBitmap.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -1098,6 +1099,7 @@ void Actor::OnNewMovePath() {
 }
 
 void Actor::PreControllerUpdate() {
+	PROFILE_SCOPE("Actor PreControllerUpdate");
 	if (m_PathRequest && m_PathRequest->complete) {
 		m_MovePath = const_cast<std::list<Vector>&>(m_PathRequest->path);
 		m_PathRequest.reset();
@@ -1113,6 +1115,7 @@ void Actor::PreControllerUpdate() {
 
 void Actor::Update() {
 	ZoneScoped;
+	PROFILE_SCOPE("Actor Update");
 
 	/////////////////////////////////
 	// Hit Body update and handling

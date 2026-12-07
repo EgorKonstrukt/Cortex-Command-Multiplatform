@@ -18,6 +18,7 @@
 
 #include "EditorActivity.h"
 #include "SceneEditor.h"
+#include "Profiler.h"
 #include "AreaEditor.h"
 #include "GibEditor.h"
 #include "ActorEditor.h"
@@ -636,6 +637,7 @@ void ActivityMan::LateUpdateGlobalScripts() const {
 }
 
 void ActivityMan::Update() {
+	PROFILE_SCOPE("ActivityMan Update");
 	g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ActivityUpdate);
 	if (m_Activity) {
 		m_Activity->Update();

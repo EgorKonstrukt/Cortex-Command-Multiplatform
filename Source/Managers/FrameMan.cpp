@@ -19,6 +19,7 @@
 #include "System.h"
 
 #include "RenderTarget.h"
+#include "Profiler.h"
 
 #include "GUI.h"
 #include "AllegroBitmap.h"
@@ -197,6 +198,7 @@ void FrameMan::Destroy() {
 }
 
 void FrameMan::Update() {
+	PROFILE_SCOPE("FrameMan Update");
 	// Remove all scheduled primitives, those will be re-added by updates from other entities.
 	// This needs to happen here, otherwise if there are multiple sim updates during a single frame duplicates will be added to the primitive queue.
 	g_PrimitiveMan.ClearPrimitivesQueue();
@@ -810,6 +812,7 @@ void FrameMan::UpdateScreenOffsetForSplitScreen(int playerScreen, Vector& screen
 void FrameMan::Draw() {
 	ZoneScopedN("Draw");
 	TracyGpuZone("FrameMan::Draw");
+	PROFILE_SCOPE("FrameMan Draw");
 
 	// rlSetShader(rlGetShaderIdDefault(), rlGetShaderLocsDefault());
 	Shader backgroundShader;

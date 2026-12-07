@@ -55,6 +55,7 @@
 #include "DeterminismChecker.h"
 
 #include "RenderTarget.h"
+#include "Profiler.h"
 #include "tracy/Tracy.hpp"
 
 #include "imgui_impl_sdl3.h"
@@ -83,7 +84,9 @@ static bool s_QuitWhenActivityOver = false;
 /// Initializes all the essential managers.
 /// </summary>
 void InitializeManagers() {
-	ThreadMan::Construct();
+	{
+		PROFILE_SCOPE("Managers Construct");
+		ThreadMan::Construct();
 	TimerMan::Construct();
 	PresetMan::Construct();
 	SettingsMan::Construct();
@@ -105,30 +108,76 @@ void InitializeManagers() {
 	MenuMan::Construct();
 	CameraMan::Construct();
 	ActivityMan::Construct();
-	LoadingScreen::Construct();
+		LoadingScreen::Construct();
+	}
 
+	{
+		PROFILE_SCOPE("g_ThreadMan Initialize");
 	g_ThreadMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_SettingsMan Initialize");
 	g_SettingsMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_WindowMan Initialize");
 	g_WindowMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_GLResourceMan Initialize");
 	g_GLResourceMan.Initialize();
+	}
 
+	{
+		PROFILE_SCOPE("g_LuaMan Initialize");
 	g_LuaMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_TimerMan Initialize");
 	g_TimerMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_FrameMan Initialize");
 	g_FrameMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_PostProcessMan Initialize");
 	g_PostProcessMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_PerformanceMan Initialize");
 	g_PerformanceMan.Initialize();
+	}
 
 	if (g_AudioMan.Initialize()) {
 		g_GUISound.Initialize();
 		g_MusicMan.Initialize();
 	}
 
+	{
+		PROFILE_SCOPE("g_UInputMan Initialize");
 	g_UInputMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_ConsoleMan Initialize");
 	g_ConsoleMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_SceneMan Initialize");
 	g_SceneMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_MovableMan Initialize");
 	g_MovableMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_MetaMan Initialize");
 	g_MetaMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("g_MenuMan Initialize");
 	g_MenuMan.Initialize();
+	}
 
 	// Overwrite Settings.ini after all the managers are created to fully populate the file. Up until this moment Settings.ini is populated only with minimal required properties to run.
 	// If Settings.ini already exists and is fully populated, this will deal with overwriting it to apply any overrides performed by the managers at boot (e.g resolution validation).
@@ -178,6 +227,14 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 
 		if (currentArg == "-headless") {
 			System::EnableHeadlessMode();
+		} else if (currentArg == "-profile") {
+			Profiler::Instance().SetEnabled(true);
+		} else if (!lastArg && currentArg == "-profile-report") {
+			Profiler::Instance().SetReportPath(argValue[++i]);
+			Profiler::Instance().SetEnabled(true);
+		} else if (!lastArg && currentArg == "-profile-csv") {
+			Profiler::Instance().SetCsvPath(argValue[++i]);
+			Profiler::Instance().SetEnabled(true);
 		} else if (!lastArg && currentArg == "-determinism-record") {
 			DeterminismChecker::StartRecording(argValue[++i]);
 		} else if (!lastArg && currentArg == "-determinism-verify") {
@@ -367,6 +424,8 @@ void RunGameLoop() {
 	long long drawTotalTime = 0;
 
 	while (!System::IsSetToQuit()) {
+		PROFILE_SCOPE("Game Loop");
+
 		bool serverUpdated = false;
 		updateStartTime = g_TimerMan.GetAbsoluteTime();
 
@@ -382,11 +441,15 @@ void RunGameLoop() {
 		// Simulation update, as many times as the fixed update step allows in the span since last frame draw.
 		while (g_TimerMan.TimeForSimUpdate()) {
 			ZoneScopedN("Simulation Update");
+			PROFILE_SCOPE("Simulation Update");
 
 			serverUpdated = false;
 
-			g_PerformanceMan.NewPerformanceSample();
-			g_PerformanceMan.UpdateMSPSU();
+			{
+				PROFILE_SCOPE("Performance Sample");
+				g_PerformanceMan.NewPerformanceSample();
+				g_PerformanceMan.UpdateMSPSU();
+			}
 			g_TimerMan.UpdateSim();
 
 			g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::SimTotal);
@@ -397,7 +460,10 @@ void RunGameLoop() {
 
 			g_FrameMan.Update();
 
-			g_MovableMan.CompleteQueuedMOIDDrawings();
+			{
+				PROFILE_SCOPE("Complete Queued MOID Drawings");
+				g_MovableMan.CompleteQueuedMOIDDrawings();
+			}
 
 			g_ConsoleMan.Update();
 			g_ActivityMan.Update();
@@ -408,19 +474,34 @@ void RunGameLoop() {
 
 			g_LuaMan.ClearScriptTimings();
 			g_MovableMan.Update();
-			g_PerformanceMan.UpdateSortedScriptTimings(g_LuaMan.GetScriptTimings());
+			{
+				PROFILE_SCOPE("Update Sorted Script Timings");
+				g_PerformanceMan.UpdateSortedScriptTimings(g_LuaMan.GetScriptTimings());
+			}
 
-			g_AudioMan.Update();
-			g_MusicMan.Update();
+			{
+				PROFILE_SCOPE("AudioMan Update");
+				g_AudioMan.Update();
+			}
+			{
+				PROFILE_SCOPE("MusicMan Update");
+				g_MusicMan.Update();
+			}
 
-			g_ActivityMan.LateUpdateGlobalScripts();
+			{
+				PROFILE_SCOPE("Late Update Global Scripts");
+				g_ActivityMan.LateUpdateGlobalScripts();
+			}
 
 			// This is to support hot reloading entities in SceneEditorGUI. It's a bit hacky to put it in Main like this, but PresetMan has no update in which to clear the value, and I didn't want to set up a listener for the job.
 			// It's in this spot to allow it to be set by UInputMan update and ConsoleMan update, and read from ActivityMan update.
 			g_PresetMan.ClearReloadEntityPresetCalledThisUpdate();
 
 			g_PerformanceMan.StopPerformanceMeasurement(PerformanceMan::SimTotal);
-			g_UInputMan.EndFrame();
+			{
+				PROFILE_SCOPE("UInputMan EndFrame");
+				g_UInputMan.EndFrame();
+			}
 
 			if (s_SimUpdatesToQuitAfter >= 0 && g_TimerMan.GetSimUpdateCount() >= s_SimUpdatesToQuitAfter) {
 				System::SetQuit();
@@ -458,6 +539,7 @@ void RunGameLoop() {
 		drawStartTime = updateEndAndDrawStartTime;
 
 		if (!System::IsInHeadlessMode()) {
+			PROFILE_SCOPE("Draw Frame");
 			g_FrameMan.Draw();
 			g_WindowMan.DrawPostProcessBuffer();
 			g_WindowMan.UploadFrame();
@@ -465,6 +547,10 @@ void RunGameLoop() {
 
 		drawTotalTime = g_TimerMan.GetAbsoluteTime() - drawStartTime;
 		g_PerformanceMan.UpdateMSPF(updateTotalTime, drawTotalTime);
+
+		if (Profiler::Instance().IsEnabled()) {
+			Profiler::Instance().RecordFrame(static_cast<uint64_t>(g_TimerMan.GetAbsoluteTime() - updateStartTime) * 1000);
+		}
 	}
 }
 
@@ -510,11 +596,20 @@ int main(int argc, char** argv) {
 	// This comes after the early arguments because the seed can be set by them, and before the managers because the Lua states get their seeds from it.
 	SeedRNG();
 
-	InitializeManagers();
+	{
+		PROFILE_SCOPE("Initialize Managers");
+		InitializeManagers();
+	}
 
-	HandleMainArgs(argc, argv);
+	{
+		PROFILE_SCOPE("Handle Main Args");
+		HandleMainArgs(argc, argv);
+	}
 
-	g_PresetMan.LoadAllDataModules();
+	{
+		PROFILE_SCOPE("Load Data Modules");
+		g_PresetMan.LoadAllDataModules();
+	}
 
 	if (!System::IsInExternalModuleValidationMode()) {
 		// Load the different input device icons. This can't be done during UInputMan::Create() because the icon presets don't exist so we need to do this after modules are loaded.
@@ -543,6 +638,14 @@ int main(int argc, char** argv) {
 	g_ThreadMan.GetBackgroundThreadPool().wait_for_tasks();
 
 	DeterminismChecker::Stop();
+
+	{
+		PROFILE_SCOPE("Write Profile Reports");
+		Profiler::Instance().WriteReports();
+		if (Profiler::Instance().IsEnabled()) {
+			g_LuaMan.WriteScriptProfileReport(Profiler::Instance().GetReportPath() + ".scripts.txt");
+		}
+	}
 
 	DestroyManagers();
 

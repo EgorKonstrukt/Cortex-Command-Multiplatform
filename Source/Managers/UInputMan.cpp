@@ -12,6 +12,7 @@
 #include "Icon.h"
 #include "GameActivity.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -1025,6 +1026,7 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 }
 
 int UInputMan::Update() {
+	PROFILE_SCOPE("UInputMan Update");
 	for (auto& [mouseID, mouse]: m_MouseStates) {
 		mouse.relativeMotion *= m_MouseSensitivity;
 	}

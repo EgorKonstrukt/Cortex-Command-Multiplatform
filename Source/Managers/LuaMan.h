@@ -478,6 +478,10 @@ namespace RTE {
 		/// Clears Script Timings.
 		void ClearScriptTimings();
 
+		/// Writes the accumulated per-script timing data to a text file, sorted by total time.
+		/// @param filePath Path of the file to write.
+		void WriteScriptProfileReport(const std::string& filePath) const;
+
 	private:
 		static constexpr int c_MaxOpenFiles = 10; //!< The maximum number of files that can be opened with FileOpen at runtime.
 		static const std::unordered_set<std::string> c_FileAccessModes; //!< Valid file access modes when opening files with FileOpen.
@@ -486,6 +490,7 @@ namespace RTE {
 
 		LuaStateWrapper m_MasterScriptState;
 		LuaStatesArray m_ScriptStates;
+		std::unordered_map<std::string, PerformanceMan::ScriptTiming> m_TotalScriptTimings; //!< Per-script timings accumulated over the whole run, for profiling.
 
 		std::vector<std::function<void()>> m_ScriptCallbacks; //!< A list of callback functions we'll trigger before processing lua scripts. This allows other threads (i.e pathing requests) to safely trigger callbacks in lua
 		std::mutex m_ScriptCallbacksMutex; //!< Mutex to ensure multiple threads aren't modifying the script callback vector at the same time.

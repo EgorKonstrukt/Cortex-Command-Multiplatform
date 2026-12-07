@@ -9,6 +9,7 @@
 #include "WindowMan.h"
 #include "SoundSet.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include <array>
 #include <cstring>
@@ -146,6 +147,9 @@ void AudioMan::Destroy() {
 }
 
 void AudioMan::Update() {
+	if (System::IsInHeadlessMode()) {
+		return; // No audio device is opened when headless, so there is nothing to mix or position.
+	}
 	if (m_AudioEnabled) {
 		FMOD_RESULT status = FMOD_OK;
 
@@ -193,7 +197,10 @@ void AudioMan::Update() {
 				listenerNumber++;
 			}
 
-			Update3DEffectsForSFXChannels();
+			{
+				PROFILE_SCOPE("Audio 3D Effects");
+				Update3DEffectsForSFXChannels();
+			}
 		} else {
 			if (!m_CurrentActivityHumanPlayerPositions.empty()) {
 				m_CurrentActivityHumanPlayerPositions.clear();
@@ -205,7 +212,10 @@ void AudioMan::Update() {
 			}
 		}
 
-		status = status == FMOD_OK ? m_AudioSystem->update() : status;
+		{
+			PROFILE_SCOPE("FMOD System Update");
+			status = status == FMOD_OK ? m_AudioSystem->update() : status;
+		}
 		if (status != FMOD_OK) {
 			g_ConsoleMan.PrintString("ERROR: Could not update AudioMan due to FMOD error: " + std::string(FMOD_ErrorString(status)));
 		}

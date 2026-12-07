@@ -14,6 +14,7 @@
 #include "PostProcessMan.h"
 #include "FrameMan.h"
 #include "Draw.h"
+#include "Profiler.h"
 
 #include "RTEError.h"
 
@@ -1291,6 +1292,7 @@ bool MOSRotating::DeepCheck(bool makeMOPs, int skipMOP, int maxMOPs) {
 }
 
 void MOSRotating::Travel() {
+	PROFILE_SCOPE("MOSRotating Travel");
 	MOSprite::Travel();
 
 	// Pinned objects don't travel!
@@ -1372,6 +1374,7 @@ void MOSRotating::PostTravel() {
 }
 
 void MOSRotating::Update() {
+	PROFILE_SCOPE("MOSRotating Update");
 	MOSprite::Update();
 
 	if (m_InheritEffectRotAngle) {

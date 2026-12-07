@@ -28,5 +28,6 @@ sources += files(
 'Matrix.cpp',
 'Serializable.cpp',
 'PieQuadrant.cpp',
+'Profiler.cpp',
 'SpatialPartitionGrid.cpp',
 )

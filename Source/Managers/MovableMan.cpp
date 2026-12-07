@@ -22,6 +22,7 @@
 #include "ThreadMan.h"
 #include "DeterminismChecker.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -1297,6 +1298,7 @@ void MovableMan::ReloadLuaScripts() {
 
 void MovableMan::Update() {
 	ZoneScoped;
+	PROFILE_SCOPE("MovableMan Update");
 
 	// Don't update if paused
 	if (g_ActivityMan.GetActivity() && g_ActivityMan.ActivityPaused()) {
@@ -1371,6 +1373,7 @@ void MovableMan::Update() {
 	g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ScriptsUpdate);
 	{
 		ZoneScopedN("Multithreaded Scripts Update");
+		PROFILE_SCOPE("Multithreaded Scripts Update");
 
 		const std::string threadedUpdate = "ThreadedUpdate"; // avoid string reconstruction
 
@@ -1406,6 +1409,7 @@ void MovableMan::Update() {
 
 	{
 		ZoneScopedN("Multithreaded Scripts SyncedUpdate");
+		PROFILE_SCOPE("Multithreaded Scripts SyncedUpdate");
 
 		const std::string syncedUpdate = "SyncedUpdate"; // avoid string reconstruction
 
@@ -1437,6 +1441,7 @@ void MovableMan::Update() {
 	{
 		{
 			ZoneScopedN("Actors Update");
+			PROFILE_SCOPE("Actors Update");
 
 			g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ActorsUpdate);
 			for (Actor* actor: m_Actors) {
@@ -1453,6 +1458,7 @@ void MovableMan::Update() {
 
 		{
 			ZoneScopedN("Items Update");
+			PROFILE_SCOPE("Items Update");
 
 			int count = 0;
 			int itemLimit = m_Items.size() - m_MaxDroppedItems;
@@ -1472,6 +1478,7 @@ void MovableMan::Update() {
 
 		{
 			ZoneScopedN("Particles Update");
+			PROFILE_SCOPE("Particles Update");
 
 			g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ParticlesUpdate);
 			for (MovableObject* particle: m_Particles) {
@@ -1493,6 +1500,7 @@ void MovableMan::Update() {
 
 		{
 			ZoneScopedN("Post Update");
+			PROFILE_SCOPE("Post Update");
 
 			for (Actor* actor: m_Actors) {
 				actor->PostUpdate();
@@ -1516,6 +1524,7 @@ void MovableMan::Update() {
 
 	{
 		ZoneScopedN("MO Transfer and Deletion");
+		PROFILE_SCOPE("MO Transfer and Deletion");
 
 		{
 			// Actors
@@ -1749,10 +1758,12 @@ void MovableMan::SortAddedMOs() {
 
 void MovableMan::Travel() {
 	ZoneScoped;
+	PROFILE_SCOPE("MovableMan Travel");
 
 	// Travel Actors
 	{
 		ZoneScopedN("Actors Travel");
+		PROFILE_SCOPE("Actors Travel");
 
 		g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ActorsTravel);
 		for (auto aIt = m_Actors.begin(); aIt != m_Actors.end(); ++aIt) {
@@ -1770,6 +1781,7 @@ void MovableMan::Travel() {
 	// Travel items
 	{
 		ZoneScopedN("Items Travel");
+		PROFILE_SCOPE("Items Travel");
 
 		for (auto iIt = m_Items.begin(); iIt != m_Items.end(); ++iIt) {
 			if (!((*iIt)->IsUpdated())) {
@@ -1785,6 +1797,7 @@ void MovableMan::Travel() {
 	// Travel particles
 	{
 		ZoneScopedN("Particles Travel");
+		PROFILE_SCOPE("Particles Travel");
 
 		g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ParticlesTravel);
 		for (auto parIt = m_Particles.begin(); parIt != m_Particles.end(); ++parIt) {
@@ -1802,25 +1815,34 @@ void MovableMan::Travel() {
 
 void MovableMan::UpdateControllers() {
 	ZoneScoped;
+	PROFILE_SCOPE("Update Controllers");
 
 	g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ActorsAI);
 	{
-		for (Actor* actor: m_Actors) {
-			actor->GetController()->Update();
+		{
+			PROFILE_SCOPE("Controller Update");
+			for (Actor* actor: m_Actors) {
+				actor->GetController()->Update();
+			}
 		}
 
 		g_LuaMan.SetThreadLuaStateOverride(&g_LuaMan.GetMasterScriptState());
 		g_LuaMan.GetMasterScriptState().SetRunningAI(true);
-		for (Actor* actor: m_Actors) {
-			if (actor->GetLuaState() == &g_LuaMan.GetMasterScriptState() && actor->GetController()->ShouldUpdateAIThisFrame()) {
-				actor->RunScriptedFunctionInAppropriateScripts("ThreadedUpdateAI", false, true, {}, {}, {});
+		{
+			PROFILE_SCOPE("Threaded AI (master)");
+			for (Actor* actor: m_Actors) {
+				if (actor->GetLuaState() == &g_LuaMan.GetMasterScriptState() && actor->GetController()->ShouldUpdateAIThisFrame()) {
+					actor->RunScriptedFunctionInAppropriateScripts("ThreadedUpdateAI", false, true, {}, {}, {});
+				}
 			}
 		}
 		g_LuaMan.GetMasterScriptState().SetRunningAI(false);
 		g_LuaMan.SetThreadLuaStateOverride(nullptr);
 
 		LuaStatesArray& luaStates = g_LuaMan.GetThreadedScriptStates();
-		g_ThreadMan.GetPriorityThreadPool().parallelize_loop(luaStates.size(),
+		{
+			PROFILE_SCOPE("Threaded AI (workers)");
+			g_ThreadMan.GetPriorityThreadPool().parallelize_loop(luaStates.size(),
 		                                                     [&](int start, int end) {
 			                                                     RTEAssert(start + 1 == end, "Threaded script state being updated across multiple threads!");
 			                                                     LuaStateWrapper& luaState = luaStates[start];
@@ -1835,15 +1857,19 @@ void MovableMan::UpdateControllers() {
 			                                                     g_LuaMan.SetThreadLuaStateOverride(nullptr);
 		                                                     })
 		    .wait();
+		}
 
 		SortAddedMOs();
 
-		for (Actor* actor: m_Actors) {
-			LuaStateWrapper* luaState = actor->GetLuaState();
-			if (luaState && actor->GetController()->ShouldUpdateAIThisFrame()) {
-				luaState->SetRunningAI(true);
-				actor->RunScriptedFunctionInAppropriateScripts("UpdateAI", false, true, {}, {}, {});
-				luaState->SetRunningAI(false);
+		{
+			PROFILE_SCOPE("UpdateAI");
+			for (Actor* actor: m_Actors) {
+				LuaStateWrapper* luaState = actor->GetLuaState();
+				if (luaState && actor->GetController()->ShouldUpdateAIThisFrame()) {
+					luaState->SetRunningAI(true);
+					actor->RunScriptedFunctionInAppropriateScripts("UpdateAI", false, true, {}, {}, {});
+					luaState->SetRunningAI(false);
+				}
 			}
 		}
 	}
@@ -1852,6 +1878,7 @@ void MovableMan::UpdateControllers() {
 
 void MovableMan::PreControllerUpdate() {
 	ZoneScoped;
+	PROFILE_SCOPE("PreControllerUpdate");
 
 	g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::ActorsUpdate);
 	for (Actor* actor: m_Actors) {

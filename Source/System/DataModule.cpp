@@ -4,6 +4,7 @@
 #include "LuaMan.h"
 #include "GameVersion.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include <System/Semver200/semver200.h>
 
@@ -133,6 +134,7 @@ int DataModule::ReadModuleProperties(const std::string& moduleName, const Progre
 }
 
 int DataModule::ReadProperty(const std::string_view& propName, Reader& reader) {
+	PROFILE_SCOPE("DataModule ReadProperty");
 	StartPropertyList(if (!g_PresetMan.GetEntityPreset(reader)) { reader.ReportError("Could not understand Preset type!"); });
 
 	MatchProperty("ModuleName", { reader >> m_FriendlyName; });
@@ -437,6 +439,7 @@ void DataModule::ReloadAllScripts() const {
 }
 
 int DataModule::FindAndRead(const ProgressCallback& progressCallback) {
+	PROFILE_SCOPE("DataModule FindAndRead");
 	int result = 0;
 	const std::string directoryToScan = g_PresetMan.GetFullModulePath(m_FileName);
 	for (const std::filesystem::directory_entry& directoryEntry: std::filesystem::directory_iterator(System::GetWorkingDirectory() + directoryToScan)) {

@@ -14,6 +14,7 @@
 #include "GUITextBox.h"
 #include "GUILabel.h"
 #include "System.h"
+#include "Profiler.h"
 
 using namespace RTE;
 
@@ -246,6 +247,7 @@ void ConsoleMan::ShowShortcuts() {
 }
 
 void ConsoleMan::Update() {
+	PROFILE_SCOPE("ConsoleMan Update");
 	if (g_UInputMan.FlagRAltState() && g_UInputMan.KeyPressed(SDL_SCANCODE_GRAVE)) {
 		SetReadOnly();
 	}

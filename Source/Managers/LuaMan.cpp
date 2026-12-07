@@ -4,9 +4,14 @@
 #include "LuaBindingRegisterDefinitions.h"
 #include "ThreadMan.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
 #include "tracy/TracyLua.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <iomanip>
 
 using namespace RTE;
 
@@ -335,6 +340,7 @@ bool LuaStateWrapper::FileEOF(int fileIndex) { return g_LuaMan.FileEOF(fileIndex
 
 void LuaMan::Clear() {
 	m_OpenedFiles.fill(nullptr);
+	m_TotalScriptTimings.clear();
 }
 
 void LuaMan::Initialize() {
@@ -639,22 +645,23 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuaObjectWrapper* functionObj
 	// Find and store the script timings entry now and write to it afterward.
 	PerformanceMan::ScriptTiming* timing = nullptr;
 
-	// only track time in non-MT scripts, for now
-	if (&g_LuaMan.GetMasterScriptState() == this) {
-		timing = &m_ScriptTimings[path];
-	}
+	// Every state tracks its own script timings; they are merged into the run total once per sim update.
+	timing = &m_ScriptTimings[path];
 
 	std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 	{
 		ZoneScoped;
 		ZoneName(path.c_str(), path.length());
 
-		if (lua_pcall(m_State, argumentCount, LUA_MULTRET, -argumentCount - 2) > 0) {
-			m_LastError = lua_tostring(m_State, -1);
-			lua_pop(m_State, 1);
-			g_ConsoleMan.PrintString("ERROR: " + m_LastError);
-			ClearErrors();
-			status = -1;
+		{
+			PROFILE_SCOPE("Lua pcall");
+			if (lua_pcall(m_State, argumentCount, LUA_MULTRET, -argumentCount - 2) > 0) {
+				m_LastError = lua_tostring(m_State, -1);
+				lua_pop(m_State, 1);
+				g_ConsoleMan.PrintString("ERROR: " + m_LastError);
+				ClearErrors();
+				status = -1;
+			}
 		}
 	}
 	std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
@@ -1316,6 +1323,7 @@ bool LuaMan::FileEOF(int fileIndex) {
 
 void LuaMan::Update() {
 	ZoneScoped;
+	PROFILE_SCOPE("LuaMan Update");
 
 	m_MasterScriptState.Update();
 	for (LuaStateWrapper& luaState: m_ScriptStates) {
@@ -1351,8 +1359,32 @@ void LuaMan::StartAsyncGarbageCollection() {
 }
 
 void LuaMan::ClearScriptTimings() {
-	m_MasterScriptState.ClearScriptTimings();
-	for (LuaStateWrapper& luaState: m_ScriptStates) {
+	auto accumulate = [this](LuaStateWrapper& luaState) {
+		for (const auto& [scriptPath, timing]: luaState.GetScriptTimings()) {
+			PerformanceMan::ScriptTiming& total = m_TotalScriptTimings[scriptPath];
+			total.m_Time += timing.m_Time;
+			total.m_CallCount += timing.m_CallCount;
+		}
 		luaState.ClearScriptTimings();
+	};
+	accumulate(m_MasterScriptState);
+	for (LuaStateWrapper& luaState: m_ScriptStates) {
+		accumulate(luaState);
+	}
+}
+
+void LuaMan::WriteScriptProfileReport(const std::string& filePath) const {
+	std::vector<std::pair<std::string, PerformanceMan::ScriptTiming>> sortedTimings(m_TotalScriptTimings.begin(), m_TotalScriptTimings.end());
+	std::sort(sortedTimings.begin(), sortedTimings.end(), [](const auto& left, const auto& right) { return left.second.m_Time > right.second.m_Time; });
+
+	std::ofstream report(filePath, std::ios::out | std::ios::trunc);
+	if (!report.is_open()) {
+		return;
+	}
+	report << "Per-script time, sorted by total time\n";
+	report << std::left << std::setw(72) << "Script" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Calls" << std::setw(12) << "Avg us" << "\n";
+	for (const auto& [scriptPath, timing]: sortedTimings) {
+		report << std::left << std::setw(72) << scriptPath << std::right << std::setw(12) << std::fixed << std::setprecision(3) << static_cast<double>(timing.m_Time) / 1000.0 << std::setw(10) << timing.m_CallCount << std::setw(12) << std::setprecision(1)
+		       << (timing.m_CallCount > 0 ? static_cast<double>(timing.m_Time) / static_cast<double>(timing.m_CallCount) : 0.0) << "\n";
 	}
 }

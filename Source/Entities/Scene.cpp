@@ -19,6 +19,7 @@
 #include "BunkerAssembly.h"
 #include "SLBackground.h"
 #include "EditorActivity.h"
+#include "Profiler.h"
 
 #include "AEmitter.h"
 #include "AEJetpack.h"
@@ -2457,6 +2458,7 @@ bool Scene::PositionsAreTheSamePathNode(const Vector& pos1, const Vector& pos2) 
 
 void Scene::Update() {
 	ZoneScoped;
+	PROFILE_SCOPE("Scene Update");
 
 	m_PathfindingUpdated = false;
 

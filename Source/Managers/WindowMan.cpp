@@ -11,6 +11,7 @@
 #include "RenderTarget.h"
 #include "GLResourceMan.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include "GLCheck.h"
 #include <SDL3/SDL.h>
@@ -695,6 +696,7 @@ void WindowMan::QueueWindowEvent(const SDL_Event& windowEvent) {
 }
 
 void WindowMan::Update() {
+	PROFILE_SCOPE("WindowMan Update");
 	// Some bullshit we have to deal with to correctly focus windows in multi-display fullscreen so mouse binding/unbinding works correctly. Not relevant for single window.
 	// This is SDL's fault for not having handling to raise a window so it's top-most without taking focus of it.
 	// Don't process any focus events this update if either of these has been set in the previous one.

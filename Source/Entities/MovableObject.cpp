@@ -13,6 +13,7 @@
 #include "Serializable.h"
 #include "System.h"
 #include "PostProcessMan.h"
+#include "Profiler.h"
 
 #include "Base64/base64.h"
 #include "tracy/Tracy.hpp"
@@ -670,7 +671,12 @@ void MovableObject::EnableOrDisableAllScripts(bool enableScripts) {
 }
 
 int MovableObject::RunScriptedFunctionInAppropriateScripts(const std::string& functionName, bool runOnDisabledScripts, bool stopOnError, const std::vector<const Entity*>& functionEntityArguments, const std::vector<std::string_view>& functionLiteralArguments, const std::vector<LuaObjectWrapper*>& functionObjectArguments) {
+	PROFILE_SCOPE("Run Scripted Function");
 	int status = 0;
+
+	if (m_FunctionsAndScripts.empty()) {
+		return -1;
+	}
 
 	auto itr = m_FunctionsAndScripts.find(functionName);
 	if (itr == m_FunctionsAndScripts.end() || itr->second.empty()) {
@@ -689,7 +695,10 @@ int MovableObject::RunScriptedFunctionInAppropriateScripts(const std::string& fu
 			if (runOnDisabledScripts || luaFunction.m_ScriptIsEnabled) {
 				LuaStateWrapper& usedState = GetAndLockStateForScript(luaObjectWrapper->GetFilePath(), &luaFunction);
 				std::lock_guard<std::recursive_mutex> lock(usedState.GetMutex(), std::adopt_lock);
-				status = usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", std::to_string(m_UniqueID), functionEntityArguments, functionLiteralArguments, functionObjectArguments);
+				{
+					PROFILE_SCOPE("Lua Run Script Function");
+					status = usedState.RunScriptFunctionObject(luaObjectWrapper, "_ScriptedObjects", std::to_string(m_UniqueID), functionEntityArguments, functionLiteralArguments, functionObjectArguments);
+				}
 				if (status < 0 && stopOnError) {
 					return status;
 				}
@@ -918,6 +927,7 @@ void MovableObject::PostTravel() {
 }
 
 void MovableObject::Update() {
+	PROFILE_SCOPE("MovableObject Update");
 	if (m_RandomizeEffectRotAngleEveryFrame) {
 		m_EffectRotAngle = c_PI * 2.0F * RandomNormalNum();
 	}

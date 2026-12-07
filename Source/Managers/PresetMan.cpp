@@ -17,6 +17,7 @@
 #include "LoadingScreen.h"
 #include "SettingsMan.h"
 #include "System.h"
+#include "Profiler.h"
 
 #include <array>
 
@@ -108,6 +109,7 @@ bool PresetMan::LoadDataModule(const std::string& moduleName, bool official, boo
 		m_DataModuleIDs.try_emplace(lowercaseName, m_pDataModules.size() - 1);
 	}
 
+	PROFILE_SCOPE("DataModule Create");
 	if (newModule->Create(moduleName, progressCallback) < 0) {
 		RTEAbort("Failed to find the " + moduleName + " Data Module!");
 		return false;
@@ -339,6 +341,7 @@ const Entity* PresetMan::GetEntityPreset(const std::string& type, std::string pr
 }
 
 const Entity* PresetMan::GetEntityPreset(Reader& reader) {
+	PROFILE_SCOPE("PresetMan GetEntityPreset");
 	// The reader is aware of which DataModule it is reading within
 	int whichModule = reader.GetReadModuleID();
 	RTEAssert(whichModule >= 0 && whichModule < (int)m_pDataModules.size(), "Reader has an out of bounds module number!");
@@ -359,6 +362,7 @@ const Entity* PresetMan::GetEntityPreset(Reader& reader) {
 		std::string entityFilePath = reader.GetCurrentFilePath();
 
 		// Try to read in the preset instance's data from the reader
+		PROFILE_SCOPE("Preset Instance Load");
 		if (pNewInstance && pNewInstance->Create(reader, false) < 0) {
 			// Abort loading if we can't create entity and it's not in a module that allows ignoring missing items.
 			if (!g_PresetMan.GetDataModule(whichModule)->GetIgnoreMissingItems())

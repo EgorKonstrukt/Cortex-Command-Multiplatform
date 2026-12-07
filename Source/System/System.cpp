@@ -8,6 +8,7 @@
 #endif
 
 #include "RTEError.h"
+#include "Profiler.h"
 
 // Convenience macro to not have to write this out.
 #define _LINUX_OR_MACOSX_ (__unix__ || (__APPLE__ && __MACH__))
@@ -140,6 +141,7 @@ bool System::MakeDirectory(const std::string& pathToMake) {
 }
 
 bool System::PathExistsCaseSensitive(const std::string& pathToCheck) {
+	PROFILE_SCOPE("PathExistsCaseSensitive");
 	// Use Hash for compiler independent hashing.
 	if (s_CaseSensitive) {
 		if (s_WorkingTree.empty()) {

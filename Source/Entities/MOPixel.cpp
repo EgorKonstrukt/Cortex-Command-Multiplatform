@@ -3,6 +3,7 @@
 #include "Atom.h"
 #include "PostProcessMan.h"
 #include "FrameMan.h"
+#include "Profiler.h"
 
 using namespace RTE;
 
@@ -149,6 +150,7 @@ bool MOPixel::HitTestAtPixel(int pixelX, int pixelY, bool validOnly) const {
 }
 
 void MOPixel::Travel() {
+	PROFILE_SCOPE("MOPixel Travel");
 	MovableObject::Travel();
 
 	if (m_PinStrength) {
@@ -201,6 +203,7 @@ void MOPixel::RestDetection() {
 }
 
 void MOPixel::Update() {
+	PROFILE_SCOPE("MOPixel Update");
 	MovableObject::Update();
 
 	// TODO: Rework this once we figure out how we want to handle it

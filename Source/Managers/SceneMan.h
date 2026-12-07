@@ -183,6 +183,20 @@ namespace RTE {
 		/// @return A reference to the requested material. OWNERSHIP IS NOT TRANSFERRED!
 		Material const* GetMaterialFromID(unsigned char screen) { return screen >= 0 && screen < c_PaletteEntriesNumber && m_apMatPalette[screen] ? m_apMatPalette[screen] : m_apMatPalette[g_MaterialAir]; }
 
+		/// Gets the integrity of each material in the palette, indexed by material ID. The cache is rebuilt when materials are added.
+		/// @return The integrity by material ID.
+		const std::array<float, c_PaletteEntriesNumber>& GetMaterialIntegrityCache() const {
+			if (m_MaterialIntegrityCacheCount != m_MaterialCount) {
+				const float airIntegrity = m_apMatPalette[g_MaterialAir] ? m_apMatPalette[g_MaterialAir]->GetIntegrity() : 0.0F;
+				for (int materialID = 0; materialID < c_PaletteEntriesNumber; ++materialID) {
+					const Material* material = m_apMatPalette[materialID];
+					m_MaterialIntegrityCache[materialID] = material ? material->GetIntegrity() : airIntegrity;
+				}
+				m_MaterialIntegrityCacheCount = m_MaterialCount;
+			}
+			return m_MaterialIntegrityCache;
+		}
+
 		/// Indicates whether the scene wraps its scrolling around the X axis.
 		/// @return Whether the scene wraps around the X axis or not.
 		bool SceneWrapsX() const;
@@ -999,6 +1013,10 @@ namespace RTE {
 		std::array<Material*, c_PaletteEntriesNumber> m_apMatPalette;
 		// The total number of added materials so far
 		int m_MaterialCount;
+
+		// Integrity by material ID, rebuilt lazily when the material count changes.
+		mutable std::array<float, c_PaletteEntriesNumber> m_MaterialIntegrityCache;
+		mutable int m_MaterialIntegrityCacheCount = -1;
 
 		// Non original materials added by inheritance
 		std::vector<Material*> m_MaterialCopiesVector;
