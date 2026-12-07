@@ -54,7 +54,8 @@ const std::string System::s_ZippedModulePackageExtension = ".zip";
 const std::unordered_set<std::string> System::s_SupportedExtensions = {".ini", ".txt", ".lua", ".cfg", ".bmp", ".png", ".jpg", ".jpeg", ".wav", ".ogg", ".mp3", ".flac"};
 
 void System::Initialize(const char* thisExePathAndName) {
-	s_ThisExePathAndName = std::filesystem::path(thisExePathAndName).generic_string();
+	// Keep an absolute path so relaunching after an abort works even if the working directory changes below.
+	s_ThisExePathAndName = std::filesystem::absolute(std::filesystem::path(thisExePathAndName)).generic_string();
 
 	s_WorkingDirectory = std::filesystem::current_path().generic_string();
 
@@ -92,6 +93,19 @@ void System::Initialize(const char* thisExePathAndName) {
 	CFRelease(bundleURL);
 
 #endif
+	// Running the executable from a build directory leaves the working directory without a Data folder. Fall back
+	// to the executable's own directory or its parent so a direct launch from the build tree still finds the data.
+	if (!std::filesystem::exists(std::filesystem::path(s_WorkingDirectory) / s_DataDirectory)) {
+		const std::filesystem::path executableDirectory = std::filesystem::path(s_ThisExePathAndName).parent_path();
+		for (const std::filesystem::path& candidate: {executableDirectory, executableDirectory.parent_path()}) {
+			if (std::filesystem::exists(candidate / s_DataDirectory)) {
+				std::filesystem::current_path(candidate);
+				s_WorkingDirectory = candidate.generic_string();
+				break;
+			}
+		}
+	}
+
 	if (s_WorkingDirectory.back() != '/') {
 		s_WorkingDirectory.append("/");
 	}
