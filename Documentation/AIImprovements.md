@@ -124,6 +124,15 @@ This allows head-to-head matches where both AIs run in the same battle. `Tools/a
 runs the AI Duel activity (two identical teams) with the sides swapped for every seed and reports
 win rate, survivors at the end and the rough loss counter.
 
+Framabot also adds:
+
+- **Automatic cover seeking**: `FindCoverPosition` probes nearby ground positions with terrain
+  raycasts, so it works on any map without layout data. `TakeCover` moves there, keeps aiming at
+  the threat and reloads. It is triggered when the AI cannot return fire or drops below 40%
+  health, at most every 4 seconds.
+- **Constructor-first digging**: when the AI has to dig through terrain it prefers the
+  Constructor, which harvests its own material, over diggers with finite ammo.
+
 Result from 12 seeds, 24 duels (each seed played with the sides swapped):
 
 | Metric | Framabot | Native |
