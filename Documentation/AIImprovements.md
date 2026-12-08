@@ -108,6 +108,22 @@ higher in 7 of 12 pairs), which is not statistically significant. The conclusion
 Engineer should stay damage-gated; whether the remaining loss difference is beneficial (more
 aggression) or harmful (more exposure) needs in-game testing.
 
+## Framabot
+
+Framabot is the improved AI packaged as a separate mod and repository (local clone
+`A:\DEV\Framabot`, pushed to its remote). Its module script defines `FramabotAI`,
+`FramabotHumanBehaviors` and `FramabotSharedBehaviors`, prefixed so the code can coexist with the
+native AI in the same Lua state.
+
+`Base.rte/AI/HumanAI.lua` picks the implementation per actor:
+
+- teams listed in `CCCP_FRAMABOT_TEAMS` (zero based, comma separated, e.g. `0,2`) use Framabot,
+- every other team uses `NativeHumanAI`.
+
+This allows head-to-head matches where both AIs run in the same battle. `Tools/ai_duel_benchmark.py`
+runs the AI Duel activity (two identical teams) with the sides swapped for every seed and reports
+win rate, survivors at the end and the rough loss counter.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
