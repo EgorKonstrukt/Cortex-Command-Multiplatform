@@ -65,6 +65,8 @@ function AIBattle:UpdateActivity()
 		return;
 	end
 
+	self.benchmarkUpdates = (self.benchmarkUpdates or 0) + 1;
+
 	local teamsLeft = 0;
 	local lastTeamLeft = Activity.NOTEAM;
 	for team = Activity.TEAM_1, Activity.MAXTEAMCOUNT - 1 do
@@ -85,6 +87,14 @@ function AIBattle:UpdateActivity()
 
 	if teamsLeft <= 1 then
 		self.WinnerTeam = lastTeamLeft;
+		if os.getenv("CCCP_AI_BATTLE_REPORT") then
+			-- Machine readable result for Tools/ai_battle_benchmark.py. Team indices are the Activity team values.
+			local deaths = {};
+			for team = Activity.TEAM_1, Activity.MAXTEAMCOUNT - 1 do
+				deaths[#deaths + 1] = team .. ":" .. self:GetTeamDeathCount(team);
+			end
+			ConsoleMan:PrintString(string.format("AIBATTLE_RESULT winner=%d teamsLeft=%d updates=%d deaths=%s", lastTeamLeft, teamsLeft, self.benchmarkUpdates, table.concat(deaths, ",")));
+		end
 		ActivityMan:EndActivity();
 	end
 end

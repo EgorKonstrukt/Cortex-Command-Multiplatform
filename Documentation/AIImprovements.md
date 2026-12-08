@@ -58,6 +58,37 @@ and the flag is read once when the AI is created.
 - The existing layout (a shelter around the actor) and the tunnel flood fill are reused; the AI
   skill ratio still controls how quickly the Constructor refills tunnels.
 
+## AI battle benchmark
+
+`Tools/ai_battle_benchmark.py` runs the AI Battle activity headlessly for two AI variants and
+reports winner distribution, battle length and losses. Each variant is a directory tree mirroring
+Data-relative paths; the script swaps the files in, runs a battle with `-quit-when-over` and parses
+the `AIBATTLE_RESULT` line that AIBattle prints when `CCCP_AI_BATTLE_REPORT` is set.
+
+```powershell
+python Tools/ai_battle_benchmark.py --game-dir <game dir> --variants-dir <variants dir> --seeds 1-24
+```
+
+Result from 24 paired seeds (classic AI = commit before the AI changes, modified = this branch),
+4-team AI Battle on Grasslands:
+
+| Metric | Classic | Modified |
+| --- | ---: | ---: |
+| Median battle length | 3092 updates | 3486 updates |
+| Mean battle length | 3395 updates | 4555 updates |
+| Mean total losses | 14.1 | 17.2 |
+| Pairs with a different winner | - | 11 / 24 |
+| Wins by team 0/1/2/3 | 4 / 1 / 12 / 7 | 6 / 2 / 13 / 3 |
+
+The modified AI made the battle longer in 17 of 24 pairs (median +669 updates, about +22%) and had
+more losses in 14 of 24 pairs (median +4). The duration sign test is marginal (two-sided p ~ 0.06),
+losses are not significant. This is consistent with brains carrying Constructors and fortifying
+themselves, which delays the end of a battle.
+
+Self-play cannot show which AI is stronger: both sides always run the same variant. Head-to-head
+strength needs mixed-AI matches. The engine's AI threading is also not deterministic across runs,
+and the loss counter is decremented when a craft leaves orbit, so losses are a rough metric.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
