@@ -124,6 +124,22 @@ This allows head-to-head matches where both AIs run in the same battle. `Tools/a
 runs the AI Duel activity (two identical teams) with the sides swapped for every seed and reports
 win rate, survivors at the end and the rough loss counter.
 
+Result from 12 seeds, 24 duels (each seed played with the sides swapped):
+
+| Metric | Framabot | Native |
+| --- | ---: | ---: |
+| Wins | 12 | 12 |
+| Survivors at end, mean / median | 4.5 / 4.0 | 5.0 / 5.0 |
+| Losses, mean (clamped) | 3.4 | 4.8 |
+| Battle length, mean / median | 5562 / 3986 updates | - |
+
+There is no measurable head-to-head advantage at this sample size: the win rate is exactly even.
+Framabot had fewer losses but fewer survivors at the end, which suggests its wins were narrower
+while the native AI's wins left more units alive. The duels are long and high variance (1498 to
+17542 updates), so this is not conclusive. The death counter is also decremented when a craft
+leaves orbit, which is why losses are clamped and treated as rough. A larger sample and a real
+cover system are the next steps.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
