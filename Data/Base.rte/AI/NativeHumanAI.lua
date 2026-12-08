@@ -610,8 +610,8 @@ function NativeHumanAI:Update(Owner)
 				end
 			end
 		elseif not (self.Target or self.UnseenTarget) then
-			-- fortify our position with a Constructor when there is nothing to fight
-			if not self.NextBehavior and not self.flying and self.DefenseTimer:IsPastSimTimeLimit() and Owner:HasObjectInGroup("Tools - Constructors") then
+			-- fortify our position with a Constructor after taking damage
+			if not self.NextBehavior and not self.flying and Owner.Health < Owner.MaxHealth * 0.8 and self.DefenseTimer:IsPastSimTimeLimit() and Owner:HasObjectInGroup("Tools - Constructors") then
 				self.DefenseTimer:Reset();
 				self.NextBehavior = coroutine.create(HumanBehaviors.Engineer);
 				self.NextBehaviorName = "Engineer";

@@ -89,6 +89,25 @@ Self-play cannot show which AI is stronger: both sides always run the same varia
 strength needs mixed-AI matches. The engine's AI threading is also not deterministic across runs,
 and the loss counter is decremented when a craft leaves orbit, so losses are a rough metric.
 
+### After gating the Engineer trigger on damage
+
+The first series let AI engineers build every 20-35 seconds even in peacetime, and brains carry
+Constructors, which matched the longer battles. The trigger now requires the actor to be below 80%
+health. A 12-seed re-run of the same benchmark:
+
+| Metric | Classic | Modified |
+| --- | ---: | ---: |
+| Median battle length | 3258 updates | 2838 updates |
+| Mean battle length | 3613 updates | 3320 updates |
+| Mean total losses | 13.4 | 14.2 |
+| Pairs with a different winner | - | 6 / 12 |
+
+The paired median duration delta is now -39 updates (6 pairs longer, 6 shorter), so the battle
+length difference disappeared. Losses are still slightly higher in the modified AI (median +4,
+higher in 7 of 12 pairs), which is not statistically significant. The conclusion is that the
+Engineer should stay damage-gated; whether the remaining loss difference is beneficial (more
+aggression) or harmful (more exposure) needs in-game testing.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
