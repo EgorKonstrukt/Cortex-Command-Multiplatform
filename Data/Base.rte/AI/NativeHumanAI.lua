@@ -44,6 +44,10 @@ function NativeHumanAI:Create(Owner)
 	Members.LastTargetPosTimer = Timer();
 	Members.LastTargetPosTimer:SetSimTimeLimitMS(8000);
 	Members.lastHealth = Owner.Health;
+
+	-- how often a Constructor-armed AI may fortify its position
+	Members.DefenseTimer = Timer();
+	Members.DefenseTimer:SetSimTimeLimitMS(math.random(20000, 35000));
 	
 	-- customizable variables, trend started by pawnis on 01/09/2023 :)
 	
@@ -606,6 +610,14 @@ function NativeHumanAI:Update(Owner)
 				end
 			end
 		elseif not (self.Target or self.UnseenTarget) then
+			-- fortify our position with a Constructor when there is nothing to fight
+			if not self.NextBehavior and not self.flying and self.DefenseTimer:IsPastSimTimeLimit() and Owner:HasObjectInGroup("Tools - Constructors") then
+				self.DefenseTimer:Reset();
+				self.NextBehavior = coroutine.create(HumanBehaviors.Engineer);
+				self.NextBehaviorName = "Engineer";
+				self.NextCleanup = nil;
+			end
+
 			-- use medikit if not engaging enemy
 			if Owner.Health < (Owner.MaxHealth * 0.5) then
 				if Owner:HasObject("Medikit") then

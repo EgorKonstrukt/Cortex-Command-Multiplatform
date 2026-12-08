@@ -92,6 +92,7 @@ function Create(self)
 	-- don't change these
 	self.toAutoBuild = false;
 	self.operatedByAI = false;
+	self.lastReportedBuildRemaining = 0;
 	self.cursorMoveSpeed = 2;
 	self.maxCursorDist = Vector(FrameMan.PlayerScreenWidth * 0.5 - 6, FrameMan.PlayerScreenHeight * 0.5 - 6);
 
@@ -219,7 +220,7 @@ function Update(self)
 		if playerControlled then
 			self.operatedByAI = false;
 			self.toAutoBuild = true;
-		elseif actor.AIMode == Actor.AIMODE_GOLDDIG then
+		elseif actor.AIMode == Actor.AIMODE_GOLDDIG or self:GetNumberValue("AIWantsBuild") == 1 then
 			if self.toAutoBuild == false then
 				if self:GetStringValue("ConstructorMode") == "Spray" then
 					self:SetStringValue("ConstructorMode", "Dig");
@@ -543,6 +544,17 @@ function Update(self)
 		end
 
 		self.buildList = tempList;
+
+		-- report the remaining build queue so AI behaviors can wait for construction to finish
+		local remainingBuilds = self.operatedByAI and #self.buildList or 0;
+		if remainingBuilds ~= self.lastReportedBuildRemaining then
+			self.lastReportedBuildRemaining = remainingBuilds;
+			if remainingBuilds > 0 then
+				self:SetNumberValue("AIBuildRemaining", remainingBuilds);
+			else
+				self:RemoveNumberValue("AIBuildRemaining");
+			end
+		end
 
 		-- building up the first block in the build queue
 		if self.resource >= self.buildCost and self.buildList[1] then

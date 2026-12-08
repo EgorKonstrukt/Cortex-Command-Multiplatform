@@ -46,13 +46,26 @@ When an actor has the number value `AIDebug = 1`, its AI draws the current behav
 preset, distance and health above the actor through `PrimitiveMan`. Nothing is drawn otherwise,
 and the flag is read once when the AI is created.
 
+### AI construction (`Constructor.lua`, `HumanBehaviors.Engineer`)
+
+- The Constructor's AI auto-build was limited to `Actor.AIMODE_GOLDDIG`. It now also runs when a
+  script sets the `AIWantsBuild` number value to 1 on the tool.
+- A new `Engineer` behavior equips a Constructor, seeds the build layout by firing at the ground
+  for a short moment, waits for the queued blocks to finish, then re-equips a firearm. The
+  Constructor reports its remaining queue as `AIBuildRemaining` so the behavior knows when to stop.
+- Sentry and patrol AI that carry a Constructor queue `Engineer` when they have no target, are on
+  the ground, and their defense timer has elapsed (randomized 20-35 seconds).
+- The existing layout (a shelter around the actor) and the tunnel flood fill are reused; the AI
+  skill ratio still controls how quickly the Constructor refills tunnels.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the
   health divisor `500`. Raise the range weight to make the AI defend itself more, lower it to make
   it push objectives more.
 - `NativeHumanAI:Update`: the `+ 0.5` target switch threshold (hysteresis), the 8 s memory limit
-  (`LastTargetPosTimer`) and the 100 ms friendly-fire check interval in `ShootTarget`.
+  (`LastTargetPosTimer`), the 100 ms friendly-fire check interval in `ShootTarget`, and the 20-35 s
+  defense timer that gates Constructor use.
 - Aim quality still comes from the existing skill system (`GetTeamShootingSkill`, `aimSkill`,
   `aimSpeed`), so difficulty settings keep working.
 

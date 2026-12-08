@@ -565,6 +565,59 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 	return true;
 end
 
+-- build a defensive position with the Constructor tool
+function HumanBehaviors.Engineer(AI, Owner, Abort)
+	if not Owner:EquipDeviceInGroup("Tools - Constructors", true) then
+		return true;
+	end
+
+	local tool = Owner.EquippedItem;
+	if not tool or not tool:HasObjectInGroup("Tools - Constructors") then
+		return true;
+	end
+
+	AI.deviceState = AHuman.POINTING;
+	AI.lateralMoveState = Actor.LAT_STILL;
+	AI.proneState = AHuman.NOTPRONE;
+	AI.jump = false;
+
+	ToMOSRotating(tool):SetNumberValue("AIWantsBuild", 1);
+
+
+	-- seed the build queue; the Constructor fills the whole layout on the first frame it sees fire plus ground below
+	local seedTimer = Timer();
+	seedTimer:SetSimTimeLimitMS(200);
+	AI.Ctrl.AnalogAim = Vector(0, 1);
+	while not seedTimer:IsPastSimTimeLimit() do
+		AI.fire = true;
+		local _ai, _ownr, _abrt = coroutine.yield();
+		if _abrt then break end
+		if AI.Target or not Owner.EquippedItem or not Owner.EquippedItem:HasObjectInGroup("Tools - Constructors") then
+			break;
+		end
+	end
+
+	-- wait for the queued blocks to be placed
+	AI.fire = false;
+	local buildTimer = Timer();
+	buildTimer:SetSimTimeLimitMS(12000);
+	while not buildTimer:IsPastSimTimeLimit() do
+		local _ai, _ownr, _abrt = coroutine.yield();
+		if _abrt then break end
+		local currentTool = Owner.EquippedItem;
+		if AI.Target or not currentTool or not currentTool:HasObjectInGroup("Tools - Constructors") or ToMOSRotating(currentTool):GetNumberValue("AIBuildRemaining") <= 0 then
+			break;
+		end
+	end
+
+	if Owner.EquippedItem and Owner.EquippedItem:HasObjectInGroup("Tools - Constructors") then
+		ToMOSRotating(Owner.EquippedItem):SetNumberValue("AIWantsBuild", 0);
+	end
+	AI.fire = false;
+	Owner:EquipFirearm(true);
+	return true;
+end
+
 -- find a weapon to pick up
 function HumanBehaviors.WeaponSearch(AI, Owner, Abort)
 	local pickupDiggers = not Owner:HasObjectInGroup("Tools - Diggers");
