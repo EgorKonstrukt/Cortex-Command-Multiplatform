@@ -335,6 +335,25 @@ bool GameActivity::IsBuyGUIVisible(int which) const {
 	return this->GetBuyGUI(which)->IsVisible();
 }
 
+GameActivity::TouchCursorMode GameActivity::GetTouchCursorMode(int player) const {
+	if (player < 0 || player >= Players::MaxPlayerCount) {
+		return TouchCursorMode::AbsolutePointer;
+	}
+	if (m_pBuyGUI[player] && (m_pBuyGUI[player]->IsVisible() || m_pBuyGUI[player]->IsEnabled())) {
+		return TouchCursorMode::AbsolutePointer;
+	}
+	if (m_InventoryMenuGUI[player] && m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel()) {
+		return TouchCursorMode::AbsolutePointer;
+	}
+	if (GetActivityState() != ActivityState::Running) {
+		return TouchCursorMode::AbsolutePointer;
+	}
+	if (GetViewState(player) != ViewState::Normal) {
+		return TouchCursorMode::RelativePointer;
+	}
+	return TouchCursorMode::Overlay;
+}
+
 bool GameActivity::LockControlledActor(Players player, bool lock, Controller::InputMode lockToMode) {
 	if (player >= Players::PlayerOne && player < Players::MaxPlayerCount) {
 		bool prevLock = m_LuaLockActor[player];

@@ -132,6 +132,39 @@ If you want to change the buildtype afterwards, you can use `meson configure --b
 * older versions of `pipewire(-alsa)` and fmod don't work well together, so the game might [not close, have no sound or crash](https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/1514). Workaround by `ln -s /bin/true /usr/bin/pulseaudio`
 
 ***
+# Android Build Instructions
+
+The Android port builds SDL3 and the game for `arm64-v8a`/`x86_64`, packages `Data/` as APK assets and installs both Windows and Android builds from this one repository.
+
+## Requirements
+
+* Android SDK with platform `android-37` and build-tools `36.0.0`
+* Android NDK `30.0.16248370`
+* CMake `3.31.6` (SDK package works) and JDK 21
+* `meson`, `ninja` and Python on `PATH`
+* PowerShell 7 (`pwsh`)
+
+Pass custom tool paths with `-SdkDir`, `-NdkDir` or `-JavaHome` if they are not auto-detected.
+
+## Building
+
+```powershell
+# Debug APK for the emulator (x86_64)
+pwsh scripts/build-android.ps1
+
+# Release APK for phones and the emulator
+pwsh scripts/build-android.ps1 -Abi arm64-v8a,x86_64 -Task assembleRelease
+```
+
+The APK is written to `android/app/build/outputs/apk/<variant>/`. Install it with `adb install -r <apk>`; on first launch the bundled `Data/` assets are extracted into the app's private storage. The same build runs in the `Multiplatform Release (Windows + Android)` GitHub Actions workflow.
+
+## Runtime Notes
+
+* Touch input is handled natively: menus and cursor-driven GUIs use touch-as-mouse, while gameplay shows an on-screen dual-stick overlay (left stick moves, right stick aims and auto-fires, buttons cover pie menu, fire, jump, prone, reload, weapon swap, pickup/drop, actor switching and pause).
+* The Android back button/gesture acts as Escape (pause in game, back in menus).
+
+***
+
 ## Debugging with VS Code
 
 This repository includes launch configurations to automatically build and debug the game using [VS Code](https://code.visualstudio.com/) on any of the supported platforms using one of the two supported build systems.

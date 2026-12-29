@@ -980,6 +980,9 @@ void WindowMan::UploadFrame() {
 			rlDrawRenderBatchActive();
 		}
 	}
+#ifdef __ANDROID__
+	g_UInputMan.DrawTouchControls();
+#endif
 	ImGui::Render();
 	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 	Present();

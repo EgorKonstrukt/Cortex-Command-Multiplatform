@@ -487,6 +487,19 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         setContentView(mLayout);
 
+        // Android 13+ predictive back is enabled by default for targetSdk 36: register an explicit
+        // back callback so the hardware/gesture back button reaches the game instead of backgrounding the task.
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                new android.window.OnBackInvokedCallback() {
+                    @Override
+                    public void onBackInvoked() {
+                        onBackPressed();
+                    }
+                });
+        }
+
         setWindowStyle(false);
 
         getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(this);
@@ -722,7 +735,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         //
         boolean trapBack = SDLActivity.nativeGetHintBoolean("SDL_ANDROID_TRAP_BACK_BUTTON", false);
         if (trapBack) {
-            // Exit and let the mouse handler handle this button (if appropriate)
+            // Modern Android routes the back gesture/button here instead of dispatching a key event to the view,
+            // so synthesize Escape (the game's Back/pause key) and space the down/up events so the game sees
+            // the key held for several frames (an instant down+up pair inside one frame produces no press edge).
+            onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
+            new Handler(android.os.Looper.getMainLooper()).postDelayed(() -> onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE), 500);
             return;
         }
 

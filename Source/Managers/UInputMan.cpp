@@ -15,6 +15,9 @@
 #include "System.h"
 #include "Profiler.h"
 #include "System/DebugDisplay.h"
+#ifdef __ANDROID__
+#include "TouchControls.h"
+#endif
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -126,8 +129,29 @@ int UInputMan::Initialize() {
 	    static_cast<int>(g_FrameMan.GetPlayerFrameBufferWidth(Players::NoPlayer) * g_WindowMan.GetResMultiplier()),
 	    static_cast<int>(g_FrameMan.GetPlayerFrameBufferHeight(Players::NoPlayer) * g_WindowMan.GetResMultiplier())};
 
+#ifdef __ANDROID__
+	if (!m_TouchControls) {
+		m_TouchControls = std::make_unique<TouchControls>();
+	}
+	m_TouchControls->Reset();
+#endif
+
 	return 0;
 }
+
+#ifdef __ANDROID__
+void UInputMan::HandleTouchEvent(const SDL_Event& inputEvent) {
+	if (m_TouchControls) {
+		m_TouchControls->HandleFingerEvent(inputEvent);
+	}
+}
+
+void UInputMan::DrawTouchControls() {
+	if (m_TouchControls) {
+		m_TouchControls->Draw();
+	}
+}
+#endif
 
 void UInputMan::LoadDeviceIcons() {
 	m_DeviceIcons[InputDevice::DEVICE_KEYB_ONLY] = dynamic_cast<const Icon*>(g_PresetMan.GetEntityPreset("Icon", "Device Keyboard"));
@@ -140,6 +164,14 @@ void UInputMan::LoadDeviceIcons() {
 
 Vector UInputMan::AnalogMoveValues(int whichPlayer) {
 	Vector moveValues(0, 0);
+#ifdef __ANDROID__
+	if (whichPlayer == Players::PlayerOne && m_TouchControls) {
+		Vector touchMove(0, 0);
+		if (m_TouchControls->GetAnalogMove(touchMove)) {
+			return touchMove;
+		}
+	}
+#endif
 	InputDevice device = m_ControlScheme.at(whichPlayer).GetDevice();
 	if (device >= InputDevice::DEVICE_GAMEPAD_1) {
 		int whichJoy = GetJoystickIndex(device);
@@ -160,6 +192,14 @@ Vector UInputMan::AnalogAimValues(int whichPlayer) {
 	InputDevice device = m_ControlScheme.at(whichPlayer).GetDevice();
 
 	Vector aimValues(0, 0);
+#ifdef __ANDROID__
+	if (whichPlayer == Players::PlayerOne && m_TouchControls) {
+		Vector touchAim(0, 0);
+		if (m_TouchControls->GetAnalogAim(touchAim)) {
+			return touchAim;
+		}
+	}
+#endif
 	if (device == InputDevice::DEVICE_MOUSE_KEYB) {
 		if (!m_EnableMultiMouseKeyboard) {
 			aimValues = (m_MouseStates.at(0).analogAim / m_MouseTrapRadius);
@@ -701,6 +741,14 @@ bool UInputMan::GetInputElementState(int whichPlayer, int whichElement, InputSta
 			elementState = GetJoystickDirectionState(whichJoy, element->GetAxis(), element->GetDirection(), whichState);
 		}
 	}
+#ifdef __ANDROID__
+	if (!elementState && whichPlayer == Players::PlayerOne && m_TouchControls) {
+		bool touchState = false;
+		if (m_TouchControls->GetElementState(whichElement, static_cast<int>(whichState), touchState)) {
+			elementState = touchState;
+		}
+	}
+#endif
 	return elementState;
 }
 
@@ -1046,6 +1094,11 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 
 int UInputMan::Update() {
 	PROFILE_SCOPE("UInputMan Update");
+#ifdef __ANDROID__
+	if (m_TouchControls) {
+		m_TouchControls->Update();
+	}
+#endif
 	for (auto& [mouseID, mouse]: m_MouseStates) {
 		mouse.relativeMotion *= m_MouseSensitivity;
 	}

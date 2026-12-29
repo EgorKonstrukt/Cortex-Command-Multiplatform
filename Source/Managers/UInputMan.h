@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 #include <optional>
@@ -28,10 +29,16 @@ struct SDL_Rect;
 namespace RTE {
 
 	class Icon;
+#ifdef __ANDROID__
+	class TouchControls;
+#endif
 
 	/// The singleton manager responsible for handling user input.
 	class UInputMan : public Singleton<UInputMan> {
 		friend class SettingsMan;
+#ifdef __ANDROID__
+		friend class TouchControls;
+#endif
 
 	public:
 		/// Enumeration for the mouse cursor actions in menus.
@@ -65,6 +72,15 @@ namespace RTE {
 		/// Adds an (input) SDL_Event to the Event queue for processing on Update.
 		/// @param inputEvent The SDL input event to queue.
 		void HandleInputEvent(const SDL_Event& inputEvent);
+
+#ifdef __ANDROID__
+		/// Forwards an SDL finger event to the on-screen touch controls / pointer emulation layer.
+		/// @param inputEvent The SDL finger event.
+		void HandleTouchEvent(const SDL_Event& inputEvent);
+
+		/// Draws the Android touch overlay (no-op on other platforms after ImGui frame starts).
+		void DrawTouchControls();
+#endif
 
 		/// Updates the state of this UInputMan. Supposed to be done every frame.
 		/// @return An error return value signaling success or any particular failure. Anything below 0 is an error signal.
@@ -511,6 +527,10 @@ namespace RTE {
 		static std::vector<Gamepad> s_ChangedJoystickStates; //!< Joystick states that have changed.
 
 		std::vector<SDL_Event> m_EventQueue; //!< List of incoming input events.
+
+#ifdef __ANDROID__
+		std::unique_ptr<TouchControls> m_TouchControls; //!< On-screen touch controls and pointer emulation.
+#endif
 
 		bool m_SkipHandlingSpecialInput; //!< Whether to skip handling any special input (F1-F12, etc.) to avoid shenanigans during manual input mapping.
 

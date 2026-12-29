@@ -342,6 +342,14 @@ void PollSDLEvents() {
 			case SDL_EVENT_JOYSTICK_REMOVED :
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
+#ifdef __ANDROID__
+			case SDL_EVENT_FINGER_DOWN :
+			case SDL_EVENT_FINGER_MOTION :
+			case SDL_EVENT_FINGER_UP :
+			case SDL_EVENT_FINGER_CANCELED :
+				g_UInputMan.HandleTouchEvent(sdlEvent);
+				break;
+#endif
 			default:
 				break;
 		}
@@ -577,6 +585,13 @@ static const bool RTESetExceptionHandlers = []() {
 int main(int argc, char** argv) {
 	install_allegro(SYSTEM_NONE, &errno, std::atexit);
 	loadpng_init();
+
+#ifdef __ANDROID__
+	// The game handles touches itself (mouse emulation in menus/GUIs, on-screen dual-stick controls in gameplay).
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+	// Keep the activity alive on back; SDLActivity forwards it to the game as a synthetic Escape key press.
+	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
 
 	SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD );
 

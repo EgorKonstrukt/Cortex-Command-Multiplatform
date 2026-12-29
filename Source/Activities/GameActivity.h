@@ -158,6 +158,18 @@ namespace RTE {
 		/// @return Whether or not the BuyMenuGUI is visible for input player(s).
 		bool IsBuyGUIVisible(int which = 0) const;
 
+		/// How touch input should be interpreted for a player right now.
+		enum class TouchCursorMode {
+			Overlay = 0, //!< Normal gameplay: show on-screen dual-stick controls.
+			AbsolutePointer, //!< GUIs (buy/inventory menus, pre-game/editing/over): touch moves the mouse cursor absolute and clicks immediately.
+			RelativePointer //!< Cursor modes driven by relative mouse movement (actor select, observe, landing zone): drag moves the cursor, tap clicks.
+		};
+
+		/// Returns how touch input should behave for a player in the current game state.
+		/// @param player Player index to check.
+		/// @return The touch cursor mode.
+		TouchCursorMode GetTouchCursorMode(int player) const;
+
 		/// Gets the an in-game editor GUI Object for a specific player.
 		/// @param which Which player to get the GUI for. (default: 0)
 		/// @return A pointer to a SceneEditorGUI. Ownership is NOT transferred!

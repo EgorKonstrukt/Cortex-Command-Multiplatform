@@ -33,5 +33,5 @@ sources += files(
 )
 
 if host_machine.system() == 'android'
-sources += files('AndroidStorage.cpp')
+sources += files('AndroidStorage.cpp', 'TouchControls.cpp')
 endif
