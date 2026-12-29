@@ -39,6 +39,9 @@ namespace RTE {
 		/// @param SkinDir Skin directory.
 		void ChangeSkin(const std::string& SkinDir, const std::string& SkinFilename = "skin.ini");
 
+		/// Reloads the skin of every live control manager. Used after changing global font settings so cached text bitmaps are rebuilt.
+		static void RefreshAllSkins();
+
 		/// Gets the Skin object currently in use.
 		/// @return A pointer to the currently used skin. Please don't mess it up.
 		GUISkin* GetSkin() { return m_Skin; }
@@ -144,6 +147,9 @@ namespace RTE {
 		GUIInput* m_Input; // Not owned.
 		GUISkin* m_Skin;
 		GUIManager* m_GUIManager;
+
+		std::string m_SkinDir; //!< Directory of the currently loaded skin.
+		std::string m_SkinFilename; //!< Filename of the currently loaded skin.
 
 		std::vector<GUIControl*> m_ControlList;
 		std::vector<GUIEvent*> m_EventQueue;

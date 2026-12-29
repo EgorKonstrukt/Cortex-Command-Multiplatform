@@ -371,6 +371,23 @@ function BrainvsBrain:UpdateActivity()
 					end
 				end
 			end
+			-- TEMP TEST HOOK: order nearest TeamOne actor to bottom-left room up into top room via shaft.
+			local bestActor = nil;
+			local bestDist = 1e9;
+			for actor in MovableMan.AddedActors do
+				if actor.Team == Activity.TEAM_1 and (actor.ClassName == "AHuman" or actor.ClassName == "ACrab") then
+					local d = SceneMan:ShortestDistance(actor.Pos, Vector(924, 859), false).Magnitude;
+					if d < bestDist then bestDist = d; bestActor = actor; end
+				end
+			end
+			if bestActor then
+				bestActor.AIMode = Actor.AIMODE_GOTO;
+				bestActor:ClearAIWaypoints();
+				bestActor:AddAISceneWaypoint(Vector(996, 452));
+				bestActor.aggressive = true;
+			end
+			self.spawnDelay = 600000;
+			self.hunterDelay = 600000;
 		else
 			if self.winTimer:IsPastRealMS(2000) then
 				-- Check win conditions

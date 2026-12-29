@@ -20,23 +20,51 @@
 #include "LoadingScreen.h"
 #include "System.h"
 
+#include "allegro.h"
+
+#include <algorithm>
+
 using namespace RTE;
 
 void MenuMan::Initialize(bool firstTimeInit) {
 	m_ActiveMenu = ActiveMenu::MenusDisabled;
 
-	m_GUIScreen = std::make_unique<AllegroScreen>(g_FrameMan.GetBackBuffer32());
+	m_GUIScreen.reset();
+	delete m_LowResGUIScreen;
+	m_LowResGUIScreen = nullptr;
+	if (m_HighResMenuBitmap) {
+		destroy_bitmap(m_HighResMenuBitmap);
+		m_HighResMenuBitmap = nullptr;
+	}
+
+	m_LowResGUIScreen = new AllegroScreen(g_FrameMan.GetBackBuffer32());
 	m_GUIInput = std::make_unique<GUIInputWrapper>(-1, g_UInputMan.GetJoystickCount() > 0);
+
+	m_MenuRenderScale = 1.0F;
+	if (g_WindowMan.GetResX() > 0 && g_WindowMan.GetResY() > 0) {
+		// Render the menu GUI at exactly the same resolution as the game frame, so it lines up 1:1 and stays crisp.
+		m_MenuRenderScale = std::max(1.0F, g_WindowMan.GetRenderScale());
+	}
+
+	if (m_MenuRenderScale > 1.01F) {
+		const int highResWidth = std::max(1, g_WindowMan.GetRenderResX());
+		const int highResHeight = std::max(1, g_WindowMan.GetRenderResY());
+		m_HighResMenuBitmap = create_bitmap_ex(32, highResWidth, highResHeight);
+		clear_to_color(m_HighResMenuBitmap, 0);
+		m_GUIScreen = std::make_unique<AllegroScreen>(m_HighResMenuBitmap, m_MenuRenderScale);
+	} else {
+		m_GUIScreen = std::make_unique<AllegroScreen>(g_FrameMan.GetBackBuffer32());
+	}
 
 	if (firstTimeInit) {
 		m_IsInMenuScreen = false;
-		g_LoadingScreen.Create(m_GUIScreen.get(), m_GUIInput.get(), g_SettingsMan.GetLoadingScreenProgressReportDisabled());
+		g_LoadingScreen.Create(m_LowResGUIScreen, m_GUIInput.get(), g_SettingsMan.GetLoadingScreenProgressReportDisabled());
 	}
 
-	m_TitleScreen = std::make_unique<TitleScreen>(m_GUIScreen.get());
+	m_TitleScreen = std::make_unique<TitleScreen>(m_LowResGUIScreen);
 	m_MainMenu = std::make_unique<MainMenuGUI>(m_GUIScreen.get(), m_GUIInput.get());
 	m_ScenarioMenu = std::make_unique<ScenarioGUI>(m_GUIScreen.get(), m_GUIInput.get());
-	m_PauseMenu = std::make_unique<PauseMenuGUI>(m_GUIScreen.get(), m_GUIInput.get());
+	m_PauseMenu = std::make_unique<PauseMenuGUI>(m_LowResGUIScreen, m_GUIInput.get());
 
 	// TODO: MetaGameGUI doesn't seem to actually do anything with the Controller but removing conflicts with the second Create() method so that needs to be sorted out sometime in the year 3000.
 	m_MenuController = std::make_unique<Controller>(Controller::CIM_PLAYER);
@@ -247,6 +275,14 @@ void MenuMan::UpdatePauseMenu() const {
 	}
 }
 
+void MenuMan::ClearHighResMenuFrame() const {
+	if (!m_HighResMenuBitmap) {
+		return;
+	}
+
+	clear_to_color(m_HighResMenuBitmap, 0);
+}
+
 void MenuMan::Draw() const {
 	g_FrameMan.ClearBackBuffer32();
 
@@ -258,10 +294,12 @@ void MenuMan::Draw() const {
 	switch (m_ActiveMenu) {
 		case ActiveMenu::MainMenuActive:
 			m_TitleScreen->Draw();
+			ClearHighResMenuFrame();
 			m_MainMenu->Draw();
 			break;
 		case ActiveMenu::ScenarioMenuActive:
 			m_TitleScreen->Draw();
+			ClearHighResMenuFrame();
 			m_ScenarioMenu->Draw();
 			break;
 		case ActiveMenu::MetaGameMenuActive:
@@ -275,6 +313,7 @@ void MenuMan::Draw() const {
 			m_TitleScreen->Draw();
 			break;
 	}
+
 	if (m_ActiveMenu != ActiveMenu::MenusDisabled && g_UInputMan.GetJoystickCount() > 0) {
 		int device = g_UInputMan.GetLastDeviceWhichControlledGUICursor();
 

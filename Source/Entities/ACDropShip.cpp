@@ -266,18 +266,18 @@ void ACDropShip::PreControllerUpdate() {
 		// Adjust trim based on weight. Dropships hover nicely at zero weight, but tend to drop when they have a large inventory
 		float massAdjustment = GetMass() / GetBaseMass();
 
+		// Smooth PD driven differential tilt correction for the main engines. Positive control means leaning/rolling counter-clockwise
+		// and is countered by lowering the right engine while raising the left one.
+		const float tiltControl = std::clamp((0.8F * m_Rotation.GetRadAngle() + 0.9F * m_AngularVel) / 0.35F, -1.0F, 1.0F);
+
 		// Right main thruster
 		if (m_pRThruster && m_pRThruster->IsAttached()) {
 			float baseThrottleForThruster = m_pRThruster->GetThrottleForThrottleFactor(1.0f);
 			float rightThrottle = m_pRThruster->GetScaledThrottle(throttle + baseThrottleForThruster, massAdjustment);
 
-			// Throttle override control for correcting heavy tilt, only applies if both engines are present
+			// Differential throttle control for correcting tilt, only applies if both engines are present.
 			if (m_pLThruster && m_pLThruster->IsAttached()) {
-				if (m_Rotation.GetRadAngle() > c_SixteenthPI) {
-					rightThrottle = -0.8f;
-				} else if (m_Rotation.GetRadAngle() < -c_SixteenthPI) {
-					rightThrottle = 0.8f;
-				}
+				rightThrottle -= 0.8F * tiltControl;
 			}
 
 			if (rightThrottle > m_pRThruster->GetThrottle()) {
@@ -295,13 +295,9 @@ void ACDropShip::PreControllerUpdate() {
 			float baseThrottleForThruster = m_pLThruster->GetThrottleForThrottleFactor(1.0f);
 			float leftThrottle = m_pLThruster->GetScaledThrottle(throttle + baseThrottleForThruster, massAdjustment);
 
-			// Throttle override control for correcting heavy tilt, only applies if both engines are present
+			// Differential throttle control for correcting tilt, only applies if both engines are present.
 			if (m_pRThruster && m_pRThruster->IsAttached()) {
-				if (m_Rotation.GetRadAngle() > c_SixteenthPI) {
-					leftThrottle = 0.8f;
-				} else if (m_Rotation.GetRadAngle() < -c_SixteenthPI) {
-					leftThrottle = -0.8f;
-				}
+				leftThrottle += 0.8F * tiltControl;
 			}
 
 			if (leftThrottle > m_pLThruster->GetThrottle()) {
@@ -407,25 +403,26 @@ void ACDropShip::PreControllerUpdate() {
 	// Auto balancing with the up thrusters
 	if (m_pURThruster && m_pURThruster->IsAttached() && m_pULThruster && m_pULThruster->IsAttached()) {
 		if (m_AutoStabilize) {
-			// Use a PD-controller for balance
-			float change = 0.9F * m_AngularVel + 0.8F * m_Rotation.GetRadAngle();
-			if (change > 0.2F) {
-				if (!m_pURThruster->IsEmitting()) {
-					m_pURThruster->TriggerBurst();
+			// Use a PD controller for balance. Positive control means leaning/rolling counter-clockwise and is corrected by the right
+			// upper thruster. Throttle is proportional with a small deadband instead of full on/off bursts, which stops it from
+			// oscillating around level and from snapping abruptly when the correction engages.
+			const float control = 0.8F * m_Rotation.GetRadAngle() + 0.9F * m_AngularVel;
+			const float deadband = 0.02F;
+			const float throttleScale = 3.5F;
+			auto updateStabilizerThruster = [deadband, throttleScale](AEmitter* thruster, float thrusterControl) {
+				const float throttle = std::clamp((std::fabs(thrusterControl) - deadband) * throttleScale, 0.0F, 1.0F);
+				if (throttle > 0.0F) {
+					if (!thruster->IsEmitting()) {
+						thruster->TriggerBurst();
+					}
+					thruster->SetThrottle(throttle);
+					thruster->EnableEmission(true);
+				} else {
+					thruster->EnableEmission(false);
 				}
-				m_pURThruster->EnableEmission(true);
-			} else {
-				m_pURThruster->EnableEmission(false);
-			}
-
-			if (change < -0.2F) {
-				if (!m_pULThruster->IsEmitting()) {
-					m_pULThruster->TriggerBurst();
-				}
-				m_pULThruster->EnableEmission(true);
-			} else {
-				m_pULThruster->EnableEmission(false);
-			}
+			};
+			updateStabilizerThruster(m_pURThruster, control);
+			updateStabilizerThruster(m_pULThruster, -control);
 		}
 	}
 

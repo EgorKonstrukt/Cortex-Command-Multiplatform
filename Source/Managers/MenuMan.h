@@ -6,6 +6,8 @@
 
 #define g_MenuMan MenuMan::Instance()
 
+struct BITMAP;
+
 namespace RTE {
 
 	class AllegroScreen;
@@ -52,6 +54,18 @@ namespace RTE {
 		/// Sets if we're currently in a menu screen.
 		/// @param isInMenuScreen Whether we're in any menu screen.
 		void SetIsInMenuScreen(bool isInMenuScreen) { m_IsInMenuScreen = isInMenuScreen; }
+
+		/// Gets the high resolution menu frame buffer. Null when the menus are rendered at the normal game resolution.
+		/// @return Pointer to the high resolution menu bitmap, or nullptr.
+		BITMAP* GetHighResMenuBitmap() const { return m_HighResMenuBitmap; }
+
+		/// Gets the render scale of the menu GUI.
+		/// @return The menu render scale.
+		float GetMenuRenderScale() const { return m_MenuRenderScale; }
+
+		/// Whether the currently active menu is rendered into the high resolution menu frame buffer.
+		/// @return True if the active menu uses the high resolution frame buffer.
+		bool IsHighResMenuActive() const { return m_ActiveMenu == ActiveMenu::MainMenuActive || m_ActiveMenu == ActiveMenu::ScenarioMenuActive; }
 #pragma endregion
 
 	private:
@@ -69,6 +83,9 @@ namespace RTE {
 
 		std::unique_ptr<GUIInputWrapper> m_GUIInput; //!< The GUIInput interface of this MenuMan.
 		std::unique_ptr<AllegroScreen> m_GUIScreen; //!< The GUIScreen interface of this MenuMan.
+		AllegroScreen* m_LowResGUIScreen; //!< GUIScreen that draws directly to the normal resolution back buffer. Owned by this. Used for screens that still render at the game resolution.
+		BITMAP* m_HighResMenuBitmap; //!< High resolution menu frame buffer, or nullptr when high resolution menus are not used. Owned by this.
+		float m_MenuRenderScale; //!< Render scale of the menu GUI.
 		std::unique_ptr<Controller> m_MenuController; //!< A Controller to handle player input in menu screens that require it.
 
 		std::unique_ptr<TitleScreen> m_TitleScreen; //!< The title screen.
@@ -77,9 +94,11 @@ namespace RTE {
 		std::unique_ptr<PauseMenuGUI> m_PauseMenu; //!< The game pause menu screen.
 
 #pragma region Updates
+		/// Copies the normal resolution back buffer into the high resolution menu frame buffer.
+		void ClearHighResMenuFrame() const;
+
 		/// Sets the active menu screen to be enabled, updated and drawn to the screen, besides the title screen which is always active.
 		void SetActiveMenu();
-
 		/// Updates the main menu screen and handles the update results.
 		/// @return Whether the program was set to be terminated by the user through the main menu screen.
 		bool UpdateMainMenu() const;

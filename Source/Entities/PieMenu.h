@@ -269,7 +269,8 @@ namespace RTE {
 		/// Draws the PieMenu.
 		/// @param targetBitmap A pointer to a BITMAP to draw on. Generally a screen BITMAP.
 		/// @param targetPos The absolute position of the target bitmap's upper left corner in the scene.
-		void Draw(BITMAP* targetBitmap, const Vector& targetPos = Vector()) const;
+		/// @param whichScreen Which screen the menu is drawn on, used to keep it aligned with the owner when the camera is zoomed.
+		void Draw(BITMAP* targetBitmap, const Vector& targetPos = Vector(), int whichScreen = 0) const;
 #pragma endregion
 
 #pragma region Event Handling

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MOSprite.h"
+#include "PyroParticle.h"
 
 namespace RTE {
 
@@ -113,6 +114,7 @@ namespace RTE {
 
 		Atom* m_Atom; //!< The Atom that will be the physical representation of this MOSParticle.
 		float m_TimeRest; //!< Accumulated time in seconds that did not cause a frame change.
+		PyroParticle m_Pyro; //!< Buoyancy, turbulence and drag of this MOSParticle when it represents hot gas or smoke.
 
 	private:
 		/// Clears all the member variables of this MOSParticle, effectively resetting the members of this abstraction level only.

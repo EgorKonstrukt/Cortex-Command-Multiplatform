@@ -419,6 +419,8 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 
 	local nextLatMove = AI.lateralMoveState;
 	local nextAimAngle = Owner:GetAimAngle(false) * 0.95;
+	local flightThrust = false;
+	local flightActive = false;
 	local scanAng = 0; -- for obstacle detection
 	local Obstacles = {};
 	local PrevWptPos = Vector(Owner.Pos.X, Owner.Pos.Y);
@@ -428,6 +430,44 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 	local obstacleState = Actor.PROCEEDING;
 	local Obst = {R_LOW = 1, R_FRONT = 2, R_HIGH = 3, R_UP = 5, L_UP = 6, L_HIGH = 8, L_FRONT = 9, L_LOW = 10};
 	local Facings = {{aim=0, facing=0}, {aim=1.4, facing=1.4}, {aim=1.4, facing=math.pi-1.4}, {aim=0, facing=math.pi}};
+	local function HitsObstacleAt(angle)
+		return SceneMan:CastObstacleRay(Owner.Pos, Vector(Owner.Radius * 0.75, 0):RadRotate(angle), Vector(), Vector(), Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3) > -1;
+	end
+	local function FeetOnGround()
+		local hasFoot = false;
+		if Owner.FGFoot then
+			hasFoot = true;
+			local p = Owner.FGFoot.Pos + Vector(0, 4);
+			if SceneMan:GetTerrMatter(p.X, p.Y) ~= rte.airID then
+				return true;
+			end
+		end
+		if Owner.BGFoot then
+			hasFoot = true;
+			local p = Owner.BGFoot.Pos + Vector(0, 4);
+			if SceneMan:GetTerrMatter(p.X, p.Y) ~= rte.airID then
+				return true;
+			end
+		end
+		if not hasFoot then
+			local p = Owner.Pos + Vector(0, Owner.Height * 0.2 + 4);
+			if SceneMan:GetTerrMatter(p.X, p.Y) ~= rte.airID then
+				return true;
+			end
+		end
+		return false;
+	end
+
+	local function SideBlocked(direction)
+		local length = Owner.Radius + 5;
+		for _, offsetY in ipairs({-22, -14, -6, 0}) do
+			local origin = Owner.Pos + Vector(0, offsetY);
+			if SceneMan:CastObstacleRay(origin, Vector(length * direction, 0), Vector(), Vector(), Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3) > -1 then
+				return true;
+			end
+		end
+		return false;
+	end
 
 	local NeedsNewPath, Waypoint, HasMovePath, Dist, CurrDist;
 	NeedsNewPath = true;
@@ -437,6 +477,7 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 	while true do
 		Waypoint = nil;
 		HasMovePath = false;
+		AI.avoidBurst = false;
 
 		-- ugh
 		for pos in Owner.MovePath do
@@ -461,8 +502,9 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 						digState = AHuman.STARTDIG;
 						AI.deviceState = AHuman.DIGGING;
 						obstacleState = Actor.DIGPAUSING;
+						AI.jump = false;
 						nextLatMove = Actor.LAT_STILL;
-						sweepRange = math.min(math.pi*0.25, Owner.AimRange);
+						sweepRange = math.min(0.5, Owner.AimRange);
 						StuckTimer:SetSimTimeLimitMS(6000);
 					else
 						digState = AHuman.NOTDIGGING;
@@ -503,7 +545,7 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 		end
 
 		if Waypoint == nil or not Waypoint.Type then
-			ArrivedTimer:SetSimTimeLimitMS(100);
+			ArrivedTimer:SetSimTimeLimitMS(0);
 		elseif Waypoint.Type == "last" then
 			ArrivedTimer:SetSimTimeLimitMS(300);
 		else	-- air or corner wpt
@@ -544,6 +586,17 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 			Waypoint = nil;
 			NeedsNewPath = true; -- update the path
 		elseif StuckTimer:IsPastSimTimeLimit() then	-- dislodge
+			-- If a non-final waypoint is within the normal shelf but its exact height cannot be reached (small step,
+			-- ladder well or floor-snap mismatch), accept it once we are already stuck instead of orbiting forever.
+			if Waypoint and Waypoint.Type ~= "last" and SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false):MagnitudeIsLessThan(Owner.MoveProximityLimit) then
+				PrevWptPos = Waypoint.Pos;
+				Owner:RemoveMovePathBeginning();
+				UpdatePathTimer:Reset();
+				Waypoint = nil;
+				StuckTimer:Reset();
+				AI.jump = false;
+				nextLatMove = Actor.LAT_STILL;
+			end
 			Owner:SetNumberValue("AI_StuckForTime", StuckTimer.ElapsedSimTimeMS);
 			if AI.jump then
 				if Owner.Jetpack and Owner.Jetpack.JetTimeLeft < AI.minBurstTime then	-- out of fuel
@@ -605,6 +658,9 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 						Owner:ClearMovePath();
 						Owner:DrawWaypoints(false);
 						return true;
+					else
+						-- We have no waypoints left but are not at the target either; ask for a new path next frame instead of idling.
+						NeedsNewPath = true;
 					end
 				end
 			else
@@ -652,6 +708,9 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 
 						-- digging
 						if digState ~= AHuman.NOTDIGGING then
+							-- Never use the jetpack while digging: it destabilizes aim and wastes fuel.
+							AI.jump = false;
+							nextLatMove = Actor.LAT_STILL;
 							if not AI.Target and Owner:EquipDiggingTool(true) then	-- switch to the digger if we have one
 								if Owner.FirearmIsEmpty then	-- reload if it's empty
 									AI.fire = false;
@@ -661,75 +720,71 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 										AI.fire = false;
 										nextLatMove = Actor.LAT_STILL;
 									else
-										if obstacleState == Actor.PROCEEDING then
-											if CurrDist.X < -1 then
-												nextLatMove = Actor.LAT_LEFT;
-											elseif CurrDist.X > 1 then
-												nextLatMove = Actor.LAT_RIGHT;
-											end
-										else
-											nextLatMove = Actor.LAT_STILL;
-										end
-
-										-- check if we are close enough to dig
-										if SceneMan:ShortestDistance(PrevWptPos, Owner.Pos, false):MagnitudeIsGreaterThan(Owner.Height*0.5) and
-											 SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false):MagnitudeIsGreaterThan(Owner.Height*0.5)
-										then
+										local toWaypoint = SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false);
+										if toWaypoint.Magnitude <= Owner.MoveProximityLimit * 0.75 then
+											-- Reached the dig target; switch back to a firearm.
 											digState = AHuman.NOTDIGGING;
 											obstacleState = Actor.PROCEEDING;
 											AI.deviceState = AHuman.STILL;
 											AI.fire = false;
 											Owner:EquipFirearm(true);
 										else
-											-- see if we have dug out all that we can in the sweep area without moving closer
-											local centerAngle = CurrDist.AbsRadAngle;
-											local Ray = Vector(Owner.Height*0.3, 0):RadRotate(centerAngle); -- center
-											if SceneMan:CastNotMaterialRay(Owner.Pos, Ray, 0, 3, false) < 0 then
-												-- now check the tunnel's thickness
-												Ray = Vector(Owner.Height*0.3, 0):RadRotate(centerAngle + sweepRange); -- up
-												if SceneMan:CastNotMaterialRay(Owner.Pos, Ray, rte.airID, 3, false) < 0 then
-													Ray = Vector(Owner.Height*0.3, 0):RadRotate(centerAngle - sweepRange); -- down
-													if SceneMan:CastNotMaterialRay(Owner.Pos, Ray, rte.airID, 3, false) < 0 then
-														obstacleState = Actor.PROCEEDING; -- ok the tunnel section is clear, so start walking forward while still digging
-													else
-														obstacleState = Actor.DIGPAUSING; -- tunnel cavity not clear yet, so stay put and dig some more
-													end
+											local centerAngle = toWaypoint.AbsRadAngle;
+											local lookVec = Vector(1, 0):RadRotate(centerAngle);
+											local FreeCheck = Vector();
+
+											-- Body-height clearance straight ahead: center plus two points above it.
+											local canAdvance = true;
+											for _, verticalOffset in ipairs({0, -8, -16}) do
+												if SceneMan:CastNotMaterialRay(Owner.Pos + Vector(0, verticalOffset), Vector(14, 0):RadRotate(centerAngle), rte.airID, 3, false) >= 0 then
+													canAdvance = false;
+													break;
+												end
+											end
+											if canAdvance then
+												if CurrDist.X < -1 then
+													nextLatMove = Actor.LAT_LEFT;
+												elseif CurrDist.X > 1 then
+													nextLatMove = Actor.LAT_RIGHT;
 												end
 											else
-												obstacleState = Actor.DIGPAUSING; -- tunnel cavity not clear yet, so stay put and dig some more
+												nextLatMove = Actor.LAT_STILL;
 											end
 
-											local aimAngle = Owner:GetAimAngle(true);
-											local AimVec = Vector(1, 0):RadRotate(aimAngle);
+											-- Fire whenever material is still in front of us at body height or along the aim line.
+											local hasObstacle = false;
+											for _, verticalOffset in ipairs({0, -8, -16, -24, 8}) do
+												if SceneMan:CastStrengthRay(Owner.Pos + Vector(0, verticalOffset), Vector(64, 0):RadRotate(centerAngle), 4, FreeCheck, 2, rte.doorID, true) then
+													hasObstacle = true;
+													break;
+												end
+											end
 
-											local angDiff = math.asin(AimVec:Cross(CurrDist.Normalized)); -- the angle between CurrDist and AimVec
-											if math.abs(angDiff) < sweepRange then
-												AI.fire = true; -- only fire the digger at the obstacle
+											if hasObstacle then
+												obstacleState = Actor.PROCEEDING;
+												local aimAngle = Owner:GetAimAngle(true);
+												local AimVec = Vector(1, 0):RadRotate(aimAngle);
+												local angDiff = math.asin(AimVec:Cross(lookVec));
+												AI.fire = math.abs(angDiff) < sweepRange;
+												local DigTarget;
+												if sweepCW then
+													DigTarget = Vector(1, 0):RadRotate(centerAngle + sweepRange);
+												else
+													DigTarget = Vector(1, 0):RadRotate(centerAngle - sweepRange);
+												end
+												angDiff = math.asin(AimVec:Cross(DigTarget));
+												if math.abs(angDiff) < 0.1 then
+													AI.Ctrl.AnalogAim = DigTarget;
+													sweepCW = not sweepCW;
+												else
+													local sweepSpeed = 10.0;
+													local sweepDir = sweepCW and 1 or -1;
+													AI.Ctrl.AnalogAim = Vector(1, 0):RadRotate(aimAngle + sweepDir * TimerMan.AIDeltaTimeSecs * sweepSpeed);
+												end
 											else
+												obstacleState = Actor.PROCEEDING;
+												AI.Ctrl.AnalogAim = lookVec;
 												AI.fire = false;
-											end
-
-											-- sweep the digger between the two endpoints of the obstacle
-											local DigTarget;
-											if sweepCW then
-												DigTarget = Vector(Owner.Height*0.4, 0):RadRotate(centerAngle + sweepRange);
-											else
-												DigTarget = Vector(Owner.Height*0.4, 0):RadRotate(centerAngle - sweepRange);
-											end
-
-											angDiff = math.asin(AimVec:Cross(DigTarget.Normalized)); -- The angle between DigTarget and AimVec
-											if math.abs(angDiff) < 0.1 then
-												AI.Ctrl.AnalogAim = DigTarget.Normalized; -- aim in the direction of the next waypoint
-												sweepCW = not sweepCW;
-											else
-												local sweepSpeed = 2.5;
-												local sweepDir = sweepCW and 1 or -1;
-												AI.Ctrl.AnalogAim = (Vector(AimVec.X, AimVec.Y):RadRotate(sweepDir*TimerMan.AIDeltaTimeSecs*sweepSpeed)).Normalized;
-											end
-
-											-- check if we are done when we get close enough to the waypoint
-											if Owner.AIMode == Actor.AIMODE_GOLDDIG then
-												Waypoint.Pos = SceneMan:MovePointToGround(Waypoint.Pos, Owner.Height*0.2, 4);
 											end
 										end
 									end
@@ -770,9 +825,15 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 								end
 							end
 
+							local grounded = FeetOnGround();
+
+							-- While airborne require a tighter arrival so the actor actually reaches the corner waypoint
+							-- before switching to the next ledge instead of cutting the corner and dropping down the shaft.
 							local tolerance = Owner.MoveProximityLimit;
-							if AI.jump then
-								tolerance = tolerance * 2;
+							if not grounded then
+								tolerance = math.max(10.0, Owner.MoveProximityLimit * 0.6);
+							elseif AI.jump or Owner.Vel.Y < -0.5 then
+								tolerance = math.max(8.0, Owner.MoveProximityLimit * 0.5);
 							end
 
 							if CurrDist:MagnitudeIsGreaterThan(tolerance) then	-- not close enough to the waypoint
@@ -805,169 +866,183 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 
 										PrevWptPos = Waypoint.Pos;
 										Owner:RemoveMovePathBeginning();
+										UpdatePathTimer:Reset();
 										Waypoint = nil;
 										NeedsNewPath = true; -- update the path
 									end
 								else
 									PrevWptPos = Waypoint.Pos;
 									Owner:RemoveMovePathBeginning();
+									UpdatePathTimer:Reset();
 									Waypoint = nil;
 								end
 							end
 
 							if Waypoint then	-- move towards the waypoint
-								-- control horizontal movement
-								if not AI.flying then
-									if CurrDist.X < -3 then
-										nextLatMove = Actor.LAT_LEFT;
-									elseif CurrDist.X > 3 then
+								local dx = CurrDist.X;
+								local dy = Waypoint.Pos.Y - Owner.Pos.Y;
+								local waypointAbove = dy < -12;
+
+								-- Horizontal steering. On foot press toward the waypoint directly; in the air use velocity
+								-- damping with a wide dead band so the actor does not flip-flop left/right every frame.
+								local forcedLateral = false;
+								if Waypoint.Type == "right" then
+									if dx > -3 then
 										nextLatMove = Actor.LAT_RIGHT;
-									else
-										nextLatMove = Actor.LAT_STILL;
+										forcedLateral = true;
+									end
+								elseif Waypoint.Type == "left" then
+									if dx < 3 then
+										nextLatMove = Actor.LAT_LEFT;
+										forcedLateral = true;
 									end
 								end
 
-								if Waypoint.Type == "right" then
-									if CurrDist.X > -3 then
-										nextLatMove = Actor.LAT_RIGHT;
+								-- Do not take off for a shaft/ledge until we are lined up underneath the waypoint and
+								-- have braked any running momentum; otherwise the actor slams into the shaft wall while
+								-- still holding full ground speed and burns its whole fuel tank.
+								local aligningTakeoff = grounded and waypointAbove and (math.abs(dx) > 4 or math.abs(Owner.Vel.X) > 1.5);
+								if not forcedLateral then
+									if aligningTakeoff then
+										if dx < -4 then
+											nextLatMove = Actor.LAT_LEFT;
+										elseif dx > 4 then
+											nextLatMove = Actor.LAT_RIGHT;
+										else
+											nextLatMove = Actor.LAT_STILL;
+										end
+									elseif grounded and not waypointAbove and not flightActive then
+										if dx < -3 then
+											nextLatMove = Actor.LAT_LEFT;
+										elseif dx > 3 then
+											nextLatMove = Actor.LAT_RIGHT;
+										else
+											nextLatMove = Actor.LAT_STILL;
+										end
+									else
+										-- Gentle lateral speed with braking: high-speed corrections swung the actor into
+										-- narrow shaft walls, killing upward momentum and burning all the jetpack fuel.
+										-- While climbing a shaft keep lateral corrections small and centered; for level
+										-- traversal/landing move faster so the actor does not hover (and burn fuel) for seconds.
+										local lateralGain = waypointAbove and 0.06 or 0.12;
+										local lateralMax = waypointAbove and 0.8 or 1.8;
+										local desiredVelocityX = math.max(-lateralMax, math.min(lateralMax, dx * lateralGain));
+										local lateralDeadband = waypointAbove and 6 or 2.5;
+										if math.abs(dx) < lateralDeadband then
+											desiredVelocityX = 0;
+										end
+										if Owner.Vel.X < desiredVelocityX - 0.5 then
+											nextLatMove = Actor.LAT_RIGHT;
+										elseif Owner.Vel.X > desiredVelocityX + 0.5 then
+											nextLatMove = Actor.LAT_LEFT;
+										else
+											nextLatMove = Actor.LAT_STILL;
+										end
 									end
-								elseif Waypoint.Type == "left" then
-									if CurrDist.X < 3 then
+								end
+
+								-- While flying vertically next to a ledge or wall, nudge away from the obstacle on one
+								-- side. Otherwise the jetpack can keep pressing the actor into a roof edge/corner, killing
+								-- all upward progress while still draining the whole fuel tank.
+								if not grounded and flightActive and waypointAbove and math.abs(dx) <= 12 then
+									local blockedLeft = SideBlocked(-1);
+									local blockedRight = SideBlocked(1);
+									if blockedLeft and not blockedRight then
+										nextLatMove = Actor.LAT_RIGHT;
+									elseif blockedRight and not blockedLeft then
 										nextLatMove = Actor.LAT_LEFT;
+									end
+								end
+
+								-- While airborne always face the direction we are about to thrust. Pressing a lateral
+								-- direction while facing the other way strafes backwards via the jetpack tilt and makes
+								-- the actor visibly spin/turn its back in the shaft.
+								if not grounded and not AI.Target then
+									if nextLatMove == Actor.LAT_RIGHT and Owner.HFlipped then
+										Owner.HFlipped = false;
+									elseif nextLatMove == Actor.LAT_LEFT and not Owner.HFlipped then
+										Owner.HFlipped = true;
+									end
+								end
+
+								local obstacleJump = false;
+								if grounded and not waypointAbove and Waypoint.Type ~= "drop" and not Lower(Waypoint, Owner, 20) and Owner.Jetpack and Owner.Jetpack.JetpackType == AEJetpack.Standard then
+									-- hop over genuinely low obstacles straight ahead only
+									if nextLatMove == Actor.LAT_RIGHT and HitsObstacleAt(0) and not HitsObstacleAt(0.55) and not HitsObstacleAt(1.25) then
+										obstacleJump = true;
+									elseif nextLatMove == Actor.LAT_LEFT and HitsObstacleAt(math.pi) and not HitsObstacleAt(math.pi - 0.55) and not HitsObstacleAt(math.pi - 1.25) then
+										obstacleJump = true;
 									end
 								end
 
 								if Owner.Jetpack then
-									if Owner.Jetpack.JetTimeLeft < AI.minBurstTime then
-										if not AI.flying or Owner.Vel.Y > 4 then
-											AI.jump = false; -- not enough fuel left, no point in jumping yet
-											AI.refuel = true;
-										end
+									if Owner.Jetpack.JetTimeLeft < AI.minBurstTime and (not AI.flying or Owner.Vel.Y > 4) then
+										AI.jump = false; -- not enough fuel left, no point in jumping yet
+										AI.refuel = true;
+										flightThrust = false;
 									else
-										-- do we have a target we want to shoot at?
-										if Owner.Head and AI.Target and AI.canHitTarget and AI.BehaviorName ~= "AttackTarget" then
-											-- are we also flying
-											if AI.flying and Owner.Jetpack.JetpackType == AEJetpack.Standard then
-												-- predict jetpack movement when jumping and there is a target (check one direction)
-												local jetStrength = AI.jetImpulseFactor / Owner.Mass;
-												local t = math.min(0.4, Owner.Jetpack.JetTimeLeft*0.001);
-												local PixelVel = Owner.Vel * (GetPPM() * t);
-												local Accel = SceneMan.GlobalAcc * GetPPM();
+										if waypointAbove then
+											flightActive = true;
+										elseif grounded then
+											flightActive = false;
+										end
 
-												-- a burst use 10x more fuel
-												if Owner.Jetpack:CanTriggerBurst() then
-													t = math.max(math.min(0.4, Owner.Jetpack.JetTimeLeft*0.001-TimerMan.AIDeltaTimeSecs*10), TimerMan.AIDeltaTimeSecs);
-												end
+										-- While airborne after a climb, keep controlling vertical speed near a ledge-level
+										-- waypoint so the actor can step sideways onto the floor instead of dropping down.
+										local landingAssist = not grounded and flightActive and dy > -12 and dy < 48;
+										local wantThrust = false;
 
-												-- test jumping
-												local JetAccel = Accel + Vector(-jetStrength, 0):RadRotate(Owner.RotAngle+1.375*math.pi+Owner:GetAimAngle(false)*0.25);
-												local JumpPos = (Owner.Head and Owner.Head.Pos or Owner.Pos) + PixelVel + JetAccel * (t*t*0.5);
-
-												-- a burst add a one time boost to acceleration
-												if Owner.Jetpack:CanTriggerBurst() then
-													JumpPos = JumpPos + Vector(-AI.jetBurstFactor, 0):AbsRotateTo(JetAccel);
-												end
-
-												-- check for obstacles from the head
-												Trace = SceneMan:ShortestDistance((Owner.Head and Owner.Head.Pos or Owner.Pos), JumpPos, false);
-												local jumpScore = SceneMan:CastObstacleRay((Owner.Head and Owner.Head.Pos or Owner.Pos), Trace, JumpPos, Vector(), Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3);
-												if jumpScore < 0 then	-- no obstacles: calculate the distance from the future pos to the wpt
-													jumpScore = SceneMan:ShortestDistance(Waypoint.Pos, JumpPos, false).Magnitude;
-												else -- the ray hit terrain or start inside terrain: avoid
-													jumpScore = SceneMan:ShortestDistance(Waypoint.Pos, JumpPos, false).Largest * 2;
-												end
-
-												-- test falling
-												local FallPos = (Owner.Head and Owner.Head.Pos or Owner.Pos) + PixelVel + Accel * (t*t*0.5);
-
-												-- check for obstacles when falling/walking
-												local Trace = SceneMan:ShortestDistance((Owner.Head and Owner.Head.Pos or Owner.Pos), FallPos, false);
-												SceneMan:CastObstacleRay((Owner.Head and Owner.Head.Pos or Owner.Pos), Trace, FallPos, Vector(), Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3);
-
-												if SceneMan:ShortestDistance(Waypoint.Pos, FallPos, false):MagnitudeIsLessThan(jumpScore) then
-													AI.jump = false;
+										if aligningTakeoff then
+											wantThrust = false;
+											flightThrust = false;
+										elseif obstacleJump then
+											-- Short hop onto a low obstacle: let the burst trigger normally.
+											wantThrust = true;
+											flightThrust = false;
+										elseif waypointAbove or landingAssist then
+											local desiredVy;
+											if dy < 0 then
+												-- Approach upward: fast when far below, slow when close to the point.
+												desiredVy = math.max(-6.5, math.min(-0.5, dy * 0.10));
+											elseif landingAssist then
+												-- Hold altitude while translating sideways onto the ledge; settle down only near the point.
+												if math.abs(dx) > 8 then
+													desiredVy = math.max(-0.3, math.min(0.3, dy * 0.03));
 												else
-													AI.jump = true;
+													desiredVy = math.min(2.5, dy * 0.18);
 												end
 											else
-												AI.jump = false;
+												desiredVy = 0;
+											end
+
+											-- Hysteresis bang-bang keeps vertical speed near the desired value. Cutting the
+											-- jetpack off completely at the top of a shaft made actors fall back down and retry.
+											local low = desiredVy - 0.35;
+											local high = desiredVy + 0.35;
+											if flightThrust then
+												if Owner.Vel.Y <= low then
+													flightThrust = false;
+												end
+											else
+												if Owner.Vel.Y >= high then
+													flightThrust = true;
+												end
+											end
+
+											wantThrust = flightThrust;
+											if wantThrust then
+												AI.avoidBurst = true;
 											end
 										else
-											if Waypoint.Type ~= "drop" and not Lower(Waypoint, Owner, 20) and Owner.Jetpack.JetpackType == AEJetpack.Standard then
-												-- jump over low obstacles unless we want to jump off a ledge
-												if nextLatMove == Actor.LAT_RIGHT and (Obstacles[Obst.R_LOW] or Obstacles[Obst.R_FRONT]) and not Obstacles[Obst.R_UP] then
-													AI.jump = true;
-													if Obstacles[Obst.R_HIGH] then
-														nextLatMove = Actor.LAT_LEFT; -- TODO: only when too close to the obstacle?
-													end
-												elseif nextLatMove == Actor.LAT_LEFT and (Obstacles[Obst.L_LOW] or Obstacles[Obst.L_FRONT]) and not Obstacles[Obst.L_UP] then
-													AI.jump = true;
-													if Obstacles[Obst.L_HIGH] then
-														nextLatMove = Actor.LAT_RIGHT; -- TODO: only when too close to the obstacle?
-													end
-												end
-											end
-
-											-- predict jetpack movement...
-											local jetStrength = (AI.jetImpulseFactor / Owner.Mass);
-											local t = math.min(0.4, Owner.Jetpack.JetTimeLeft*0.001);
-											local PixelVel = Owner.Vel * (GetPPM() * t);
-											local Accel = SceneMan.GlobalAcc * GetPPM();
-
-											-- a burst use 10x more fuel
-											if Owner.Jetpack:CanTriggerBurst() then
-												t = math.max(math.min(0.4, Owner.Jetpack.JetTimeLeft*0.001-TimerMan.AIDeltaTimeSecs*10), TimerMan.AIDeltaTimeSecs);
-											end
-
-											-- when jumping (check four directions)
-											for k, Face in pairs(Facings) do
-												local JetAccel = Vector(-jetStrength, 0):RadRotate(Owner.RotAngle+1.375*math.pi+Face.facing*0.25);
-												local JumpPos = Owner.Pos + PixelVel + (Accel + JetAccel) * (t*t*0.5);
-
-												-- a burst add a one time boost to acceleration
-												if Owner.Jetpack:CanTriggerBurst() then
-													JumpPos = JumpPos + Vector(-AI.jetBurstFactor, 0):AbsRotateTo(JetAccel);
-												end
-
-												-- check for obstacles from the head
-												Trace = SceneMan:ShortestDistance(Owner.Pos, JumpPos, false);
-												Facings[k].range = SceneMan:ShortestDistance(Waypoint.Pos, JumpPos, false).Magnitude;
-											end
-
-											-- when falling or walking
-											local FallPos = Owner.Pos + PixelVel;
-											if AI.flying then
-												FallPos = FallPos + Accel * (t*t*0.5);
-											end
-
-											-- check for obstacles when falling/walking
-											local Trace = SceneMan:ShortestDistance(Owner.Pos, FallPos, false);
-											SceneMan:CastObstacleRay(Owner.Pos, Trace, FallPos, Vector(), Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3);
-
-											local deltaToJump = 5;
-											if Owner.Jetpack.JetpackType == AEJetpack.JumpPack then
-												deltaToJump = deltaToJump * 1.4;
-											end
-
-											table.sort(Facings, function(A, B) return A.range < B.range end);
-											local delta = SceneMan:ShortestDistance(Waypoint.Pos, FallPos, false).Magnitude - Facings[1].range;
-											if delta < 1 then
-												AI.jump = false;
-											elseif delta > deltaToJump or (AI.flying and Owner.Jetpack.JetpackType == AEJetpack.Standard) then
-												AI.jump = true;
-												nextAimAngle = Owner:GetAimAngle(false) * 0.5 + Facings[1].aim * 0.5; -- adjust jetpack nozzle direction
-												nextLatMove = Actor.LAT_STILL;
-
-												if Facings[1].facing > 1.4 then
-													if not Owner.HFlipped then
-														nextLatMove = Actor.LAT_LEFT;
-													end
-												elseif Owner.HFlipped then
-													nextLatMove = Actor.LAT_RIGHT;
-												end
-											end
+											flightThrust = false;
 										end
+
+										AI.jump = wantThrust;
 									end
+								else
+									flightThrust = false;
+									flightActive = false;
+									AI.jump = false;
 								end
 							end
 						end

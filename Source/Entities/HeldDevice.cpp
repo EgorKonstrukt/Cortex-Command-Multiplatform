@@ -12,6 +12,7 @@
 #include "AllegroBitmap.h"
 
 #include "SettingsMan.h"
+#include "UInputMan.h"
 #include "FrameMan.h"
 
 using namespace RTE;
@@ -447,6 +448,9 @@ void HeldDevice::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whi
 				}
 			}
 
+			// Keep the HUD aligned with the item when the camera is zoomed
+			drawPos = g_CameraMan.ApplyZoomToScreenPos(drawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), whichScreen);
+
 			GUIFont* pSymbolFont = g_FrameMan.GetLargeFont();
 			GUIFont* pTextFont = g_FrameMan.GetSmallFont();
 			if (pSymbolFont && pTextFont) {
@@ -467,24 +471,27 @@ void HeldDevice::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whi
 					}
 					m_SeenByPlayer.at(viewingPlayer) = unheldItemDisplayRange < 0 || (unheldItemDisplayRange > 0 && g_SceneMan.ShortestDistance(m_Pos, g_CameraMan.GetScrollTarget(whichScreen), g_SceneMan.SceneWrapsX()).MagnitudeIsLessThan(unheldItemDisplayRange));
 
-					char pickupArrowString[64];
-					pickupArrowString[0] = 0;
-					if (m_BlinkTimer.GetElapsedSimTimeMS() < 250) {
+					// Only reveal the names and pickup arrows of dropped items while Alt is held, so the scene is not cluttered during normal play.
+					if (g_UInputMan.FlagAltState()) {
+						char pickupArrowString[64];
 						pickupArrowString[0] = 0;
-					} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 500) {
-						pickupArrowString[0] = -42;
-						pickupArrowString[1] = 0;
-					} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 750) {
-						pickupArrowString[0] = -41;
-						pickupArrowString[1] = 0;
-					} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 1000) {
-						pickupArrowString[0] = -40;
-						pickupArrowString[1] = 0;
-					}
+						if (m_BlinkTimer.GetElapsedSimTimeMS() < 250) {
+							pickupArrowString[0] = 0;
+						} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 500) {
+							pickupArrowString[0] = -42;
+							pickupArrowString[1] = 0;
+						} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 750) {
+							pickupArrowString[0] = -41;
+							pickupArrowString[1] = 0;
+						} else if (m_BlinkTimer.GetElapsedSimTimeMS() < 1000) {
+							pickupArrowString[0] = -40;
+							pickupArrowString[1] = 0;
+						}
 
-					AllegroBitmap targetAllegroBitmap(pTargetBitmap);
-					pSymbolFont->DrawAligned(&targetAllegroBitmap, drawPos.GetFloorIntX() - 1, drawPos.GetFloorIntY() - 20, pickupArrowString, GUIFont::Centre);
-					pTextFont->DrawAligned(&targetAllegroBitmap, drawPos.GetFloorIntX(), drawPos.GetFloorIntY() - 29, m_PresetName, GUIFont::Centre);
+						AllegroBitmap targetAllegroBitmap(pTargetBitmap);
+						pSymbolFont->DrawAligned(&targetAllegroBitmap, drawPos.GetFloorIntX() - 1, drawPos.GetFloorIntY() - 20, pickupArrowString, GUIFont::Centre);
+						pTextFont->DrawAligned(&targetAllegroBitmap, drawPos.GetFloorIntX(), drawPos.GetFloorIntY() - 29, m_PresetName, GUIFont::Centre);
+					}
 				}
 			}
 		}

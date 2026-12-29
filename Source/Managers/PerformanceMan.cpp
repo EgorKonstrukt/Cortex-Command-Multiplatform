@@ -2,11 +2,18 @@
 #include "MovableMan.h"
 #include "FrameMan.h"
 #include "AudioMan.h"
+#include "SceneMan.h"
+#include "Scene.h"
+#include "PathFinder.h"
+#include "ThreadMan.h"
 
+#include "System/DebugDisplay.h"
 #include "GUI.h"
 #include "AllegroBitmap.h"
 
+#include <algorithm>
 #include <array>
+#include <thread>
 
 using namespace RTE;
 
@@ -162,6 +169,64 @@ void PerformanceMan::Draw(BITMAP* bitmapToDrawTo) {
 
 		if (m_AdvancedPerfStats) {
 			DrawPeformanceGraphs(drawBitmap);
+		}
+	}
+
+	if (DebugDisplay::ShowPerformance) {
+		AllegroBitmap drawBitmap(bitmapToDrawTo);
+		GUIFont* guiFont = g_FrameMan.GetLargeFont(true);
+		const int debugX = bitmapToDrawTo->w - 17;
+		int debugY = c_StatsHeight;
+		auto drawDebugLine = [&](const std::string& line) {
+			guiFont->DrawAligned(&drawBitmap, debugX, debugY, line, GUIFont::Right);
+			debugY += 10;
+		};
+		char str[224];
+
+		float minFrameMs = m_MSPFs.empty() ? 0.0F : *std::min_element(m_MSPFs.begin(), m_MSPFs.end());
+		float maxFrameMs = m_MSPFs.empty() ? 0.0F : *std::max_element(m_MSPFs.begin(), m_MSPFs.end());
+		const float fps = m_MSPFAverage > 0.0F ? 1.0F / (m_MSPFAverage / 1000.0F) : 0.0F;
+		const float ups = m_MSPSUAverage > 0.0F ? 1.0F / (m_MSPSUAverage / 1000.0F) : 0.0F;
+
+		drawDebugLine("=== DETAILED PERFORMANCE [RAlt+F6] ===");
+		std::snprintf(str, sizeof(str), "FPS %.1f | UPS %.1f | Frame %.2fms (min %.2f max %.2f over %zu samples)", fps, ups, m_MSPFAverage, minFrameMs, maxFrameMs, m_MSPFs.size());
+		drawDebugLine(str);
+		std::snprintf(str, sizeof(str), "Update %.2fms | Draw %.2fms | SimUpdate %.2fms | Delta %.2fms", m_MSPUAverage, m_MSPDAverage, m_MSPSUAverage, g_TimerMan.GetDeltaTimeMS());
+		drawDebugLine(str);
+		std::snprintf(str, sizeof(str), "TimeScale x%.2f | SimSpeed x%.2f | Background pool %zu | Hardware threads %u", g_TimerMan.GetTimeScale(), g_TimerMan.GetSimSpeed(), static_cast<size_t>(g_ThreadMan.GetBackgroundThreadPool().get_thread_count()), std::thread::hardware_concurrency());
+		drawDebugLine(str);
+
+		const uint64_t totalAvgUs = GetPerformanceCounterAverage(PerformanceCounters::SimTotal);
+		for (int pc = 0; pc < PerformanceCounters::PerfCounterCount; ++pc) {
+			const uint64_t avgUs = GetPerformanceCounterAverage(static_cast<PerformanceCounters>(pc));
+			const float pct = totalAvgUs > 0 ? (100.0F * static_cast<float>(avgUs) / static_cast<float>(totalAvgUs)) : 0.0F;
+			std::snprintf(str, sizeof(str), "Sim %-10s %7.2fms %5.1f%%", m_PerfCounterNames[pc].c_str(), static_cast<double>(avgUs) / 1000.0, pct);
+			drawDebugLine(str);
+		}
+
+		const PathFinder::DebugStats pfStats = PathFinder::GetDebugStats();
+		size_t totalCacheEntries = 0;
+		if (Scene* scene = g_SceneMan.GetScene()) {
+			for (int team = Activity::NoTeam; team < Activity::MaxTeamCount; ++team) {
+				totalCacheEntries += scene->GetPathFinder(static_cast<Activity::Teams>(team)).GetCacheEntryCount();
+			}
+		}
+		const float hitRate = pfStats.TotalRequests > 0 ? (100.0F * static_cast<float>(pfStats.CacheHits) / static_cast<float>(pfStats.TotalRequests)) : 0.0F;
+		std::snprintf(str, sizeof(str), "Path req %llu | cache hit %llu (%.1f%%) | active %d | cache entries %zu", static_cast<unsigned long long>(pfStats.TotalRequests), static_cast<unsigned long long>(pfStats.CacheHits), hitRate, pfStats.ActiveRequests, totalCacheEntries);
+		drawDebugLine(str);
+		std::snprintf(str, sizeof(str), "Path solve avg %.2fms | max %.2fms | last %.2fms | no-solution %llu", pfStats.AverageSolveMs, pfStats.MaxSolveMs, pfStats.LastSolveMs, static_cast<unsigned long long>(pfStats.NoSolution));
+		drawDebugLine(str);
+
+		std::snprintf(str, sizeof(str), "Movable: actors %li | particles %li | known objects %u | MOIDs %i", g_MovableMan.GetActorCount(), g_MovableMan.GetParticleCount(), g_MovableMan.GetKnownObjectsCount(), g_MovableMan.GetMOIDCount());
+		drawDebugLine(str);
+
+		if (!m_SortedScriptTimings.empty()) {
+			drawDebugLine("Lua Update top:");
+			for (size_t i = 0; i < std::min<size_t>(3, m_SortedScriptTimings.size()); ++i) {
+				const std::pair<std::string, ScriptTiming>& scriptTiming = m_SortedScriptTimings.at(i);
+				std::snprintf(str, sizeof(str), "  %.2fms %i calls %s", scriptTiming.second.m_Time / 1000.0, scriptTiming.second.m_CallCount, scriptTiming.first.c_str());
+				drawDebugLine(str);
+			}
 		}
 	}
 }

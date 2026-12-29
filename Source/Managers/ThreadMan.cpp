@@ -13,7 +13,8 @@ ThreadMan::~ThreadMan() {
 
 void ThreadMan::Clear() {
 	m_PriorityThreadPool.reset();
-	m_BackgroundThreadPool.reset(std::thread::hardware_concurrency() / 2);
+	const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+	m_BackgroundThreadPool.reset(hardwareThreads > 2 ? hardwareThreads - 1 : (hardwareThreads > 0 ? hardwareThreads : 1));
 }
 
 int ThreadMan::Create() {

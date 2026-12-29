@@ -49,6 +49,10 @@ namespace RTE {
 		/// @return The color depth of the bitmap.
 		virtual int GetColorDepth() const = 0;
 
+		/// Gets the render scale of this bitmap. 1.0 means the bitmap is rendered at its logical resolution.
+		/// @return The render scale.
+		virtual float GetScale() const { return 1.0F; }
+
 		/// Gets the color of a pixel at a specific point on the bitmap.
 		/// @param posX X position on bitmap.
 		/// @param posY Y position on bitmap.
@@ -164,6 +168,10 @@ namespace RTE {
 		/// Gets the bitmap representing the screen.
 		/// @return Pointer to the bitmap representing the screen.
 		virtual GUIBitmap* GetBitmap() const = 0;
+
+		/// Gets the render scale applied to this screen. 1.0 means the screen is rendered at its logical resolution.
+		/// @return The render scale.
+		virtual float GetScale() const { return 1.0F; }
 #pragma endregion
 
 #pragma region Pure Virtual Methods

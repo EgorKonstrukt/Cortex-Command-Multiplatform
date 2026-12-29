@@ -5,6 +5,13 @@
 
 using namespace RTE;
 
+namespace {
+	std::vector<GUIControlManager*>& ControlManagerRegistry() {
+		static std::vector<GUIControlManager*>* registry = new std::vector<GUIControlManager*>();
+		return *registry;
+	}
+}
+
 GUIControlManager::GUIControlManager() {
 	m_Screen = nullptr;
 	m_Input = nullptr;
@@ -14,9 +21,13 @@ GUIControlManager::GUIControlManager() {
 	m_EventQueue.clear();
 
 	m_CursorType = Pointer;
+
+	ControlManagerRegistry().push_back(this);
 }
 
 GUIControlManager::~GUIControlManager() {
+	std::vector<GUIControlManager*>& registry = ControlManagerRegistry();
+	registry.erase(std::remove(registry.begin(), registry.end(), this), registry.end());
 	Destroy();
 }
 
@@ -25,6 +36,8 @@ bool GUIControlManager::Create(GUIScreen* Screen, GUIInput* Input, const std::st
 
 	m_Screen = Screen;
 	m_Input = Input;
+	m_SkinDir = SkinDir;
+	m_SkinFilename = SkinFilename;
 
 	// Create the skin
 	m_Skin = new GUISkin(Screen);
@@ -94,6 +107,9 @@ void GUIControlManager::Clear() {
 void GUIControlManager::ChangeSkin(const std::string& SkinDir, const std::string& SkinFilename) {
 	std::vector<GUIControl*>::iterator it;
 
+	m_SkinDir = SkinDir;
+	m_SkinFilename = SkinFilename;
+
 	m_Skin->Destroy();
 	m_Skin->Load(SkinDir, SkinFilename);
 
@@ -102,6 +118,16 @@ void GUIControlManager::ChangeSkin(const std::string& SkinDir, const std::string
 		GUIControl* C = *it;
 
 		C->ChangeSkin(m_Skin);
+	}
+}
+
+void GUIControlManager::RefreshAllSkins() {
+	// Copy the registry because ChangeSkin can create or destroy managers in rare cases.
+	const std::vector<GUIControlManager*> managers = ControlManagerRegistry();
+	for (GUIControlManager* manager: managers) {
+		if (manager && manager->m_Skin && !manager->m_SkinDir.empty()) {
+			manager->ChangeSkin(manager->m_SkinDir, manager->m_SkinFilename);
+		}
 	}
 }
 

@@ -544,6 +544,7 @@ namespace RTE {
 		float m_RotAngle = 0; //!< Angle to rotate text in radians.
 		BITMAP* m_TextBitmap = nullptr;
 		Vector m_TargetPosAlignment{};
+		float m_TextBitmapScale = 1.0F; //!< How many bitmap pixels per logical pixel, so high resolution text can be drawn back at logical size.
 
 		void CreateTextBitmap();
 

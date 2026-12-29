@@ -38,6 +38,10 @@ void CameraMan::Clear() {
 		screen.SeamCrossCount[Axes::X] = 0;
 		screen.SeamCrossCount[Axes::Y] = 0;
 		screen.ScreenShakeMagnitude = 0.0F;
+		screen.Zoom = 1.0F;
+		screen.TargetZoom = 1.0F;
+		screen.ZoomAnchorScreen.Reset();
+		screen.ZoomAnchorSet = false;
 	}
 }
 
@@ -54,7 +58,8 @@ Vector CameraMan::GetUnwrappedOffset(int screenId) const {
 
 void CameraMan::SetScroll(const Vector& center, int screenId) {
 	Screen& screen = m_Screens[screenId];
-	screen.Offset.SetXY(static_cast<float>(center.GetFloorIntX() - (g_WindowMan.GetResX() / 2)), static_cast<float>(center.GetFloorIntY() - (g_WindowMan.GetResY() / 2)));
+	Vector frameSize = GetFrameSize(screenId);
+	screen.Offset.SetXY(static_cast<float>(center.GetFloorIntX()) - frameSize.GetX() * 0.5F, static_cast<float>(center.GetFloorIntY()) - frameSize.GetY() * 0.5F);
 	CheckOffset(screenId);
 }
 
@@ -91,16 +96,18 @@ float CameraMan::TargetDistanceScalar(const Vector& point) const {
 		return 0.0F;
 	}
 
-	float screenRadius = static_cast<float>(std::max(g_FrameMan.GetPlayerScreenWidth(), g_FrameMan.GetPlayerScreenHeight())) / 2.0F;
-	float sceneRadius = static_cast<float>(std::max(g_SceneMan.GetScene()->GetWidth(), g_SceneMan.GetScene()->GetHeight())) / 2.0F;
-
-	// Avoid divide by zero problems if scene and screen radius are the same.
-	if (screenRadius == sceneRadius) {
-		sceneRadius += 100.0F;
-	}
+	const float sceneRadius = static_cast<float>(std::max(g_SceneMan.GetScene()->GetWidth(), g_SceneMan.GetScene()->GetHeight())) / 2.0F;
 	float closestScalar = 1.0F;
 
-	for (const Screen& screen: m_Screens) {
+	for (int screenId = 0; screenId < c_MaxScreenCount; ++screenId) {
+		const Screen& screen = m_Screens[screenId];
+		float screenZoom = screen.Zoom > 0.0F ? screen.Zoom : 1.0F;
+		float screenRadius = static_cast<float>(std::max(g_FrameMan.GetPlayerFrameBufferWidth(screenId), g_FrameMan.GetPlayerFrameBufferHeight(screenId))) / screenZoom / 2.0F;
+
+		// When the screen covers the whole scene there is no falloff.
+		if (screenRadius >= sceneRadius) {
+			continue;
+		}
 		float distance = g_SceneMan.ShortestDistance(point, screen.ScrollTarget).GetMagnitude();
 		float scalar = 0.0F;
 
@@ -149,12 +156,105 @@ void CameraMan::CheckOffset(int screenId) {
 }
 
 Vector CameraMan::GetFrameSize(int screenId) {
-	int frameWidth = g_WindowMan.GetResX();
-	int frameHeight = g_WindowMan.GetResY();
-	frameWidth = g_FrameMan.GetPlayerFrameBufferWidth(screenId);
-	frameHeight = g_FrameMan.GetPlayerFrameBufferHeight(screenId);
+	int frameWidth = g_FrameMan.GetPlayerFrameBufferWidth(screenId);
+	int frameHeight = g_FrameMan.GetPlayerFrameBufferHeight(screenId);
 
-	return Vector(static_cast<float>(frameWidth), static_cast<float>(frameHeight));
+	float zoom = GetZoom(screenId);
+	return Vector(static_cast<float>(frameWidth) / zoom, static_cast<float>(frameHeight) / zoom);
+}
+
+float CameraMan::ClampZoom(float zoom, int screenId) const {
+	float minZoom = c_MinZoom;
+
+	// Don't allow zooming out past showing the whole scene, in case the scene is bigger than the screen.
+	// Scenes smaller than the screen fall back to the absolute minimum, their centering is handled when drawing.
+	if (g_SceneMan.GetScene()) {
+		int sceneWidth = g_SceneMan.GetSceneWidth();
+		int sceneHeight = g_SceneMan.GetSceneHeight();
+		if (sceneWidth > 0 && sceneHeight > 0) {
+			float fitZoom = std::min(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screenId)) / static_cast<float>(sceneWidth), static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screenId)) / static_cast<float>(sceneHeight));
+			if (fitZoom > minZoom && fitZoom < 1.0F) {
+				minZoom = fitZoom;
+			}
+		}
+	}
+
+	return std::clamp(zoom, minZoom, c_MaxZoom);
+}
+
+float CameraMan::GetZoom(int screenId) const {
+	if (screenId < 0 || screenId >= c_MaxScreenCount) {
+		return 1.0F;
+	}
+	float zoom = m_Screens[screenId].Zoom;
+	return zoom > 0.0F ? zoom : 1.0F;
+}
+
+float CameraMan::GetTargetZoom(int screenId) const {
+	if (screenId < 0 || screenId >= c_MaxScreenCount) {
+		return 1.0F;
+	}
+	return m_Screens[screenId].TargetZoom;
+}
+
+void CameraMan::SetZoom(float zoom, int screenId) {
+	if (screenId < 0 || screenId >= c_MaxScreenCount) {
+		return;
+	}
+	float clampedZoom = ClampZoom(zoom, screenId);
+	m_Screens[screenId].Zoom = clampedZoom;
+	m_Screens[screenId].TargetZoom = clampedZoom;
+	m_Screens[screenId].ZoomAnchorSet = false;
+}
+
+void CameraMan::SetTargetZoom(float zoom, int screenId) {
+	if (screenId < 0 || screenId >= c_MaxScreenCount) {
+		return;
+	}
+	m_Screens[screenId].TargetZoom = ClampZoom(zoom, screenId);
+	m_Screens[screenId].ZoomAnchorScreen = Vector(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screenId)) * 0.5F, static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screenId)) * 0.5F);
+	m_Screens[screenId].ZoomAnchorSet = true;
+}
+
+void CameraMan::AddZoomWheel(float wheelDelta, int screenId) {
+	if (screenId < 0 || screenId >= c_MaxScreenCount || wheelDelta == 0.0F) {
+		return;
+	}
+	AddZoomWheelAt(wheelDelta, Vector(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screenId)) * 0.5F, static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screenId)) * 0.5F), screenId);
+}
+
+void CameraMan::AddZoomWheelAt(float wheelDelta, const Vector& anchorScreenPos, int screenId) {
+	if (screenId < 0 || screenId >= c_MaxScreenCount || wheelDelta == 0.0F) {
+		return;
+	}
+	Screen& screen = m_Screens[screenId];
+	// Exponential per-notch factor so zooming feels uniform across the whole range, and high-resolution wheel deltas accumulate smoothly.
+	const float newTargetZoom = ClampZoom(screen.TargetZoom * std::exp(wheelDelta * 0.16F), screenId);
+	if (newTargetZoom != screen.TargetZoom) {
+		screen.TargetZoom = newTargetZoom;
+		// Remember where the zoom should be anchored; Update() keeps the world point under this position fixed while the zoom animates.
+		screen.ZoomAnchorScreen = anchorScreenPos;
+		screen.ZoomAnchorSet = true;
+	}
+}
+
+void CameraMan::ResetZoom() {
+	for (Screen& screen: m_Screens) {
+		screen.Zoom = 1.0F;
+		screen.TargetZoom = 1.0F;
+		screen.ZoomAnchorScreen.Reset();
+		screen.ZoomAnchorSet = false;
+	}
+}
+
+Vector CameraMan::ApplyZoomToScreenPos(const Vector& logicalPos, const Vector& screenSize, int screenId) const {
+	(void)screenSize;
+	float zoom = GetZoom(screenId);
+	if (zoom == 1.0F) {
+		return logicalPos;
+	}
+	// The render projection scales from the top-left corner, so logical screen coordinates simply scale by the zoom.
+	return logicalPos * zoom;
 }
 
 void CameraMan::ResetAllScreenShake() {
@@ -219,14 +319,38 @@ void CameraMan::Update(int screenId) {
 
 	Vector oldOffset(screen.Offset);
 
+	// Smoothly glide the zoom towards its target. Exponential and framerate independent, using the same elapsed-time basis as scrolling below.
+	const float oldZoom = screen.Zoom;
+	if (screen.Zoom != screen.TargetZoom) {
+		const float zoomProgress = std::min(1.0F, 1.0F - std::exp(-14.0F * static_cast<float>(screen.ScrollTimer.GetElapsedRealTimeS())));
+		screen.Zoom += (screen.TargetZoom - screen.Zoom) * zoomProgress;
+		if (std::fabs(screen.TargetZoom - screen.Zoom) < 0.0005F) {
+			screen.Zoom = screen.TargetZoom;
+		}
+	}
+	const bool zoomChanged = screen.Zoom != oldZoom;
+
+	// While the zoom animates, keep the world point under the zoom anchor (the mouse cursor) at the exact same screen position.
+	// Without this the view visibly lags and appears to zoom in from a screen corner while the camera catches up.
+	if (zoomChanged) {
+		const Vector screenSize(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screenId)), static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screenId)));
+		Vector anchorScreen = screen.ZoomAnchorSet ? screen.ZoomAnchorScreen : screenSize * 0.5F;
+		anchorScreen.SetXY(std::clamp(anchorScreen.GetX(), 0.0F, screenSize.GetX()), std::clamp(anchorScreen.GetY(), 0.0F, screenSize.GetY()));
+		const Vector anchorWorld = oldOffset + anchorScreen / oldZoom;
+		screen.Offset = anchorWorld - anchorScreen / screen.Zoom;
+	}
+
+	// The scroll target stays centered on the visible frame, whose world size shrinks when zoomed in and grows when zoomed out.
+	Vector frameSize = GetFrameSize(screenId);
 	Vector offsetTarget;
-	offsetTarget.SetX(screen.ScrollTarget.GetX() - static_cast<float>(g_WindowMan.GetResX() / (g_FrameMan.GetVSplit() ? 4 : 2)));
-	offsetTarget.SetY(screen.ScrollTarget.GetY() - static_cast<float>(g_WindowMan.GetResY() / (g_FrameMan.GetHSplit() ? 4 : 2)));
+	offsetTarget.SetX(screen.ScrollTarget.GetX() - frameSize.GetX() * 0.5F);
+	offsetTarget.SetY(screen.ScrollTarget.GetY() - frameSize.GetY() * 0.5F);
 	// Take the occlusion of the screens into account so that the scroll target is still centered on the terrain-visible portion of the screen.
-	offsetTarget -= (screen.ScreenOcclusion / 2);
+	// Occlusion is measured in screen pixels, so it has to be converted into world pixels at the current zoom.
+	offsetTarget -= (screen.ScreenOcclusion / 2) / screen.Zoom;
 
 	Vector newOffset = screen.Offset;
-	if (offsetTarget.GetFloored() != screen.Offset.GetFloored()) {
+	if (!zoomChanged && offsetTarget.GetFloored() != screen.Offset.GetFloored()) {
 		Vector scrollVec(offsetTarget - screen.Offset);
 		float scrollProgress = std::min(1.0F, static_cast<float>(screen.ScrollSpeed * screen.ScrollTimer.GetElapsedRealTimeMS() * 0.05F));
 		newOffset += scrollVec * scrollProgress;

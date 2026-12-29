@@ -1063,6 +1063,7 @@ void HDFirearm::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whic
 		g_PostProcessMan.RegisterGlowDotEffect(aimPoint, YellowDot, glowStrength);
 		aimPoint -= targetPos;
 		g_SceneMan.WrapPosition(aimPoint);
+		aimPoint = g_CameraMan.ApplyZoomToScreenPos(aimPoint, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), whichScreen);
 		putpixel(pTargetBitmap, aimPoint.GetFloorIntX(), aimPoint.GetFloorIntY(), g_YellowGlowColor);
 	}
 }

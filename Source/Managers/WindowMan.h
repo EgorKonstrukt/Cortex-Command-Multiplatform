@@ -97,6 +97,19 @@ namespace RTE {
 		/// @return What multiple the game resolution is currently sized at.
 		float GetResMultiplier() const { return m_ResMultiplier; }
 
+		/// Gets the horizontal size of the actual render surface used for the game frame.
+		/// The frame is rendered at this resolution instead of the logical game resolution, keeping the same visual scale.
+		/// @return The horizontal render resolution in pixels.
+		int GetRenderResX() const { return m_RenderResX; }
+
+		/// Gets the vertical size of the actual render surface used for the game frame.
+		/// @return The vertical render resolution in pixels.
+		int GetRenderResY() const { return m_RenderResY; }
+
+		/// Gets how many render pixels there are per logical game pixel in each axis.
+		/// @return The render scale, at least 1.
+		float GetRenderScale() const { return m_RenderScale; }
+
 		/// Gets whether VSync is enabled.
 		/// @return Whether VSync is enabled.
 		bool GetVSyncEnabled() const { return m_EnableVSync; }
@@ -214,6 +227,9 @@ namespace RTE {
 
 		std::shared_ptr<SDL_Window> m_PrimaryWindow; //!< The main window.
 		GLuint m_BackBuffer32Texture; //!< Streaming texture for the software rendered stuff.
+		GLuint m_HighResMenuTexture; //!< Streaming texture for the high resolution menu frame buffer.
+		int m_HighResMenuTextureWidth; //!< Width of the high resolution menu texture.
+		int m_HighResMenuTextureHeight; //!< Height of the high resolution menu texture.
 		
 		std::shared_ptr<RenderTarget> m_ScreenBuffer{};
 		std::unique_ptr<SDL_Rect> m_PrimaryWindowViewport; //!< Viewport for the main window.
@@ -259,6 +275,10 @@ namespace RTE {
 		bool m_LaunchMinimised; //!< Whether the game window starts out minimised, so that launching the game doesn't take input focus or cover other windows.
 
 		bool m_DrawPostProcessBuffer; //!< Whether to draw the PostProcessBuffer while not in Activity. Resets on Frame Clear.
+
+		int m_RenderResX; //!< Horizontal resolution the game frame is actually rendered at.
+		int m_RenderResY; //!< Vertical resolution the game frame is actually rendered at.
+		float m_RenderScale; //!< How many render pixels per logical game pixel.
 
 #pragma region Initialize Breakdown
 		/// Creates the main game window.

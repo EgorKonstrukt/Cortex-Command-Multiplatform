@@ -5,8 +5,9 @@
 
 using namespace RTE;
 
-AllegroScreen::AllegroScreen(BITMAP* backBuffer) :
-	m_BackBufferBitmap(std::make_unique<AllegroBitmap>(backBuffer))
+AllegroScreen::AllegroScreen(BITMAP* backBuffer, float scale) :
+	m_Scale(scale > 0.0F ? scale : 1.0F),
+	m_BackBufferBitmap(std::make_unique<AllegroBitmap>(backBuffer, m_Scale))
 {}
 
 AllegroScreen::~AllegroScreen() {
@@ -25,7 +26,7 @@ GUIBitmap* AllegroScreen::CreateBitmap(int width, int height) {
 	std::unique_ptr<AllegroBitmap> newAllegroBitmap;
 	newAllegroBitmap.reset(new AllegroBitmap());
 
-	newAllegroBitmap->Create(width, height, bitmap_color_depth(m_BackBufferBitmap->GetBitmap()));
+	newAllegroBitmap->Create(width, height, bitmap_color_depth(m_BackBufferBitmap->GetBitmap()), m_Scale);
 	return newAllegroBitmap.release();
 }
 
@@ -33,26 +34,14 @@ void AllegroScreen::DrawBitmap(GUIBitmap* guiBitmap, int destX, int destY, GUIRe
 	if (!guiBitmap) {
 		return;
 	}
-	if (BITMAP* sourceBitmap = dynamic_cast<AllegroBitmap*>(guiBitmap)->GetBitmap()) {
-		if (srcPosAndSizeRect) {
-			blit(sourceBitmap, m_BackBufferBitmap->GetBitmap(), srcPosAndSizeRect->left, srcPosAndSizeRect->top, destX, destY, srcPosAndSizeRect->right - srcPosAndSizeRect->left, srcPosAndSizeRect->bottom - srcPosAndSizeRect->top);
-		} else {
-			blit(sourceBitmap, m_BackBufferBitmap->GetBitmap(), 0, 0, destX, destY, sourceBitmap->w, sourceBitmap->h);
-		}
-	}
+	guiBitmap->Draw(GetBitmap(), destX, destY, srcPosAndSizeRect);
 }
 
 void AllegroScreen::DrawBitmapTrans(GUIBitmap* guiBitmap, int destX, int destY, GUIRect* srcPosAndSizeRect) {
 	if (!guiBitmap) {
 		return;
 	}
-	if (BITMAP* sourceBitmap = dynamic_cast<AllegroBitmap*>(guiBitmap)->GetBitmap()) {
-		if (srcPosAndSizeRect) {
-			masked_blit(sourceBitmap, m_BackBufferBitmap->GetBitmap(), srcPosAndSizeRect->left, srcPosAndSizeRect->top, destX, destY, srcPosAndSizeRect->right - srcPosAndSizeRect->left, srcPosAndSizeRect->bottom - srcPosAndSizeRect->top);
-		} else {
-			masked_blit(sourceBitmap, m_BackBufferBitmap->GetBitmap(), 0, 0, destX, destY, sourceBitmap->w, sourceBitmap->h);
-		}
-	}
+	guiBitmap->DrawTrans(GetBitmap(), destX, destY, srcPosAndSizeRect);
 }
 
 unsigned long AllegroScreen::ConvertColor(unsigned long color, int targetColorDepth) {

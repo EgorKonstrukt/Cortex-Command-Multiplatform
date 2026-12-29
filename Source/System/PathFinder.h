@@ -5,12 +5,13 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <functional>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
-
-using namespace micropather;
 
 namespace RTE {
 
@@ -20,7 +21,7 @@ namespace RTE {
 	/// Information required to make an async pathing request.
 	struct PathRequest {
 		bool complete = false;
-		int status = MicroPather::NO_SOLUTION;
+		int status = micropather::MicroPather::NO_SOLUTION;
 		std::list<Vector> path;
 		float pathLength = 0.0f;
 		float totalCost = 0.0f;
@@ -66,8 +67,8 @@ namespace RTE {
 		explicit PathNode(const Vector& pos);
 	};
 
-	/// A class encapsulating and implementing the MicroPather A* pathfinding library.
-	class PathFinder : public Graph {
+	/// A class encapsulating and implementing pathfinding on a grid overlaying the scene.
+	class PathFinder {
 
 	public:
 #pragma region Creation
@@ -84,7 +85,7 @@ namespace RTE {
 
 #pragma region Destruction
 		/// Destructor method used to clean up a PathFinder object before deletion.
-		~PathFinder() override;
+		~PathFinder();
 
 		/// Destroys and resets (through Clear()) this PathFinder object.
 		void Destroy();
@@ -135,19 +136,6 @@ namespace RTE {
 		/// @return Whether any PathNode costs changed.
 		bool UpdateNodeList(const std::vector<int>& nodeVec);
 
-		/// Implementation of the abstract interface of Graph.
-		/// Gets the least possible cost to get from PathNode A to B, if it all was air.
-		/// @param startState Pointer to PathNode to start from. OWNERSHIP IS NOT TRANSFERRED!
-		/// @param endState PathNode to end up at. OWNERSHIP IS NOT TRANSFERRED!
-		/// @return The cost of the absolutely fastest possible way between the two points, as if traveled through air all the way.
-		float LeastCostEstimate(void* startState, void* endState) override;
-
-		/// Implementation of the abstract interface of Graph.
-		/// Gets the cost to go to any adjacent PathNode of the one passed in.
-		/// @param state Pointer to PathNode to get to cost of all adjacents for. OWNERSHIP IS NOT TRANSFERRED!
-		/// @param adjacentList An empty vector which will be filled out with all the valid PathNodes adjacent to the one passed in. If at non-wrapping edge of seam, those non existent PathNodes won't be added.
-		void AdjacentCost(void* state, std::vector<micropather::StateCost>* adjacentList) override;
-
 		/// Returns whether two position represent the same path nodes.
 		/// @param pos1 First coordinates to compare.
 		/// @param pos2 Second coordinates to compare.
@@ -166,21 +154,86 @@ namespace RTE {
 #pragma endregion
 
 #pragma region Misc
-		/// Implementation of the abstract interface of Graph. This function is only used in DEBUG mode - it dumps output to stdout.
-		/// Since void* aren't really human readable, this will print out some concise info without an ending newline.
-		/// @param state The state to print out info about.
-		void PrintStateInfo(void* state) override {}
+		/// Aggregate pathfinding statistics for the debug overlays.
+		struct DebugStats {
+			uint64_t TotalRequests = 0;
+			uint64_t CacheHits = 0;
+			uint64_t Solved = 0;
+			uint64_t NoSolution = 0;
+			uint64_t StartEndSame = 0;
+			int ActiveRequests = 0;
+			double AverageSolveMs = 0.0;
+			double MaxSolveMs = 0.0;
+			double LastSolveMs = 0.0;
+		};
+
+		/// Gets aggregate pathfinding statistics since startup.
+		/// @return A snapshot of the debug statistics.
+		static DebugStats GetDebugStats();
 
 		/// Draws a debug rendering for this pathfinder to a BITMAP of choice.
 		/// @param targetBitmap A pointer to a BITMAP to draw on.
 		/// @param targetPos The offset into the scene where the target bitmap's upper left corner is located.
-		void DebugRender(BITMAP* targetBitmap, const Vector& targetPos = Vector()) const;
+		/// @param screenId The screen whose camera zoom should be applied to the debug lines.
+		void DebugRender(BITMAP* targetBitmap, const Vector& targetPos = Vector(), int screenId = 0) const;
+
+		/// Gets the pathfinder grid width in nodes.
+		int GetGridWidth() const { return m_GridWidth; }
+
+		/// Gets the pathfinder grid height in nodes.
+		int GetGridHeight() const { return m_GridHeight; }
+
+		/// Gets the pathfinder node dimension in pixels.
+		int GetNodeDimension() const { return m_NodeDimension; }
+
+		/// Gets the number of entries currently cached by this pathfinder.
+		size_t GetCacheEntryCount() const {
+			std::lock_guard<std::mutex> lock(m_PathCacheMutex);
+			return m_PathCache.size();
+		}
 #pragma endregion
 
 	private:
 		static constexpr float c_NodeCostChangeEpsilon = 5.0F; //!< The minimum change in a PathNodes's cost for the pathfinder to recognize a change and reset itself. This is so minor changes (e.g. blood particles) don't force constant pathfinder resets.
 
-		MicroPather* m_Pather; //!< The actual pathing object that does the pathfinding work. Owned.
+		/// Key identifying a cached path result.
+		struct PathCacheKey {
+			int StartNode = -1;
+			int EndNode = -1;
+			int JumpVertical = 0;
+			int JumpDiagonal = 0;
+			uint32_t DigStrengthBits = 0;
+			bool Flying = false;
+
+			bool operator==(const PathCacheKey& other) const {
+				return StartNode == other.StartNode && EndNode == other.EndNode && JumpVertical == other.JumpVertical && JumpDiagonal == other.JumpDiagonal && DigStrengthBits == other.DigStrengthBits && Flying == other.Flying;
+			}
+		};
+
+		struct PathCacheKeyHash {
+			size_t operator()(const PathCacheKey& key) const noexcept {
+				uint64_t hash = 1469598103934665603ULL;
+				auto mix = [&hash](uint32_t value) {
+					hash ^= value;
+					hash *= 1099511628211ULL;
+				};
+				mix(static_cast<uint32_t>(key.StartNode));
+				mix(static_cast<uint32_t>(key.EndNode));
+				mix(static_cast<uint32_t>(key.JumpVertical));
+				mix(static_cast<uint32_t>(key.JumpDiagonal));
+				mix(key.DigStrengthBits);
+				mix(key.Flying ? 1U : 0U);
+				return static_cast<size_t>(hash);
+			}
+		};
+
+		struct PathCacheEntry {
+			uint64_t Revision = 0;
+			int Status = micropather::MicroPather::NO_SOLUTION;
+			float TotalCost = 0.0F;
+			std::vector<int> NodePath;
+		};
+
 		std::vector<PathNode> m_NodeGrid; //!< The array of PathNodes representing the grid on the scene.
 		unsigned int m_NodeDimension; //!< The width and height of each PathNode, in pixels on the scene.
 		Vector m_Offset;
@@ -189,12 +242,18 @@ namespace RTE {
 		bool m_WrapsX; //!< Whether the pathing grid wraps on the X axis.
 		bool m_WrapsY; //!< Whether the pathing grid wraps on the Y axis.
 		std::atomic<int> m_CurrentPathingRequests; //!< The number of active async pathing requests.
-
-		/// Gets the pather for this thread. Lazily-initialized for each new thread that needs a pather.
-		/// @return The pather for this thread.
-		MicroPather* GetPather();
+		mutable std::atomic<uint64_t> m_CostRevision; //!< Incremented whenever any node cost changes, invalidating cached paths.
+		mutable std::mutex m_PathCacheMutex; //!< Guards the path result cache.
+		mutable std::unordered_map<PathCacheKey, PathCacheEntry, PathCacheKeyHash> m_PathCache; //!< Caches recently solved paths so repeated requests (e.g. AI item scans) are nearly free.
 
 #pragma region Path Cost Updates
+		/// Solves the path between two node IDs with a flat-array A* search.
+		/// @param startNodeId The ID of the start node.
+		/// @param endNodeId The ID of the end node.
+		/// @param totalCostResult Filled with the total cost of the best path.
+		/// @param nodePath Filled with the node IDs along the path, from start to end inclusive.
+		/// @return SOLVED, NO_SOLUTION, or START_END_SAME.
+		int SolvePath(int startNodeId, int endNodeId, float& totalCostResult, std::vector<int>& nodePath) const;
 		/// Helper function for getting the strongest material we need to path though between PathNodes.
 		/// @param start Origin point.
 		/// @param end Destination point.
@@ -221,6 +280,16 @@ namespace RTE {
 		/// @param material The Material to get the transition cost for.
 		/// @return The transition cost for the Material.
 		float GetMaterialTransitionCost(const Material& material) const;
+
+		/// Returns whether this Material can be passed by the current pathing agent, either by walking/jumping through it or by digging it.
+		/// @param material The Material to check.
+		/// @return Whether the Material is passable.
+		bool IsMaterialPassable(const Material& material) const;
+
+		/// Finds the path node nearest to the given scene position whose center is not inside impassable material, falling back to the nearest node if none is.
+		/// @param pos The scene position to find a node for.
+		/// @return The best path node for this position, or nullptr if there are none.
+		PathNode* FindClosestNodeToPosition(const Vector& pos) const;
 
 		/// Gets the average cost for all transitions out of this PathNode, ignoring infinities/unpathable transitions.
 		/// @param node The PathNode to get the average transition cost for.

@@ -10,6 +10,7 @@ function NativeHumanAI:Create(Owner)
 	Members.lateralMoveState = Actor.LAT_STILL;
 	Members.proneState = AHuman.NOTPRONE;
 	Members.jumpState = AHuman.NOTJUMPING;
+	Members.avoidBurst = false;
 	Members.deviceState = AHuman.STILL;
 	Members.lastAIMode = Actor.AIMODE_NONE;
 	Members.teamBlockState = Actor.NOTBLOCKED;
@@ -669,12 +670,22 @@ function NativeHumanAI:Update(Owner)
 	-- force jetpack at detrimental downwards velocity
 	if (not self.jump and Owner.Vel.Y > 18) then
 		self.jump = true;
+		if Owner.Jetpack and Owner.Jetpack.JetpackType == AEJetpack.Standard then
+			self.avoidBurst = true;
+		end
 	end
 	if self.jump and Owner.Jetpack and Owner.Jetpack.JetTimeLeft > TimerMan.AIDeltaTimeMS then
 		if self.jumpState == AHuman.PREJUMP then
 			self.jumpState = AHuman.UPJUMP;
 		elseif self.jumpState ~= AHuman.UPJUMP then	-- the jetpack is off
-			self.jumpState = AHuman.PREJUMP;
+			-- Sustained climbing skips the initial burst on standard jetpacks: the burst costs 10x fuel for one
+			-- frame and routinely left long shaft climbs a few pixels short, causing endless fall-and-retry loops.
+			-- JumpPacks need the burst to start emitting at all.
+			if self.avoidBurst and Owner.Jetpack.JetpackType == AEJetpack.Standard then
+				self.jumpState = AHuman.UPJUMP;
+			else
+				self.jumpState = AHuman.PREJUMP;
+			end
 		end
 	else
 		self.jumpState = AHuman.NOTJUMPING;
@@ -700,7 +711,7 @@ function NativeHumanAI:Update(Owner)
 		self.Ctrl:SetState(Controller.MOVE_RIGHT, true);
 	end
 
-	if self.debugAI then
+	if self.debugAI or SettingsMan.AIDebug then
 		local targetText = "-";
 		local targetDist = -1;
 		if self.Target and MovableMan:ValidMO(self.Target) then

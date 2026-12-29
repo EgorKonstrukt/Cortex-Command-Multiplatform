@@ -17,6 +17,7 @@ sources += files(
 'PostProcessMan.cpp',
 'PresetMan.cpp',
 'PrimitiveMan.cpp',
+'PyroMan.cpp',
 'SceneMan.cpp',
 'SettingsMan.cpp',
 'ThreadMan.cpp',

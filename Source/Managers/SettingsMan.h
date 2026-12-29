@@ -2,6 +2,7 @@
 
 #include "Serializable.h"
 #include "Singleton.h"
+#include "System/DebugDisplay.h"
 
 #include <list>
 #include <cmath>
@@ -286,6 +287,14 @@ namespace RTE {
 #pragma endregion
 
 #pragma region Misc Settings
+		/// Gets the font selected for the game UI. Either "Classic", "Inter", or a "System:<path>" entry.
+		/// @return The selected UI font setting value.
+		const std::string& GetUIFontName() const { return m_UIFont; }
+
+		/// Sets the font used for the game UI.
+		/// @param fontName The new font setting value.
+		void SetUIFontName(const std::string& fontName) { m_UIFont = fontName.empty() ? "Inter" : fontName; }
+
 		/// Gets whether the game intro is set to be skipped on game startup or not.
 		/// @return Whether intro is set to be skipped or not.
 		bool SkipIntro() const { return m_SkipIntro; }
@@ -333,6 +342,24 @@ namespace RTE {
 		/// Sets print debug info mode.
 		/// @param printDebugInfo New debug print mode value.
 		void SetPrintDebugInfo(bool printDebugInfo) { m_PrintDebugInfo = printDebugInfo; }
+
+		/// Gets whether the detailed pathfinding debug view is enabled.
+		bool IsPathfindingDebugEnabled() const { return DebugDisplay::ShowPathfinding; }
+
+		/// Sets whether the detailed pathfinding debug view is enabled.
+		void SetPathfindingDebugEnabled(bool enabled) { DebugDisplay::ShowPathfinding = enabled; }
+
+		/// Gets whether the AI debug view is enabled.
+		bool IsAIDebugEnabled() const { return DebugDisplay::ShowAI; }
+
+		/// Sets whether the AI debug view is enabled.
+		void SetAIDebugEnabled(bool enabled) { DebugDisplay::ShowAI = enabled; }
+
+		/// Gets whether the detailed performance debug view is enabled.
+		bool IsPerformanceDebugEnabled() const { return DebugDisplay::ShowPerformance; }
+
+		/// Sets whether the detailed performance debug view is enabled.
+		void SetPerformanceDebugEnabled(bool enabled) { DebugDisplay::ShowPerformance = enabled; }
 
 		/// Gets whether displaying the reader progress report during module loading is disabled or not.
 		/// @return Whether the reader progress report is being displayed during module loading or not.
@@ -385,6 +412,7 @@ namespace RTE {
 		std::string m_NATServerName; //!< Server name to use when connecting via NAT punch-through service.
 		std::string m_NATServerPassword; //!< Server password to use when connecting via NAT punch-through service.
 		bool m_UseExperimentalMultiplayerSpeedBoosts; //!< Turns on/off code changes from topkek that may speed up multiplayer.
+		std::string m_UIFont; //!< Font used for the game UI. Either "Classic", "Inter", or a "System:<path>" entry.
 
 		bool m_AllowSavingToBase; //!< Whether editors will allow to select Base.rte as a module to save in.
 		bool m_ShowMetaScenes; //!< Show MetaScenes in editors and activities.

@@ -4,6 +4,8 @@
 #include "PostProcessMan.h"
 #include "Draw.h"
 #include "FrameMan.h"
+#include "PyroParticle.h"
+#include "TimerMan.h"
 #include <array>
 
 using namespace RTE;
@@ -21,6 +23,7 @@ MOSParticle::~MOSParticle() {
 void MOSParticle::Clear() {
 	m_Atom = nullptr;
 	m_SpriteAnimMode = OVERLIFETIME;
+	m_Pyro.Clear();
 	m_PostEffectEnabled = true; // Default to true for backwards compatibility reasons
 }
 
@@ -39,6 +42,7 @@ int MOSParticle::Create(const MOSParticle& reference) {
 
 	m_Atom = new Atom(*(reference.m_Atom));
 	m_Atom->SetOwner(this);
+	m_Pyro = reference.m_Pyro;
 
 	return 0;
 }
@@ -53,6 +57,10 @@ int MOSParticle::ReadProperty(const std::string_view& propName, Reader& reader) 
 		reader >> *m_Atom;
 		m_Atom->SetOwner(this);
 	});
+	MatchProperty("Buoyancy", { reader >> m_Pyro.m_Buoyancy; });
+	MatchProperty("Turbulence", { reader >> m_Pyro.m_Turbulence; });
+	MatchProperty("Drag", { reader >> m_Pyro.m_Drag; });
+	MatchProperty("Heat", { reader >> m_Pyro.m_Heat; });
 
 	EndPropertyList;
 }
@@ -65,6 +73,14 @@ int MOSParticle::Save(Writer& writer) const {
 	writer.NewProperty("Atom");
 	writer << m_Atom;
 	*/
+	writer.NewProperty("Buoyancy");
+	writer << m_Pyro.m_Buoyancy;
+	writer.NewProperty("Turbulence");
+	writer << m_Pyro.m_Turbulence;
+	writer.NewProperty("Drag");
+	writer << m_Pyro.m_Drag;
+	writer.NewProperty("Heat");
+	writer << m_Pyro.m_Heat;
 
 	return 0;
 }
@@ -149,6 +165,10 @@ void MOSParticle::Travel() {
 
 void MOSParticle::Update() {
 	MOSprite::Update();
+
+	if (m_Pyro.IsActive()) {
+		m_Pyro.Update(m_Vel, m_Pos, m_AgeTimer.GetElapsedSimTimeMS(), m_Lifetime, g_TimerMan.GetDeltaTimeSecs());
+	}
 }
 
 void MOSParticle::Draw(BITMAP* targetBitmap, const Vector& targetPos, DrawMode mode, bool onlyPhysical) const {

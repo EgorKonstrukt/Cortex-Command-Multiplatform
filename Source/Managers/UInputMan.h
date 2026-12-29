@@ -192,7 +192,7 @@ namespace RTE {
 
 		/// Gets the state of either Alt key.
 		/// @return The state of either Alt key.
-		bool FlagAltState() const { return (SDL_GetModState() & SDL_KMOD_ALT | SDL_KMOD_MODE) > 0; }
+		bool FlagAltState() const { return (SDL_GetModState() & (SDL_KMOD_ALT | SDL_KMOD_MODE)) > 0; }
 
 		/// Gets the state of the Left Shift key.
 		/// @return The state of the Left Shift key.
@@ -352,6 +352,11 @@ namespace RTE {
 		/// @param player The player to get mouse wheel position for.
 		/// @return The relative mouse wheel position for the specified player.
 		int MouseWheelMovedByPlayer(int player) const;
+
+		/// Gets the precise (fractional) mouse wheel movement for the specified player this frame, without truncating partial wheel ticks from high-resolution wheels.
+		/// @param player The player to get mouse wheel movement for.
+		/// @return The accumulated mouse wheel movement this frame. 0 means no movement, negative means moved down, positive means moved up.
+		float MouseWheelMovedPreciseByPlayer(int player) const;
 		/// Return true if there are any mouse button presses at all.
 		/// @return Whether any mouse buttons have been pressed at all since last frame.
 		bool AnyMouseButtonPress(SDL_MouseID mouseID = 0) const;
@@ -363,6 +368,10 @@ namespace RTE {
 		/// Which player is trying to control the mouse.
 		/// Only the player with actual control over the mouse will affect its trapping here. -1 means change mouse trapping regardless of player.
 		void TrapMousePos(bool trap = true, int whichPlayer = -1);
+
+		/// Whether the mouse is currently trapped in the middle of the window for relative movement.
+		/// @return Whether the mouse position is trapped.
+		bool IsMouseTrapped() const { return m_TrapMousePos; }
 
 		/// Forces the mouse within a box on the screen.
 		/// @param x X value of the top left corner of the screen box to keep the mouse within, relative to the top left corner of the player's screen.
@@ -492,6 +501,11 @@ namespace RTE {
 			bool relativeMode{};
 		};
 		std::unordered_map<SDL_MouseID, Mouse> m_MouseStates; //!< Mouse states. Only MouseStates[0] is guaranteed to exist and contains the combined mouse input.
+
+		/// Gets the camera zoom of the screen belonging to the player using the given mouse, for distance-attenuated mouse aiming.
+		/// @param mouseID The mouse to get the zoom for.
+		/// @return The zoom of that mouse player's screen, or 1.0 if there is no such player or no activity is running.
+		float GetMouseAimZoom(SDL_MouseID mouseID) const;
 
 		static std::vector<Gamepad> s_PrevJoystickStates; //!< Joystick states as they were the previous update.
 		static std::vector<Gamepad> s_ChangedJoystickStates; //!< Joystick states that have changed.

@@ -2,6 +2,9 @@
 #include "PostProcessMan.h"
 #include "PresetMan.h"
 #include "FrameMan.h"
+#include "PathFinder.h"
+#include "GUI.h"
+#include "AllegroBitmap.h"
 #include "ActivityMan.h"
 #include "CameraMan.h"
 #include "ConsoleMan.h"
@@ -2666,12 +2669,22 @@ void SceneMan::Draw(BITMAP* targetBitmap, BITMAP* targetGUIBitmap, const Vector&
 	Box targetBox(Vector(), static_cast<float>(targetBitmap->w), static_cast<float>(targetBitmap->h));
 	Box targetDimensions(Vector(), targetBitmap->w, targetBitmap->h);
 
-	if (!terrain->WrapsX() && targetBitmap->w > GetSceneWidth()) {
-		targetBox.SetCorner(Vector(static_cast<float>((targetBitmap->w - GetSceneWidth())) / 2, targetBox.GetCorner().GetY()));
+	// When drawing a player screen, the layers work in the visible world size at the current camera zoom.
+	// This keeps layer tiling coverage and scene centering correct when zoomed in or out. At zoom 1.0 this is the bitmap size.
+	if (targetBitmap->w == g_FrameMan.GetPlayerScreenWidth() && targetBitmap->h == g_FrameMan.GetPlayerScreenHeight()) {
+		Vector visibleFrameSize = g_CameraMan.GetFrameSize(m_LastUpdatedScreen);
+		targetDimensions.SetWidth(visibleFrameSize.GetX());
+		targetDimensions.SetHeight(visibleFrameSize.GetY());
+		targetBox.SetWidth(visibleFrameSize.GetX());
+		targetBox.SetHeight(visibleFrameSize.GetY());
+	}
+
+	if (!terrain->WrapsX() && targetDimensions.GetWidth() > GetSceneWidth()) {
+		targetBox.SetCorner(Vector((targetDimensions.GetWidth() - static_cast<float>(GetSceneWidth())) / 2, targetBox.GetCorner().GetY()));
 		targetBox.SetWidth(static_cast<float>(GetSceneWidth()));
 	}
-	if (!terrain->WrapsY() && targetBitmap->h > GetSceneHeight()) {
-		targetBox.SetCorner(Vector(targetBox.GetCorner().GetX(), static_cast<float>((targetBitmap->h - GetSceneHeight())) / 2));
+	if (!terrain->WrapsY() && targetDimensions.GetHeight() > GetSceneHeight()) {
+		targetBox.SetCorner(Vector(targetBox.GetCorner().GetX(), (targetDimensions.GetHeight() - static_cast<float>(GetSceneHeight())) / 2));
 		targetBox.SetHeight(static_cast<float>(GetSceneHeight()));
 	}
 
@@ -2701,6 +2714,14 @@ void SceneMan::Draw(BITMAP* targetBitmap, BITMAP* targetGUIBitmap, const Vector&
 				unseenLayer->Draw(targetDimensions, targetBox);
 			}
 
+			int pathDebugTeam = teamId;
+			if (pathDebugTeam < Activity::TeamOne || pathDebugTeam >= Activity::MaxTeamCount) {
+				pathDebugTeam = Activity::TeamOne;
+			}
+			if (g_SettingsMan.IsPathfindingDebugEnabled()) {
+				m_pCurrentScene->GetPathFinder(static_cast<Activity::Teams>(pathDebugTeam)).DebugRender(targetBitmap, targetPos, m_LastUpdatedScreen);
+			}
+
 			bool shouldDrawHUD = !g_FrameMan.IsHudDisabled(m_LastUpdatedScreen);
 			if (shouldDrawHUD) {
 				g_MovableMan.DrawHUD(targetGUIBitmap, targetPos, m_LastUpdatedScreen);
@@ -2708,6 +2729,31 @@ void SceneMan::Draw(BITMAP* targetBitmap, BITMAP* targetGUIBitmap, const Vector&
 
 			if (shouldDrawHUD) {
 				g_ActivityMan.GetActivity()->DrawGUI(targetGUIBitmap, targetPos, m_LastUpdatedScreen);
+			}
+
+			if (g_SettingsMan.IsPathfindingDebugEnabled()) {
+				PathFinder& pathFinder = m_pCurrentScene->GetPathFinder(static_cast<Activity::Teams>(pathDebugTeam));
+				const PathFinder::DebugStats stats = PathFinder::GetDebugStats();
+				const float hitRate = stats.TotalRequests > 0 ? (100.0F * static_cast<float>(stats.CacheHits) / static_cast<float>(stats.TotalRequests)) : 0.0F;
+				char str[192];
+				const int textX = targetGUIBitmap->w - 17;
+				int textY = 14;
+				AllegroBitmap guiBitmap(targetGUIBitmap);
+				GUIFont* font = g_FrameMan.GetLargeFont();
+
+				std::snprintf(str, sizeof(str), "PATH DEBUG [RAlt+F1] Team %d | Grid %dx%d | Cell %dpx | Cache %zu", pathDebugTeam, pathFinder.GetGridWidth(), pathFinder.GetGridHeight(), pathFinder.GetNodeDimension(), pathFinder.GetCacheEntryCount());
+				font->DrawAligned(&guiBitmap, textX, textY, str, GUIFont::Right);
+				textY += 10;
+
+				std::snprintf(str, sizeof(str), "Req %llu | Hit %llu (%.1f%%) | Solve %llu | NoSol %llu | Same %llu | Active %d", static_cast<unsigned long long>(stats.TotalRequests), static_cast<unsigned long long>(stats.CacheHits), hitRate, static_cast<unsigned long long>(stats.Solved), static_cast<unsigned long long>(stats.NoSolution), static_cast<unsigned long long>(stats.StartEndSame), stats.ActiveRequests);
+				font->DrawAligned(&guiBitmap, textX, textY, str, GUIFont::Right);
+				textY += 10;
+
+				std::snprintf(str, sizeof(str), "Solve ms avg %.2f | max %.2f | last %.2f", stats.AverageSolveMs, stats.MaxSolveMs, stats.LastSolveMs);
+				font->DrawAligned(&guiBitmap, textX, textY, str, GUIFont::Right);
+				textY += 10;
+
+				font->DrawAligned(&guiBitmap, textX, textY, "Grid: green=open yellow=diggable red=blocked white=door", GUIFont::Right);
 			}
 
 			static bool s_drawNoGravBoxes = false;
@@ -2728,11 +2774,6 @@ void SceneMan::Draw(BITMAP* targetBitmap, BITMAP* targetGUIBitmap, const Vector&
 						}
 					}
 				}
-			}
-
-			static int s_drawPathfinderDebugForTeam = -2;
-			if (s_drawPathfinderDebugForTeam > -2) {
-				m_pCurrentScene->GetPathFinder(static_cast<Activity::Teams>(s_drawPathfinderDebugForTeam)).DebugRender(targetBitmap, targetPos);
 			}
 
 			if (m_pDebugLayer) {

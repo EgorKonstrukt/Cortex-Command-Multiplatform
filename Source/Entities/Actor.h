@@ -1060,6 +1060,12 @@ namespace RTE {
 	private:
 		std::unique_ptr<PieMenu> m_PieMenu;
 
+		/// Draws the optional pathfinding and AI debug overlays for this Actor.
+		/// @param pTargetBitmap A pointer to a BITMAP to draw on.
+		/// @param targetPos The absolute position of the target bitmap's upper left corner in the Scene.
+		/// @param whichScreen Which player's screen this is being drawn to.
+		void DrawDebugOverlay(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScreen) const;
+
 		/// Clears all the member variables of this Actor, effectively
 		/// resetting the members of this abstraction level only.
 		void Clear();

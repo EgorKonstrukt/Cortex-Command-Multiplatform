@@ -235,7 +235,7 @@ GUIFont* GUISkin::GetFont(const std::string& Name) {
 
 	// Not found, so we create the font
 	GUIFont* Font = new GUIFont(Name);
-	if (!Font->Load(m_Screen, m_Directory + Name)) {
+	if (!Font->LoadPreferred(m_Screen, m_Directory + Name)) {
 		delete Font;
 		return nullptr;
 	}

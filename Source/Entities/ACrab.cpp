@@ -5,6 +5,7 @@
 #include "ThrownDevice.h"
 #include "Turret.h"
 #include "Leg.h"
+#include "CameraMan.h"
 #include "Controller.h"
 #include "Matrix.h"
 #include "AEJetpack.h"
@@ -875,7 +876,8 @@ void ACrab::PreControllerUpdate() {
 			m_AimTmr.SetElapsedSimTimeMS(m_AimState == AIMSTILL ? 150 : 300);
 		}
 		m_AimState = AIMUP;
-		m_AimAngle += m_Controller.IsState(AIM_SHARP) ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed();
+		// Digital aim gets finer the further the sharp aim currently extends
+		m_AimAngle += (m_Controller.IsState(AIM_SHARP) ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed()) * (1.0F - 0.5F * m_SharpAimProgress);
 
 	} else if (m_Controller.IsState(AIM_DOWN) && m_Status != INACTIVE) {
 		// Set the timer to a base number so we don't get a sluggish feeling at start.
@@ -883,7 +885,7 @@ void ACrab::PreControllerUpdate() {
 			m_AimTmr.SetElapsedSimTimeMS(m_AimState == AIMSTILL ? 150 : 300);
 		}
 		m_AimState = AIMDOWN;
-		m_AimAngle -= m_Controller.IsState(AIM_SHARP) ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed();
+		m_AimAngle -= (m_Controller.IsState(AIM_SHARP) ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed()) * (1.0F - 0.5F * m_SharpAimProgress);
 
 	} else if (analogAim.MagnitudeIsGreaterThan(analogAimDeadzone) && m_Status != INACTIVE) {
 		// Hack to avoid the GetAbsRadAngle to mangle an aim angle straight down
@@ -1369,6 +1371,9 @@ void ACrab::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 					drawPos.m_Y += sceneHeight;
 			}
 		}
+
+		// Keep the HUD aligned with the actor when the camera is zoomed
+		drawPos = g_CameraMan.ApplyZoomToScreenPos(drawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), whichScreen);
 
 		// Held-related GUI stuff
 		if (m_pTurret) {

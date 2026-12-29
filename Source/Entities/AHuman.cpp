@@ -6,6 +6,7 @@
 #include "Arm.h"
 #include "Leg.h"
 #include "Controller.h"
+#include "CameraMan.h"
 #include "MOPixel.h"
 #include "FrameMan.h"
 #include "AEJetpack.h"
@@ -1728,7 +1729,8 @@ void AHuman::PreControllerUpdate() {
 			m_AimTmr.SetElapsedSimTimeMS(m_AimState == AIMSTILL ? 150 : 300);
 		}
 		m_AimState = AIMUP;
-		m_AimAngle += isSharpAiming ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed();
+		// Digital aim gets finer the further the sharp aim currently extends
+		m_AimAngle += (isSharpAiming ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed()) * (1.0F - 0.5F * m_SharpAimProgress);
 		if (m_AimAngle > m_AimRange) {
 			m_AimAngle = m_AimRange;
 		}
@@ -1739,7 +1741,7 @@ void AHuman::PreControllerUpdate() {
 			m_AimTmr.SetElapsedSimTimeMS(m_AimState == AIMSTILL ? 150 : 300);
 		}
 		m_AimState = AIMDOWN;
-		m_AimAngle -= isSharpAiming ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed();
+		m_AimAngle -= (isSharpAiming ? std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00005F, 0.05F) : std::min(static_cast<float>(m_AimTmr.GetElapsedSimTimeMS()) * 0.00015F, 0.15F) * m_Controller.GetDigitalAimSpeed()) * (1.0F - 0.5F * m_SharpAimProgress);
 		if (m_AimAngle < -m_AimRange) {
 			m_AimAngle = -m_AimRange;
 		}
@@ -2808,6 +2810,9 @@ void AHuman::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichSc
 					drawPos.m_Y += sceneHeight;
 			}
 		}
+
+		// Keep the HUD aligned with the actor when the camera is zoomed
+		drawPos = g_CameraMan.ApplyZoomToScreenPos(drawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), whichScreen);
 
 		if (m_pFGArm || m_pBGArm) {
 			// Held-related GUI stuff

@@ -64,6 +64,25 @@ FrameMan::~FrameMan() {
 }
 
 void FrameMan::Clear() {
+	if (m_HighResHUDScreen) {
+		delete m_HighResHUDScreen;
+		m_HighResHUDScreen = nullptr;
+	}
+	if (m_HighResHUDBitmap) {
+		destroy_bitmap(m_HighResHUDBitmap);
+		m_HighResHUDBitmap = nullptr;
+	}
+	delete m_HighResSmallFont;
+	m_HighResSmallFont = nullptr;
+	delete m_HighResLargeFont;
+	m_HighResLargeFont = nullptr;
+	delete m_HighResConsoleFont;
+	m_HighResConsoleFont = nullptr;
+	m_HudRenderScale = 1.0F;
+	m_MirrorHudText = false;
+	m_HudMirrorOffsetX = 0;
+	m_HudMirrorOffsetY = 0;
+
 	m_HSplit = false;
 	m_VSplit = false;
 	m_TwoPlayerVSplit = false;
@@ -128,6 +147,25 @@ int FrameMan::Initialize() {
 int FrameMan::CreateBackBuffers() {
 	int resX = g_WindowMan.GetResX();
 	int resY = g_WindowMan.GetResY();
+	const int renderX = std::max(resX, g_WindowMan.GetRenderResX());
+	const int renderY = std::max(resY, g_WindowMan.GetRenderResY());
+	const FloatRect logicalSize(0, 0, resX, resY);
+
+	// Release the previous HUD resources before recreating them, they depend on the render resolution.
+	delete m_HighResSmallFont;
+	m_HighResSmallFont = nullptr;
+	delete m_HighResLargeFont;
+	m_HighResLargeFont = nullptr;
+	delete m_HighResConsoleFont;
+	m_HighResConsoleFont = nullptr;
+	if (m_HighResHUDScreen) {
+		delete m_HighResHUDScreen;
+		m_HighResHUDScreen = nullptr;
+	}
+	if (m_HighResHUDBitmap) {
+		destroy_bitmap(m_HighResHUDBitmap);
+		m_HighResHUDBitmap = nullptr;
+	}
 
 	// Create the back buffer, this is still in 8bpp, we will do any post-processing on the PostProcessing bitmap
 	m_BackBuffer8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, resX, resY));
@@ -137,31 +175,43 @@ int FrameMan::CreateBackBuffers() {
 	m_BackBuffer32 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(c_BPP, resX, resY));
 	ClearBackBuffer32();
 
-	m_BackBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, resX, resY), FloatRect(0, 0, resX, resY));
+	// The frame itself is rendered at the higher render resolution while everything keeps using the logical game resolution.
+	m_BackBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
 
 	m_OverlayBitmap32 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(c_BPP, resX, resY));
 	clear_to_color(m_OverlayBitmap32.get(), 0);
+
+	// HUD text is rendered natively at the render resolution so it stays crisp instead of being upscaled with the frame.
+	m_HudRenderScale = std::max(1.0F, g_WindowMan.GetRenderScale());
+	if (m_HudRenderScale > 1.01F) {
+		m_HighResHUDBitmap = create_bitmap_ex(32, renderX, renderY);
+		clear_to_color(m_HighResHUDBitmap, 0);
+		m_HighResHUDScreen = new AllegroScreen(m_HighResHUDBitmap, m_HudRenderScale);
+	}
 
 	m_PlayerScreenWidth = m_BackBuffer8->w;
 	m_PlayerScreenHeight = m_BackBuffer8->h;
 
 	// Create the splitscreen buffer
 	if (m_HSplit || m_VSplit) {
-		m_PlayerScreen8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, resX / (m_VSplit ? 2 : 1), resY / (m_HSplit ? 2 : 1)));
+		const int splitResX = resX / (m_VSplit ? 2 : 1);
+		const int splitResY = resY / (m_HSplit ? 2 : 1);
+		m_PlayerScreen8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, splitResX, splitResY));
 		clear_to_color(m_PlayerScreen8.get(), 0);
 		set_clip_state(m_PlayerScreen8.get(), 1);
 
-		m_PlayerScreen = std::make_unique<RenderTarget>(FloatRect(0, 0, resX / (m_VSplit ? 2 : 1), resY / (m_HSplit ? 2 : 1)), FloatRect(0, 0, resX / (m_VSplit ? 2 : 1), resY / (m_HSplit ? 2 : 1)));
+		m_PlayerScreen = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX / (m_VSplit ? 2 : 1), renderY / (m_HSplit ? 2 : 1)), FloatRect(0, 0, renderX / (m_VSplit ? 2 : 1), renderY / (m_HSplit ? 2 : 1)),
+		                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, splitResX, splitResY));
 
 		// Update these to represent the split screens
-		m_PlayerScreenWidth = m_PlayerScreen->GetSize().w;
-		m_PlayerScreenHeight = m_PlayerScreen->GetSize().h;
+		m_PlayerScreenWidth = splitResX;
+		m_PlayerScreenHeight = splitResY;
 	} else {
 		m_PlayerScreen8 = m_BackBuffer8;
 		m_PlayerScreen = m_BackBuffer;
 	}
 
-	m_ScreenDumpBuffer = std::unique_ptr<SDL_Surface, SurfaceDeleter>(SDL_CreateSurface(m_BackBuffer8->w, m_BackBuffer8->h, SDL_PIXELFORMAT_RGB24));
+	m_ScreenDumpBuffer = std::unique_ptr<SDL_Surface, SurfaceDeleter>(SDL_CreateSurface(renderX, renderY, SDL_PIXELFORMAT_RGB24));
 
 	return 0;
 }
@@ -246,15 +296,22 @@ void FrameMan::ResetSplitScreens(bool hSplit, bool vSplit) {
 
 	// Create the splitscreen buffer
 	if (m_HSplit || m_VSplit) {
-		m_PlayerScreen8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, g_WindowMan.GetResX() / (m_VSplit ? 2 : 1), g_WindowMan.GetResY() / (m_HSplit ? 2 : 1)));
+		const int resX = g_WindowMan.GetResX();
+		const int resY = g_WindowMan.GetResY();
+		const int renderX = std::max(resX, g_WindowMan.GetRenderResX());
+		const int renderY = std::max(resY, g_WindowMan.GetRenderResY());
+		const int splitResX = resX / (m_VSplit ? 2 : 1);
+		const int splitResY = resY / (m_HSplit ? 2 : 1);
+		m_PlayerScreen8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, splitResX, splitResY));
 		clear_to_color(m_PlayerScreen8.get(), 0);
 		set_clip_state(m_PlayerScreen8.get(), 1);
 
-		m_PlayerScreen = std::make_unique<RenderTarget>(FloatRect(0, 0, g_WindowMan.GetResX() / (m_VSplit ? 2 : 1), g_WindowMan.GetResY() / (m_HSplit ? 2 : 1)), FloatRect(0, 0, g_WindowMan.GetResX() / (m_VSplit ? 2 : 1), g_WindowMan.GetResY() / (m_HSplit ? 2 : 1)));
+		m_PlayerScreen = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX / (m_VSplit ? 2 : 1), renderY / (m_HSplit ? 2 : 1)), FloatRect(0, 0, renderX / (m_VSplit ? 2 : 1), renderY / (m_HSplit ? 2 : 1)),
+		                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, splitResX, splitResY));
 
 		// Update these to represent the split screens
-		m_PlayerScreenWidth = m_PlayerScreen->GetSize().w;
-		m_PlayerScreenHeight = m_PlayerScreen->GetSize().h;
+		m_PlayerScreenWidth = splitResX;
+		m_PlayerScreenHeight = splitResY;
 	} else {
 		m_PlayerScreen8 = m_BackBuffer8;
 		m_PlayerScreen = m_BackBuffer;
@@ -590,19 +647,21 @@ int FrameMan::SaveBitmap(SaveBitmapMode modeToSave, const std::string& nameBase,
 
 				BITMAP* depthConvertBitmap = create_bitmap_ex(24, m_WorldDumpBuffer->w, m_WorldDumpBuffer->h);
 				blit(m_WorldDumpBuffer.get(), depthConvertBitmap, 0, 0, 0, 0, m_WorldDumpBuffer->w, m_WorldDumpBuffer->h);
+				const int rowStride = depthConvertBitmap->h > 1 ? depthConvertBitmap->line[1] - depthConvertBitmap->line[0] : depthConvertBitmap->w * 3;
 				SDL_Surface* saveSurface = SDL_CreateSurfaceFrom(
 				    depthConvertBitmap->w,
 				    depthConvertBitmap->h,
 				    SDL_PIXELFORMAT_RGB24,
 				    depthConvertBitmap->dat,
-				    3);
-
-				if (IMG_SavePNG(saveSurface, fullFileName.c_str()) == 0) {
+				    rowStride);
+				if (saveSurface && IMG_SavePNG(saveSurface, fullFileName.c_str()) == 0) {
 					g_ConsoleMan.PrintString("SYSTEM: World was dumped to: " + fullFileName);
 					saveSuccess = true;
 				}
+				if (saveSurface) {
+					SDL_DestroySurface(saveSurface);
+				}
 				destroy_bitmap(depthConvertBitmap);
-				SDL_DestroySurface(saveSurface);
 			}
 			break;
 		default:
@@ -637,11 +696,15 @@ void FrameMan::SaveScreenToBitmap() {
 
 int FrameMan::SaveIndexedPNG(const char* fileName, BITMAP* bitmapToSave) const {
 	set_palette(m_DefaultPalette);
+	const int rowStride = bitmapToSave->h > 1 ? bitmapToSave->line[1] - bitmapToSave->line[0] : bitmapToSave->w;
 	SDL_Surface* surface = SDL_CreateSurfaceFrom(bitmapToSave->w,
 	                                             bitmapToSave->h,
 	                                             SDL_PIXELFORMAT_INDEX8,
 	                                             bitmapToSave->dat,
-	                                             bitmap_color_depth(bitmapToSave) / 8);
+	                                             rowStride);
+	if (!surface) {
+		return -1;
+	}
 	SDL_Palette* pal = ContentFile::DefaultPaletteToSDL();
 	SDL_SetSurfacePalette(surface, pal);
 	int saveResult = IMG_SavePNG(surface, fileName);
@@ -767,7 +830,7 @@ GUIFont* FrameMan::GetFont(bool isSmall, bool trueColor) {
 				fontPath = "Base.rte/GUIs/Skins/Menus/FontSmall.png";
 			}
 			m_SmallFonts[colorIndex] = new GUIFont(fontName);
-			m_SmallFonts[colorIndex]->Load(m_GUIScreens[colorIndex], fontPath);
+			m_SmallFonts[colorIndex]->LoadPreferred(m_GUIScreens[colorIndex], fontPath, 10);
 		}
 		return m_SmallFonts[colorIndex];
 	}
@@ -780,9 +843,51 @@ GUIFont* FrameMan::GetFont(bool isSmall, bool trueColor) {
 			fontPath = "Base.rte/GUIs/Skins/Menus/FontLarge.png";
 		}
 		m_LargeFonts[colorIndex] = new GUIFont(fontName);
-		m_LargeFonts[colorIndex]->Load(m_GUIScreens[colorIndex], fontPath);
+		m_LargeFonts[colorIndex]->LoadPreferred(m_GUIScreens[colorIndex], fontPath, 15);
 	}
 	return m_LargeFonts[colorIndex];
+}
+
+GUIFont* FrameMan::GetHighResHudFont(const GUIFont* source) {
+	if (!m_HighResHUDScreen || !source) {
+		return nullptr;
+	}
+
+	std::string fontName = source->GetName();
+	std::transform(fontName.begin(), fontName.end(), fontName.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	const bool isLarge = fontName.find("large") != std::string::npos || fontName.find("fat") != std::string::npos || fontName.find("mainmenu") != std::string::npos;
+	const bool isConsole = fontName.find("console") != std::string::npos || fontName.find("monospace") != std::string::npos;
+
+	if (isConsole) {
+		if (!m_HighResConsoleFont) {
+			m_HighResConsoleFont = new GUIFont("FontConsoleMonospace");
+			if (!m_HighResConsoleFont->LoadPreferred(m_HighResHUDScreen, "Base.rte/GUIs/Skins/Menus/FontConsoleMonospace.png", 10)) {
+				delete m_HighResConsoleFont;
+				m_HighResConsoleFont = nullptr;
+			}
+		}
+		return m_HighResConsoleFont;
+	}
+
+	if (isLarge) {
+		if (!m_HighResLargeFont) {
+			m_HighResLargeFont = new GUIFont("FontLarge");
+			if (!m_HighResLargeFont->LoadPreferred(m_HighResHUDScreen, "Base.rte/GUIs/Skins/FontLarge.png", 15)) {
+				delete m_HighResLargeFont;
+				m_HighResLargeFont = nullptr;
+			}
+		}
+		return m_HighResLargeFont;
+	}
+
+	if (!m_HighResSmallFont) {
+		m_HighResSmallFont = new GUIFont("FontSmall");
+		if (!m_HighResSmallFont->LoadPreferred(m_HighResHUDScreen, "Base.rte/GUIs/Skins/FontSmall.png", 10)) {
+			delete m_HighResSmallFont;
+			m_HighResSmallFont = nullptr;
+		}
+	}
+	return m_HighResSmallFont;
 }
 
 void FrameMan::UpdateScreenOffsetForSplitScreen(int playerScreen, Vector& screenOffset) const {
@@ -828,6 +933,11 @@ void FrameMan::Draw() {
 	clear_to_color(m_BackBuffer8.get(), 0);
 	m_BackBuffer->Begin(true);
 
+	if (m_HighResHUDBitmap) {
+		clear_to_color(m_HighResHUDBitmap, 0);
+		m_MirrorHudText = true;
+	}
+
 	// Count how many split screens we'll need
 	int screenCount = (m_HSplit ? 2 : 1) * (m_VSplit ? 2 : 1);
 	RTEAssert(screenCount <= 1 || m_PlayerScreen, "Splitscreen surface not ready when needed!");
@@ -847,7 +957,9 @@ void FrameMan::Draw() {
 		rlSetBlendMode(RL_BLEND_ALPHA);
 		rlEnableDepthTest();
 
-		m_PlayerScreen->Begin(true, 1.0f);
+		// Update the camera first so the zoom smoothing is up to date for this frame's projection.
+		g_CameraMan.Update(playerScreen);
+		m_PlayerScreen->Begin(true, g_CameraMan.GetZoom(playerScreen));
 		backgroundShader.Begin();
 		backgroundShader.Enable();
 		rlSetUniformSampler(backgroundShader.GetUniformLocation("rtePalette"), g_PostProcessMan.GetPaletteTexture());
@@ -863,19 +975,29 @@ void FrameMan::Draw() {
 
 		AllegroBitmap playerGUIBitmap(drawScreenGUI);
 
+		// The position of the current draw screen on the backbuffer
+		Vector screenOffset;
+		if (screenCount > 1) {
+			UpdateScreenOffsetForSplitScreen(playerScreen, screenOffset);
+		}
+		m_HudMirrorOffsetX = screenOffset.GetFloorIntX();
+		m_HudMirrorOffsetY = screenOffset.GetFloorIntY();
+
 		// Update the scene view to line up with a specific screen and then draw it onto the intermediate screen
-		g_CameraMan.Update(playerScreen);
 		g_SceneMan.Update(playerScreen);
 
 		Vector targetPos = g_CameraMan.GetOffset(playerScreen);
 
-		// Adjust the drawing position on the target screen for if the target screen is larger than the scene in non-wrapping dimension.
+		// The visible world size at the current zoom. Smaller than the screen when zoomed in, larger when zoomed out.
+		Vector visibleFrameSize = g_CameraMan.GetFrameSize(playerScreen);
+
+		// Adjust the drawing position on the target screen for if the visible frame is larger than the scene in non-wrapping dimension.
 		// Scene needs to be displayed centered on the target bitmap then, and that has to be adjusted for when drawing to the screen
-		if (!g_SceneMan.SceneWrapsX() && drawScreen->w > g_SceneMan.GetSceneWidth()) {
-			targetPos.m_X += (drawScreen->w - g_SceneMan.GetSceneWidth()) / 2;
+		if (!g_SceneMan.SceneWrapsX() && visibleFrameSize.GetX() > g_SceneMan.GetSceneWidth()) {
+			targetPos.m_X += (visibleFrameSize.GetX() - static_cast<float>(g_SceneMan.GetSceneWidth())) / 2;
 		}
-		if (!g_SceneMan.SceneWrapsY() && drawScreen->h > g_SceneMan.GetSceneHeight()) {
-			targetPos.m_Y += (drawScreen->h - g_SceneMan.GetSceneHeight()) / 2;
+		if (!g_SceneMan.SceneWrapsY() && visibleFrameSize.GetY() > g_SceneMan.GetSceneHeight()) {
+			targetPos.m_Y += (visibleFrameSize.GetY() - static_cast<float>(g_SceneMan.GetSceneHeight())) / 2;
 		}
 
 		// Draw the scene
@@ -885,8 +1007,8 @@ void FrameMan::Draw() {
 
 		// Get only the scene-relative post effects that affect this player's screen
 		if (pActivity) {
-			g_PostProcessMan.GetPostScreenEffectsWrapped(targetPos, drawScreen->w, drawScreen->h, screenRelativeEffects, pActivity->GetTeamOfPlayer(pActivity->PlayerOfScreen(playerScreen)));
-			g_PostProcessMan.GetGlowAreasWrapped(targetPos, drawScreen->w, drawScreen->h, screenRelativeGlowBoxes);
+			g_PostProcessMan.GetPostScreenEffectsWrapped(targetPos, visibleFrameSize.GetFloorIntX(), visibleFrameSize.GetFloorIntY(), screenRelativeEffects, pActivity->GetTeamOfPlayer(pActivity->PlayerOfScreen(playerScreen)));
+			g_PostProcessMan.GetGlowAreasWrapped(targetPos, visibleFrameSize.GetFloorIntX(), visibleFrameSize.GetFloorIntY(), screenRelativeGlowBoxes);
 		}
 
 		// TODO: Find out what keeps disabling the clipping on the draw bitmap
@@ -894,14 +1016,6 @@ void FrameMan::Draw() {
 		set_clip_state(drawScreen, 1);
 
 		DrawScreenText(playerScreen, playerGUIBitmap);
-
-		// The position of the current draw screen on the backbuffer
-		Vector screenOffset;
-
-		// If we are dealing with split screens, then deal with the fact that we need to draw the player screens to different locations on the final buffer
-		if (screenCount > 1) {
-			UpdateScreenOffsetForSplitScreen(playerScreen, screenOffset);
-		}
 
 		DrawScreenFlash(playerScreen, drawScreenGUI);
 
@@ -913,7 +1027,11 @@ void FrameMan::Draw() {
 			m_BackBuffer->Begin(false);
 			// Copy without blending, otherwise anything drawn translucent comes out darker.
 			rlDisableColorBlend();
-			DrawTextureRec(m_PlayerScreen->GetColorTexture(), {0, 0, static_cast<float>(m_PlayerScreen8->w), -static_cast<float>(m_PlayerScreen8->h)}, {screenOffset.m_X, screenOffset.m_Y}, {255, 255, 255, 255});
+			const Texture2D& playerScreenTexture = m_PlayerScreen->GetColorTexture();
+			DrawTexturePro(playerScreenTexture,
+			               {0, 0, static_cast<float>(playerScreenTexture.width), -static_cast<float>(playerScreenTexture.height)},
+			               {screenOffset.m_X, screenOffset.m_Y, static_cast<float>(m_PlayerScreen8->w), static_cast<float>(m_PlayerScreen8->h)},
+			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
 			m_BackBuffer->End();
 			rlEnableColorBlend();
 		}
@@ -945,9 +1063,12 @@ void FrameMan::Draw() {
 	m_BackBuffer->End();
 	backgroundShader.End();
 	rlZDepth(0);
+
 	if (g_ActivityMan.IsInActivity()) {
 		g_PostProcessMan.PostProcess();
 	}
+
+	m_MirrorHudText = false;
 
 	// Draw the performance stats and console on top of everything.
 	g_PerformanceMan.Draw(m_BackBuffer32.get());

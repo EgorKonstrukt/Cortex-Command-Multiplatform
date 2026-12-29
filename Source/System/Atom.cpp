@@ -389,62 +389,72 @@ HitData& Atom::TerrHitResponse() {
 		Material const* hitMaterial = m_LastHit.HitMaterial[HITEE] = g_SceneMan.GetMaterialFromID(hitMaterialID);
 		Material const* domMaterial = g_SceneMan.GetMaterialFromID(g_MaterialAir);
 		Material const* subMaterial = g_SceneMan.GetMaterialFromID(g_MaterialAir);
-		bool hit[2];
-		hit[X] = hit[Y] = false;
-		m_LastHit.BitmapNormal.Reset();
-		Vector hitAcc = m_LastHit.HitVel[HITOR];
 
-		// Check for and react upon a collision in the dominant direction of travel.
-		if (m_Delta[m_Dom] && ((m_Dom == X && g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y])) || (m_Dom == Y && g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y])))) {
-			hit[m_Dom] = true;
+		// Detect which pixel edges were hit. The surface normal points away from the terrain along those edges.
+		bool hitDom = m_Delta[m_Dom] && ((m_Dom == X && g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y])) || (m_Dom == Y && g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y])));
+		bool hitSub = m_SubStepped && m_Delta[m_Sub] && ((m_Sub == X && g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y])) || (m_Sub == Y && g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y])));
+		if (hitDom) {
 			domMaterialID = (m_Dom == X) ? g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y]) : g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y]);
 			domMaterial = g_SceneMan.GetMaterialFromID(domMaterialID);
-
-			// Edit the normal accordingly.
-			m_LastHit.BitmapNormal[m_Dom] = -m_Increment[m_Dom];
-			// Bounce according to the collision.
-			hitAcc[m_Dom] = -hitAcc[m_Dom] - hitAcc[m_Dom] * m_Material->GetRestitution() * domMaterial->GetRestitution();
 		}
-
-		// Check for and react upon a collision in the submissive direction of travel.
-		if (m_SubStepped && m_Delta[m_Sub] && ((m_Sub == X && g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y])) || (m_Sub == Y && g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y])))) {
-			hit[m_Sub] = true;
+		if (hitSub) {
 			subMaterialID = (m_Sub == X) ? g_SceneMan.GetTerrMatter(m_HitPos[X], m_IntPos[Y]) : g_SceneMan.GetTerrMatter(m_IntPos[X], m_HitPos[Y]);
 			subMaterial = g_SceneMan.GetMaterialFromID(subMaterialID);
-
-			// Edit the normal accordingly.
-			m_LastHit.BitmapNormal[m_Sub] = -m_Increment[m_Sub];
-			// Bounce according to the collision.
-			hitAcc[m_Sub] = -hitAcc[m_Sub] - hitAcc[m_Sub] * m_Material->GetRestitution() * subMaterial->GetRestitution();
+		}
+		if (!hitDom && !hitSub) {
+			// Hit the very corner of a pixel.
+			hitDom = hitSub = true;
 		}
 
-		// If hit right on the corner of a pixel, bounce straight back with no friction.
-		if (!hit[m_Dom] && !hit[m_Sub]) {
-			// Edit the normal accordingly.
-			m_LastHit.BitmapNormal[m_Dom] = -m_Increment[m_Dom];
-			m_LastHit.BitmapNormal[m_Sub] = -m_Increment[m_Sub];
-
-			hit[m_Dom] = true;
-			hitAcc[m_Dom] = -hitAcc[m_Dom] - hitAcc[m_Dom] * m_Material->GetRestitution() * hitMaterial->GetRestitution();
-			hit[m_Sub] = true;
-			hitAcc[m_Sub] = -hitAcc[m_Sub] - hitAcc[m_Sub] * m_Material->GetRestitution() * hitMaterial->GetRestitution();
-		} else if (hit[m_Dom] && !hit[m_Sub]) {
-			// Calculate the effects of friction.
-			m_LastHit.BitmapNormal[m_Sub] = -m_Increment[m_Sub] * m_Material->GetFriction() * domMaterial->GetFriction();
-			hitAcc[m_Sub] = -hitAcc[m_Sub] * m_Material->GetFriction() * domMaterial->GetFriction();
-		} else if (hit[m_Sub] && !hit[m_Dom]) {
-			m_LastHit.BitmapNormal[m_Dom] = -m_Increment[m_Dom] * m_Material->GetFriction() * domMaterial->GetFriction();
-			hitAcc[m_Dom] = -hitAcc[m_Dom] * m_Material->GetFriction() * subMaterial->GetFriction();
+		Vector normal;
+		const Material* surfaceMaterial = hitMaterial;
+		if (hitDom && hitSub) {
+			normal.SetXY(static_cast<float>(-m_Increment[X]), static_cast<float>(-m_Increment[Y]));
+			normal.Normalize();
+			surfaceMaterial = hitMaterial;
+		} else if (hitDom) {
+			normal.SetXY(0.0F, 0.0F);
+			normal[m_Dom] = static_cast<float>(-m_Increment[m_Dom]);
+			surfaceMaterial = domMaterial;
+		} else {
+			normal.SetXY(0.0F, 0.0F);
+			normal[m_Sub] = static_cast<float>(-m_Increment[m_Sub]);
+			surfaceMaterial = subMaterial;
 		}
-		m_LastHit.BitmapNormal.Normalize();
+		m_LastHit.BitmapNormal = normal;
 
-		// Calculate effects of moment of inertia will have on the impulse.
-		float MIhandle = m_LastHit.HitRadius[HITOR].GetPerpendicular().Dot(m_LastHit.BitmapNormal);
+		// Coulomb friction collision response at the contact point. The normal impulse reverses the approach velocity
+		// (with restitution), and friction only removes as much tangential velocity as the normal impulse allows.
+		// Previously friction removed a fixed fraction of tangential velocity on every contact, which made objects
+		// crawl and stick to walls and ceilings, especially under gravity or constant pushing.
+		const Vector& hitVel = m_LastHit.HitVel[HITOR];
+		const Vector& hitRadius = m_LastHit.HitRadius[HITOR];
+		const float invMass = 1.0F / m_LastHit.TotalMass[HITOR];
+		const float invMomentOfInertia = 1.0F / m_LastHit.MomInertia[HITOR];
+		const float restitution = m_Material->GetRestitution() * surfaceMaterial->GetRestitution();
+		const float friction = m_Material->GetFriction() * surfaceMaterial->GetFriction();
 
-		// Calculate the actual impulse force.
-		m_LastHit.ResImpulse[HITOR] = hitAcc / ((1.0F / m_LastHit.TotalMass[HITOR]) + (MIhandle * MIhandle / m_LastHit.MomInertia[HITOR]));
+		Vector impulse;
+		const float normalVelocity = hitVel.Dot(normal);
+		if (normalVelocity < 0.0F) {
+			const float normalDeltaVelocity = -(1.0F + restitution) * normalVelocity;
+			const float normalLever = hitRadius.GetPerpendicular().Dot(normal);
+			const float normalInverseMass = invMass + normalLever * normalLever * invMomentOfInertia;
+			const float normalImpulse = normalDeltaVelocity / normalInverseMass;
+			impulse = normal * normalImpulse;
+
+			const Vector tangentVelocity = hitVel - normal * normalVelocity;
+			const float tangentSpeed = tangentVelocity.GetMagnitude();
+			if (tangentSpeed > 0.0001F && friction > 0.0F) {
+				const Vector tangent = tangentVelocity / tangentSpeed;
+				const float tangentLever = hitRadius.GetPerpendicular().Dot(tangent);
+				const float tangentInverseMass = invMass + tangentLever * tangentLever * invMomentOfInertia;
+				const float frictionImpulse = std::min(tangentSpeed / tangentInverseMass, friction * normalImpulse);
+				impulse -= tangent * frictionImpulse;
+			}
+		}
 		// Scale by the impulse factor.
-		m_LastHit.ResImpulse[HITOR] *= m_LastHit.ImpulseFactor[HITOR];
+		m_LastHit.ResImpulse[HITOR] = impulse * m_LastHit.ImpulseFactor[HITOR];
 
 		return m_LastHit;
 	}
@@ -1017,37 +1027,54 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 						}
 					}
 
-					// Check for and react upon a collision in the dominant direction of travel.
-					if (delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
+					// Check which pixel edges were hit and build the collision normal pointing away from the terrain.
+					bool hitDom = delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])));
+					bool hitSub = subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])));
+					if (!hitDom && !hitSub) {
+						// Hit right on the corner of a pixel.
+						hitDom = hitSub = true;
+					}
+					if (hitDom) {
 						hit[dom] = true;
 						domMaterialID = (dom == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						domMaterial = g_SceneMan.GetMaterialFromID(domMaterialID);
-
-						// Bounce according to the collision.
-						hitAccel[dom] = -velocity[dom] - velocity[dom] * m_Material->GetRestitution() * domMaterial->GetRestitution();
 					}
-
-					// Check for and react upon a collision in the submissive direction of travel.
-					if (subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
+					if (hitSub) {
 						hit[sub] = true;
 						subMaterialID = (sub == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
 						subMaterial = g_SceneMan.GetMaterialFromID(subMaterialID);
-
-						// Bounce according to the collision.
-						hitAccel[sub] = -velocity[sub] - velocity[sub] * m_Material->GetRestitution() * subMaterial->GetRestitution();
 					}
 
-					// If hit right on the corner of a pixel, bounce straight back with no friction.
-					if (!hit[dom] && !hit[sub]) {
-						hit[dom] = true;
-						hitAccel[dom] = -velocity[dom] - velocity[dom] * m_Material->GetRestitution() * hitMaterial->GetRestitution();
-						hit[sub] = true;
-						hitAccel[sub] = -velocity[sub] - velocity[sub] * m_Material->GetRestitution() * hitMaterial->GetRestitution();
-					} else if (hit[dom] && !hit[sub]) {
-						// Calculate the effects of friction.
-						hitAccel[sub] -= velocity[sub] * m_Material->GetFriction() * domMaterial->GetFriction();
-					} else if (hit[sub] && !hit[dom]) {
-						hitAccel[dom] -= velocity[dom] * m_Material->GetFriction() * subMaterial->GetFriction();
+					Vector normal;
+					const Material* surfaceMaterial = hitMaterial;
+					if (hitDom && hitSub) {
+						normal.SetXY(static_cast<float>(-increment[X]), static_cast<float>(-increment[Y]));
+						normal.Normalize();
+						surfaceMaterial = hitMaterial;
+					} else if (hitDom) {
+						normal.SetXY(0.0F, 0.0F);
+						normal[dom] = static_cast<float>(-increment[dom]);
+						surfaceMaterial = domMaterial;
+					} else {
+						normal.SetXY(0.0F, 0.0F);
+						normal[sub] = static_cast<float>(-increment[sub]);
+						surfaceMaterial = subMaterial;
+					}
+
+					// Coulomb friction: the normal impulse reverses the approach velocity (with restitution),
+					// and friction can only cancel as much tangential velocity as the normal impulse allows.
+					const float restitution = m_Material->GetRestitution() * surfaceMaterial->GetRestitution();
+					const float friction = m_Material->GetFriction() * surfaceMaterial->GetFriction();
+					const float normalVelocity = velocity.Dot(normal);
+					if (normalVelocity < 0.0F) {
+						const float normalDeltaVelocity = -(1.0F + restitution) * normalVelocity;
+						hitAccel += normal * normalDeltaVelocity;
+						const Vector tangentVelocity = velocity - normal * normalVelocity;
+						const float tangentSpeed = tangentVelocity.GetMagnitude();
+						if (tangentSpeed > 0.0001F && friction > 0.0F) {
+							const float frictionDeltaVelocity = std::min(tangentSpeed, friction * normalDeltaVelocity);
+							hitAccel -= tangentVelocity * (frictionDeltaVelocity / tangentSpeed);
+						}
 					}
 				}
 			} else if (m_TrailLength) {

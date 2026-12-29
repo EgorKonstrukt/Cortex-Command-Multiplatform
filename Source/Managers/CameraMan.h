@@ -15,6 +15,9 @@ namespace RTE {
 		friend class SettingsMan;
 
 	public:
+		static constexpr float c_MinZoom = 0.3F; //!< Minimum camera zoom (furthest zoomed out). Clamped further inwards when needed so the view never shows beyond the scene.
+		static constexpr float c_MaxZoom = 3.0F; //!< Maximum camera zoom (furthest zoomed in).
+
 #pragma region Creation
 		/// Constructor method used to instantiate a CameraMan object in system memory. Create() should be called before using the object.
 		CameraMan();
@@ -107,10 +110,55 @@ namespace RTE {
 		/// @param screenId Which screen you want to check the offset of.
 		void CheckOffset(int screenId = 0);
 
-		/// Gets the frame width/height for a given screen.
+		/// Gets the frame width/height for a given screen, in world (scene) pixels at the screen's current zoom.
+		/// At zoom 1.0 this is the player screen size in pixels. Zoomed in (>1.0) it is smaller, zoomed out (<1.0) it is larger.
 		/// @param screenId Which screen you want to get frame width/height of.
-		/// @return The frame width (x) and height (y).
+		/// @return The visible frame width (x) and height (y) in world coordinates.
 		Vector GetFrameSize(int screenId = 0);
+
+		/// Gets the current (smoothed) camera zoom of a screen. 1.0 means the default 1:1 view, higher means zoomed in, lower means zoomed out.
+		/// @param screenId Which screen you want to get the zoom of.
+		/// @return The current zoom value.
+		float GetZoom(int screenId = 0) const;
+
+		/// Gets the target camera zoom a screen is smoothly gliding towards.
+		/// @param screenId Which screen you want to get the target zoom of.
+		/// @return The target zoom value.
+		float GetTargetZoom(int screenId = 0) const;
+
+		/// Sets the camera zoom of a screen instantly, without smoothing.
+		/// @param zoom The new zoom value. Clamped to the allowed zoom range.
+		/// @param screenId Which screen you want to set the zoom of.
+		void SetZoom(float zoom, int screenId = 0);
+
+		/// Sets the target camera zoom of a screen. The current zoom glides smoothly towards it in Update().
+		/// @param zoom The new target zoom value. Clamped to the allowed zoom range.
+		/// @param screenId Which screen you want to set the zoom of.
+		void SetTargetZoom(float zoom, int screenId = 0);
+
+		/// Adjusts the target camera zoom of a screen by a mouse wheel delta, for smooth wheel zooming.
+		/// @param wheelDelta Mouse wheel movement. Positive zooms in, negative zooms out. Fractional values from high-resolution wheels are supported.
+		/// @param screenId Which screen you want to zoom.
+		void AddZoomWheel(float wheelDelta, int screenId = 0);
+
+		/// Adjusts the target camera zoom of a screen by a mouse wheel delta, keeping the world point under the given screen position
+		/// fixed on screen while the zoom animates.
+		/// @param wheelDelta Mouse wheel movement. Positive zooms in, negative zooms out.
+		/// @param anchorScreenPos Position in logical player screen coordinates to zoom around, e.g. the mouse cursor.
+		/// @param screenId Which screen you want to zoom.
+		void AddZoomWheelAt(float wheelDelta, const Vector& anchorScreenPos, int screenId = 0);
+
+		/// Resets the zoom of all screens back to 1.0 instantly.
+		void ResetZoom();
+
+		/// Transforms a position in logical screen coordinates (world position minus the camera offset, i.e. where it would be drawn at zoom 1.0)
+		/// into actual screen coordinates at the screen's current zoom. The render projection zooms from the top-left corner, so coordinates scale directly.
+		/// At zoom 1.0 the position is returned unchanged. CPU-drawn world-space HUD elements need this so they stay aligned with the zoomed world.
+		/// @param logicalPos The position in logical (zoom 1.0) screen coordinates.
+		/// @param screenSize The size of the screen the position is drawn on, in pixels.
+		/// @param screenId Which screen the position is drawn on.
+		/// @return The position in actual screen coordinates at the current zoom.
+		Vector ApplyZoomToScreenPos(const Vector& logicalPos, const Vector& screenSize, int screenId = 0) const;
 #pragma endregion
 
 #pragma region Screen Shake Getters and Setters
@@ -196,6 +244,11 @@ namespace RTE {
 			Vector ScreenOcclusion; //!< The amount a screen is occluded or covered by GUI, etc.
 
 			float ScreenShakeMagnitude = 0; //!< The magnitude of screen shake that is currently being applied.
+
+			float Zoom = 1.0F; //!< The current camera zoom of this screen. 1.0 is the default 1:1 view. Smoothly glides towards TargetZoom in Update().
+			float TargetZoom = 1.0F; //!< The zoom this screen is smoothly gliding towards, set by wheel zooming and SetTargetZoom().
+			Vector ZoomAnchorScreen; //!< Screen position (logical player screen coordinates) that stays fixed while the zoom animates.
+			bool ZoomAnchorSet = false; //!< Whether ZoomAnchorScreen has been set by a wheel zoom event.
 		};
 
 		float m_ScreenShakeStrength; //!< A global multiplier applied to screen shaking strength.
@@ -206,6 +259,12 @@ namespace RTE {
 		float m_DefaultShakeFromRecoilMaximum; //!< The maximum amount of screen shake recoil can cause, when screen shake is auto-calculated. This is ignored by per-firearm shake settings.
 
 		std::array<Screen, c_MaxScreenCount> m_Screens; //!< Array with the Screen of each player.
+
+		/// Clamps a zoom value to the allowed range for the given screen, taking the scene size into account so the view cannot zoom out beyond the scene.
+		/// @param zoom The zoom value to clamp.
+		/// @param screenId Which screen the zoom is for.
+		/// @return The clamped zoom value.
+		float ClampZoom(float zoom, int screenId) const;
 
 		/// Clears all the member variables of this CameraMan, effectively resetting the members of this abstraction level only.
 		void Clear();

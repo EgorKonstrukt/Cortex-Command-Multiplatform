@@ -6,13 +6,16 @@
 #include "GUI.h"
 #include "GUICollectionBox.h"
 #include "GUICheckbox.h"
+#include "GUIComboBox.h"
 #include "GUILabel.h"
 #include "GUISlider.h"
 
 using namespace RTE;
 
 SettingsMiscGUI::SettingsMiscGUI(GUIControlManager* parentControlManager) :
-    m_GUIControlManager(parentControlManager) {
+    m_GUIControlManager(parentControlManager),
+    m_UIFontComboBox(nullptr),
+    m_UIFontListPopulated(false) {
 	m_MiscSettingsBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxMiscSettings"));
 
 	m_SkipIntroCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->GetControl("CheckboxSkipIntro"));
@@ -39,6 +42,8 @@ SettingsMiscGUI::SettingsMiscGUI(GUIControlManager* parentControlManager) :
 	m_DisableFactionBuyMenuThemeCursorsCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->GetControl("CheckboxDisableFactionBuyMenuThemeCursors"));
 	m_DisableFactionBuyMenuThemeCursorsCheckbox->SetCheck(g_SettingsMan.FactionBuyMenuThemeCursorsDisabled());
 
+	m_UIFontComboBox = dynamic_cast<GUIComboBox*>(m_GUIControlManager->GetControl("ComboUIFont"));
+
 	m_SceneBackgroundAutoScaleLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelSceneBackgroundAutoScaleSetting"));
 	UpdateSceneBackgroundAutoScaleLabel();
 
@@ -46,9 +51,37 @@ SettingsMiscGUI::SettingsMiscGUI(GUIControlManager* parentControlManager) :
 	m_SceneBackgroundAutoScaleSlider->SetValue(g_SettingsMan.GetSceneBackgroundAutoScaleMode());
 }
 
-void SettingsMiscGUI::SetEnabled(bool enable) const {
+void SettingsMiscGUI::SetEnabled(bool enable) {
 	m_MiscSettingsBox->SetVisible(enable);
 	m_MiscSettingsBox->SetEnabled(enable);
+
+	if (enable && !m_UIFontListPopulated) {
+		PopulateUIFontComboBox();
+	}
+}
+
+void SettingsMiscGUI::PopulateUIFontComboBox() {
+	if (!m_UIFontComboBox) {
+		return;
+	}
+
+	const std::vector<GUIFont::FontEntry>& availableFonts = GUIFont::GetAvailableFonts();
+	const std::string selectedFont = g_SettingsMan.GetUIFontName();
+
+	int selectedIndex = 0;
+	m_UIFontValues.clear();
+	m_UIFontComboBox->ClearList();
+
+	for (size_t i = 0; i < availableFonts.size(); i++) {
+		m_UIFontComboBox->AddItem(availableFonts[i].m_DisplayName);
+		m_UIFontValues.push_back(availableFonts[i].m_Value);
+		if (availableFonts[i].m_Value == selectedFont) {
+			selectedIndex = static_cast<int>(i);
+		}
+	}
+
+	m_UIFontComboBox->SetSelectedIndex(selectedIndex);
+	m_UIFontListPopulated = true;
 }
 
 void SettingsMiscGUI::UpdateSceneBackgroundAutoScaleLabel() {
@@ -83,6 +116,15 @@ void SettingsMiscGUI::HandleInputEvents(GUIEvent& guiEvent) {
 			g_SettingsMan.SetFactionBuyMenuThemesDisabled(m_DisableFactionBuyMenuThemesCheckbox->GetCheck());
 		} else if (guiEvent.GetControl() == m_DisableFactionBuyMenuThemeCursorsCheckbox) {
 			g_SettingsMan.SetFactionBuyMenuThemeCursorsDisabled(m_DisableFactionBuyMenuThemeCursorsCheckbox->GetCheck());
+		} else if (guiEvent.GetControl() == m_UIFontComboBox) {
+			if (guiEvent.GetMsg() == GUIComboBox::Closed) {
+				const int selectedIndex = m_UIFontComboBox->GetSelectedIndex();
+				if (selectedIndex >= 0 && selectedIndex < static_cast<int>(m_UIFontValues.size())) {
+					g_SettingsMan.SetUIFontName(m_UIFontValues[selectedIndex]);
+					GUIControlManager::RefreshAllSkins();
+					GUIFont::ReloadAllFonts();
+				}
+			}
 		} else if (guiEvent.GetControl() == m_SceneBackgroundAutoScaleSlider) {
 			g_SettingsMan.SetSceneBackgroundAutoScaleMode(m_SceneBackgroundAutoScaleSlider->GetValue());
 			UpdateSceneBackgroundAutoScaleLabel();

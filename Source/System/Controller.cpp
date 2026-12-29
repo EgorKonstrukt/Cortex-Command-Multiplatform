@@ -448,10 +448,13 @@ void Controller::UpdatePlayerAnalogInput() {
 	if (IsMouseControlled()) {
 		m_MouseMovement = g_UInputMan.GetMouseMovement(m_Player);
 
-		if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) < 0) {
-			m_ControlStates[ControlState::WEAPON_CHANGE_NEXT] = m_ControlStates[ControlState::SCROLL_DOWN] = true;
-		} else if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) > 0) {
-			m_ControlStates[ControlState::WEAPON_CHANGE_PREV] = m_ControlStates[ControlState::SCROLL_UP] = true;
+		// Ctrl+wheel is reserved for camera zoom in GameActivity, so don't treat it as weapon switching there.
+		if (!g_UInputMan.FlagCtrlState()) {
+			if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) < 0) {
+				m_ControlStates[ControlState::WEAPON_CHANGE_NEXT] = m_ControlStates[ControlState::SCROLL_DOWN] = true;
+			} else if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) > 0) {
+				m_ControlStates[ControlState::WEAPON_CHANGE_PREV] = m_ControlStates[ControlState::SCROLL_UP] = true;
+			}
 		}
 		MouseButtons activeSecondary = MouseButtons::MOUSE_RIGHT;
 

@@ -11,9 +11,10 @@
 
 using namespace RTE;
 
-RenderTarget::RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth, Texture2D colorTexture, bool defaultFB0) {
+RenderTarget::RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth, Texture2D colorTexture, bool defaultFB0, const FloatRect& projectionSize) {
 	m_Size = size;
 	m_Viewport = defaultViewport;
+	m_ProjectionSize = (projectionSize.w > 0.0F && projectionSize.h > 0.0F) ? projectionSize : size;
 	if (!defaultFB0) {
 		if (colorTexture.id != 0) {
 			m_Texture = std::move(colorTexture);
@@ -68,12 +69,11 @@ void RenderTarget::Begin(bool clear, float zoom) {
 
 	rlMatrixMode(RL_PROJECTION);
 	rlLoadIdentity();
-	rlOrtho(0.0f, m_Size.w, m_Size.h, 0.0f, c_NearDepth, c_FarDepth);
+	rlOrtho(0.0f, m_ProjectionSize.w, m_ProjectionSize.h, 0.0f, c_NearDepth, c_FarDepth);
 	rlMatrixMode(RL_MODELVIEW);
 	rlLoadIdentity();
-	rlTranslatef(m_Size.w / 2, m_Size.h / 2, 0.0f);
+	// Zoom from the top-left corner so the drawn coordinates [0, projection size / zoom] cover the whole target, matching the camera's visible frame.
 	rlScalef(zoom, zoom, 1.0f);
-	rlTranslatef(-m_Size.w / 2, -m_Size.h / 2, 0.0f);
 
 	if (clear) {
 		rlClearScreenBuffers();

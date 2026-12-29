@@ -23,7 +23,8 @@
 
 using namespace RTE;
 
-const std::array<std::string, 10> PresetMan::c_OfficialModules = {"Base.rte", "Coalition.rte", "Imperatus.rte", "Techion.rte", "Dummy.rte", "Ronin.rte", "Browncoats.rte", "Uzira.rte", "MuIlaak.rte", "Missions.rte"};
+const std::array<std::string, 23> PresetMan::c_OfficialModules = {"Base.rte", "Coalition.rte", "Imperatus.rte", "Techion.rte", "Dummy.rte", "Ronin.rte", "Browncoats.rte", "Uzira.rte", "MuIlaak.rte", "Missions.rte",
+	"Ancients.rte", "Furry.rte", "Grey.rte", "Hunters.rte", "bf.rte", "biohazard.rte", "endlesswar.rte", "sergal.rte", "skaven.rte", "spf.rte", "untitled.rte", "vwa.rte", "xenobiology.rte"};
 const std::array<std::pair<std::string, std::string>, 3> PresetMan::c_UserdataModules = {{{c_UserScenesModuleName, "User Scenes"},
                                                                                           {c_UserConquestSavesModuleName, "Conquest Saves"},
                                                                                           {c_UserScriptedSavesModuleName, "Scripted Activity Saves"}}};
@@ -808,7 +809,7 @@ bool PresetMan::QuickReloadEntityPreset() {
 }
 
 bool PresetMan::AddMaterialMapping(int fromID, int toID, int whichModule) {
-	RTEAssert(whichModule >= m_OfficialModuleCount && whichModule < m_pDataModules.size(), "Tried to make a material mapping in an offical or out-of-bounds DataModule!");
+	RTEAssert(whichModule >= 0 && whichModule < m_pDataModules.size(), "Tried to make a material mapping in an out-of-bounds DataModule!");
 
 	return m_pDataModules[whichModule]->AddMaterialMapping(fromID, toID);
 }

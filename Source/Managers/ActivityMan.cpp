@@ -514,6 +514,9 @@ int ActivityMan::StartActivity(Activity* activity) {
 	g_PostProcessMan.ClearScenePostEffects();
 	g_FrameMan.ClearScreenText();
 
+	// Every activity starts at the default zoom. Editors in particular place objects with absolute mouse coordinates, which assume zoom 1.0.
+	g_CameraMan.ResetZoom();
+
 	// Reset the mouse input to the center
 	g_UInputMan.SetMouseValueMagnitude(0, g_UInputMan.MouseUsedByPlayer());
 

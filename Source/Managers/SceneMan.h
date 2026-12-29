@@ -167,6 +167,10 @@ namespace RTE {
 		/// @return An int describing the scene width.
 		int GetSceneHeight() const;
 
+		/// Gets the screen that was last updated with Update(), i.e. the screen currently being drawn.
+		/// @return The last updated screen id.
+		int GetLastUpdatedScreen() const { return m_LastUpdatedScreen; }
+
 		/// Gets access to the whole material palette array of 256 entries.
 		/// @return A const reference to the material palette array.
 		const std::array<Material*, c_PaletteEntriesNumber>& GetMaterialPalette() const { return m_apMatPalette; }

@@ -88,7 +88,7 @@ void TitleScreen::Create(AllegroScreen* guiScreen) {
 	if (!g_WindowMan.ResolutionChanged()) {
 		if (!g_SettingsMan.SkipIntro() && !g_ActivityMan.IsSetToLaunchIntoActivity()) {
 			m_IntroTextFont = std::make_unique<GUIFont>("FontLarge");
-			m_IntroTextFont->Load(guiScreen, "Base.rte/GUIs/Skins/Menus/FontLarge.png");
+			m_IntroTextFont->LoadPreferred(guiScreen, "Base.rte/GUIs/Skins/Menus/FontLarge.png", 15);
 			CreateIntroSequenceSlides();
 		} else {
 			m_IntroSequenceState = IntroSequence::MainMenuAppear;

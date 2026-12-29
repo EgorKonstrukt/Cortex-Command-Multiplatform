@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MovableObject.h"
+#include "PyroParticle.h"
 
 namespace RTE {
 
@@ -169,6 +170,7 @@ namespace RTE {
 
 		Atom* m_Atom; //!< The single Atom that is responsible for collisions of this MOPixel.
 		Color m_Color; //!< Color representation of this MOPixel.
+		PyroParticle m_Pyro; //!< Buoyancy, turbulence and drag of this MOPixel when it represents hot gas or smoke.
 
 		float m_LethalRange; //!< After this distance in meters, the MO has a chance to no longer hit MOs, and its Lifetime decreases. Defaults to the length of a player's screen.
 		float m_MinLethalRange; //!< Lower bound multiplier for setting LethalRange at random. By default, 1.0 equals one screen.

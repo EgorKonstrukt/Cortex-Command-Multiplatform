@@ -4,6 +4,7 @@
 #include "ActivityMan.h"
 #include "MetaMan.h"
 #include "WindowMan.h"
+#include "CameraMan.h"
 #include "FrameMan.h"
 #include "ConsoleMan.h"
 #include "PresetMan.h"
@@ -13,6 +14,7 @@
 #include "GameActivity.h"
 #include "System.h"
 #include "Profiler.h"
+#include "System/DebugDisplay.h"
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -451,6 +453,20 @@ void UInputMan::ClearMouseButtons() {
 }
 
 int UInputMan::MouseWheelMovedByPlayer(int player) const {
+	if (player == Players::NoPlayer || player < Players::PlayerOne || player >= Players::MaxPlayerCount || !m_EnableMultiMouseKeyboard) {
+		return m_MouseStates.at(0).wheelChange;
+	}
+	InputDevice playerInput = m_ControlScheme.at(player).GetDevice();
+	if (playerInput == InputDevice::DEVICE_MOUSE_KEYB) {
+		DeviceID playerDevice = m_ControlScheme.at(player).GetDeviceID();
+		if (auto mouse = m_MouseStates.find(playerDevice.mouseKeyboard.mouse); mouse != m_MouseStates.end()) {
+			return mouse->second.wheelChange;
+		}
+	}
+	return m_MouseStates.at(0).wheelChange;
+}
+
+float UInputMan::MouseWheelMovedPreciseByPlayer(int player) const {
 	if (player == Players::NoPlayer || player < Players::PlayerOne || player >= Players::MaxPlayerCount || !m_EnableMultiMouseKeyboard) {
 		return m_MouseStates.at(0).wheelChange;
 	}
@@ -1099,6 +1115,18 @@ void UInputMan::HandleSpecialInput() {
 			// RAlt+P to toggle performance stats
 		} else if (KeyPressed(SDLK_P)) {
 			g_PerformanceMan.ShowPerformanceStats(!g_PerformanceMan.IsShowingPerformanceStats());
+			// RAlt+F1 to toggle detailed pathfinding debug view
+		} else if (KeyPressed(SDLK_F1)) {
+			DebugDisplay::ShowPathfinding = !DebugDisplay::ShowPathfinding;
+			g_ConsoleMan.PrintString(DebugDisplay::ShowPathfinding ? "Pathfinding debug: ON (RAlt+F1)" : "Pathfinding debug: OFF (RAlt+F1)");
+			// RAlt+F3 to toggle AI debug view
+		} else if (KeyPressed(SDLK_F3)) {
+			DebugDisplay::ShowAI = !DebugDisplay::ShowAI;
+			g_ConsoleMan.PrintString(DebugDisplay::ShowAI ? "AI debug: ON (RAlt+F3)" : "AI debug: OFF (RAlt+F3)");
+			// RAlt+F6 to toggle detailed performance debug view
+		} else if (KeyPressed(SDLK_F6)) {
+			DebugDisplay::ShowPerformance = !DebugDisplay::ShowPerformance;
+			g_ConsoleMan.PrintString(DebugDisplay::ShowPerformance ? "Performance debug: ON (RAlt+F6)" : "Performance debug: OFF (RAlt+F6)");
 		} else if (KeyPressed(SDLK_F2)) {
 			g_PresetMan.QuickReloadEntityPreset();
 		} else if (KeyPressed(SDLK_F9)) {
@@ -1168,11 +1196,36 @@ void UInputMan::HandleSpecialInput() {
 	}
 }
 
+float UInputMan::GetMouseAimZoom(SDL_MouseID mouseID) const {
+	if (!g_ActivityMan.IsInActivity() || !g_ActivityMan.GetActivity()) {
+		return 1.0F;
+	}
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		if (m_ControlScheme.at(player).GetDevice() != InputDevice::DEVICE_MOUSE_KEYB) {
+			continue;
+		}
+		bool usesThisMouse = m_EnableMultiMouseKeyboard ? (m_ControlScheme.at(player).GetDeviceID().mouseKeyboard.mouse == mouseID) : (mouseID == 0);
+		if (!usesThisMouse) {
+			continue;
+		}
+		int screenId = g_ActivityMan.GetActivity()->ScreenOfPlayer(player);
+		return screenId >= 0 ? g_CameraMan.GetZoom(screenId) : 1.0F;
+	}
+	return 1.0F;
+}
+
 void UInputMan::UpdateMouseInput() {
 	// Detect and store mouse movement input, translated to analog stick emulation
 	// TODO: Figure out a less shit solution to updating the mouse in GUIs when there are no mouse players configured, i.e. no player input scheme is using mouse+keyboard. For not just check if we're out of Activity.
 	for (auto& [mouseID, mouse]: m_MouseStates) {
-		mouse.analogAim += mouse.relativeMotion * 3;
+		// Distance-attenuated aiming: the further the aim point already is from the actor, the less each mouse pixel moves it.
+		// Distance is measured in screen pixels (world distance times camera zoom), so zooming in also gets finer control instead of faster aim point movement.
+		// The midpoint of the distance before and after this frame's movement is used, so a single fast flick is damped as it travels outward instead of overshooting.
+		const float aimDistanceNow = mouse.analogAim.GetMagnitude();
+		const float aimDistanceAfter = aimDistanceNow + mouse.relativeMotion.GetMagnitude() * 3.0F;
+		const float midAimDistance = (aimDistanceNow + aimDistanceAfter) * 0.5F * GetMouseAimZoom(mouseID);
+		const float sensitivityScale = std::clamp(1.0F / (1.0F + midAimDistance / 200.0F), 0.15F, 1.0F);
+		mouse.analogAim += mouse.relativeMotion * 3.0F * sensitivityScale;
 		mouse.analogAim.CapMagnitude(m_MouseTrapRadius);
 	}
 

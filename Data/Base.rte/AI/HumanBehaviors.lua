@@ -398,21 +398,18 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 		return true; -- our digger is gone, abort this behavior
 	end
 
-	local aimAngle = 0.45;
+	-- Evaluate all candidate directions in one frame. Previously this loop yielded once per angle (and again inside the gold
+	-- scoring loop), making every target selection take several seconds before the miner did any work.
 	local BestGoldLocation = {X = 0, Y = 0};
 	local smallestPenalty = math.huge;
+	local rayStart = Owner.Pos;
+	local digStrength = Owner.DigStrength or 95;
+	local sceneWidth = SceneMan.SceneWidth;
+	local sceneHeight = SceneMan.SceneHeight;
+	local wrapsX = SceneMan.SceneWrapsX;
+	local facingSign = Owner.HFlipped and -1 or 1;
 
 	for aimAngle = 0.4, -3.54, -0.033 do
-		local Digger;
-		if Owner.EquippedItem then
-			Digger = ToHeldDevice(Owner.EquippedItem);
-			if not Digger then
-				break;
-			end
-		else
-			break;
-		end
-
 		local LookVec;
 		if aimAngle < -0.8 and aimAngle > -2.4 then
 			LookVec = Vector(60,0):RadRotate(aimAngle);
@@ -420,94 +417,96 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 			LookVec = Vector(180,0):RadRotate(aimAngle);
 		end
 
-		AI.Ctrl.AnalogAim = LookVec.Normalized;
 		local GoldPos = Vector();
-		if SceneMan:CastMaterialRay(Digger.MuzzlePos, LookVec, rte.goldID, GoldPos, 1, true) then
+		if SceneMan:CastMaterialRay(rayStart, LookVec, rte.goldID, GoldPos, 1, true) then
 			-- avoid gold close to the edges of the scene
-			if GoldPos.Y < SceneMan.SceneHeight - 25 and (SceneMan.SceneWrapsX or (GoldPos.X > 50 and GoldPos.X < SceneMan.SceneWidth - 50)) then
-				local Dist = SceneMan:ShortestDistance(Owner.Pos, GoldPos, false); -- prioritize gold close to us
-				local str = SceneMan:CastStrengthSumRay(Owner.EyePos, GoldPos, 3, rte.goldID) / 30; -- prioritize gold in soft ground
-				local penalty = str + Dist.Magnitude + math.abs(Dist.Y*5);
-				local DigArea = SceneMan:ShortestDistance(GoldPos, Owner.EyePos+LookVec, false);
-				local digLength = math.min(DigArea.Magnitude, 180); -- sanity check to circumvent infinite loops
+			if GoldPos.Y < sceneHeight - 25 and (wrapsX or (GoldPos.X > 50 and GoldPos.X < sceneWidth - 50)) then
+				local DistVec = SceneMan:ShortestDistance(Owner.Pos, GoldPos, false);
+				local Distance = DistVec.Magnitude;
+				-- Prefer gold that is close, behind soft material, and part of a larger vein.
+				local digCost = SceneMan:CastStrengthSumRay(rayStart, GoldPos, 3, rte.goldID) / 30;
+				local penalty = digCost + Distance + math.abs(DistVec.Y * 3);
 
 				-- prioritize gold located horizontally or below us
-				if Dist.Y > -20 then
+				if DistVec.Y > -20 then
 					penalty = penalty - 5;
 				end
 
-				local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-				if _abrt then return true end
+				local digLength = math.min(Distance, 180);
+				if digLength > 5 then
+					local DigArea = SceneMan:ShortestDistance(GoldPos, Owner.Pos + LookVec, false);
+					if DigArea.Magnitude > 0.001 then
+						DigArea:Normalize();
+						for i = 5, digLength, 5 do
+							local Step = GoldPos + DigArea * i;
+							if Step.X >= sceneWidth then
+								if wrapsX then
+									Step.X = Step.X - sceneWidth;
+								else
+									break;
+								end
+							elseif Step.X < 0 then
+								if wrapsX then
+									Step.X = sceneWidth - Step.X;
+								else
+									break;
+								end
+							end
 
-				-- prioritize areas with more gold
-				DigArea:Normalize();
-				for i = 5, digLength, 5 do
-					local Step = GoldPos + DigArea * i;
-					if Step.X >= SceneMan.SceneWidth then
-						if SceneMan.SceneWrapsX then
-							Step.X = Step.X - SceneMan.SceneWidth;
-						else
-							break;
+							if Step.Y > sceneHeight - 50 then
+								break;
+							end
+
+							if SceneMan:GetTerrMatter(Step.X, Step.Y) == rte.goldID then
+								penalty = penalty - 4;
+							end
 						end
-					elseif Step.X < 0 then
-						if SceneMan.SceneWrapsX then
-							Step.X = SceneMan.SceneWidth - Step.X;
-						else
-							break;
-						end
-					end
-
-					if Step.Y > SceneMan.SceneHeight - 50 then
-						break;
-					end
-
-					if SceneMan:GetTerrMatter(Step.X, Step.Y) == rte.goldID then
-						penalty = penalty - 4;
 					end
 				end
 
 				-- prioritize gold located horizontally relative to us
-				if math.abs(Dist.X) > math.abs(Dist.Y) then
-					if math.abs(Dist.X) * 0.5 > math.abs(Dist.Y) then
+				if math.abs(DistVec.X) > math.abs(DistVec.Y) then
+					if math.abs(DistVec.X) * 0.5 > math.abs(DistVec.Y) then
 						penalty = penalty - 80;
 					else
 						penalty = penalty - 40;
 					end
 				end
 
+				-- Avoid repeatedly turning around to mine gold behind us; keep extending the current tunnel instead.
+				if DistVec.X * facingSign < -1 then
+					penalty = penalty + 120;
+				end
+
 				if penalty < smallestPenalty then
-					if Dist:MagnitudeIsLessThan(50) then	-- dig to a point behind the gold
-						GoldPos = Owner.Pos + Dist:SetMagnitude(55);
+					local candidatePos = GoldPos;
+					local candidateDist = DistVec;
+					if Distance < 50 then	-- dig to a point behind the gold
+						candidatePos = Owner.Pos + DistVec:SetMagnitude(55);
+						candidateDist = SceneMan:ShortestDistance(Owner.Pos, candidatePos, false);
 					end
 
-					-- make sure there is no metal in our path
-					if not SceneMan:CastStrengthRay(Owner.Pos, Dist:SetMagnitude(60), 95, Vector(), 2, rte.grassID, SceneMan.SceneWrapsX) then
+					-- make sure there is no material in our path that the digger cannot penetrate
+					if not SceneMan:CastStrengthRay(Owner.Pos, candidateDist, digStrength, Vector(), 2, rte.grassID, wrapsX) then
 						smallestPenalty = penalty + RangeRand(-7, 7);
-						BestGoldLocation.X, BestGoldLocation.Y = GoldPos.X, GoldPos.Y;
+						BestGoldLocation.X, BestGoldLocation.Y = candidatePos.X, candidatePos.Y;
 					end
 				end
 			end
 		end
-
-		local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-		if _abrt then return true end
 	end
 
 	local BestGoldPos = Vector(BestGoldLocation.X, BestGoldLocation.Y);
 	if BestGoldPos.Largest == 0 then
-		if Owner.Pos.Y < SceneMan.SceneHeight - 50 then	-- don't dig beyond the scene limit
+		if Owner.Pos.Y < sceneHeight - 50 then	-- don't dig beyond the scene limit
 			-- no gold found, so dig down and try again
-			local rayLenghtY = math.min(80, SceneMan.SceneHeight-100);
+			local rayLenghtY = math.min(80, sceneHeight-100);
 			local rayLenghtX = rayLenghtY * 0.5;
 			local Target = Owner.Pos + Vector(rayLenghtX, rayLenghtY);
 			local str_r = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 6, rte.goldID);
-			local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-			if _abrt then return true end
 
 			Target = Owner.Pos + Vector(-rayLenghtX, rayLenghtY);
 			local str_l = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 6, rte.goldID);
-			local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-			if _abrt then return true end
 
 			if str_r < str_l then
 				BestGoldPos = Owner.Pos + Vector(rayLenghtX, rayLenghtY);
@@ -520,16 +519,12 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 			local Target = Owner.Pos + Vector(rayLenght, -5);
 			local Trace = SceneMan:ShortestDistance(Owner.Pos, Target, false);
 			local str_r = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 5, rte.goldID);
-			local obst_r = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, SceneMan.SceneWrapsX);
-			local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-			if _abrt then return true end
+			local obst_r = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, wrapsX);
 
 			Target = Owner.Pos + Vector(-rayLenght, -5);
 			Trace = SceneMan:ShortestDistance(Owner.Pos, Target, false);
 			local str_l = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 5, rte.goldID);
-			local obst_l = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, SceneMan.SceneWrapsX);
-			local _ai, _ownr, _abrt = coroutine.yield(); -- wait until next frame
-			if _abrt then return true end
+			local obst_l = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, wrapsX);
 
 			local goLeft;
 			if obst_l then
@@ -557,7 +552,7 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 		end
 	end
 
-	BestGoldPos.Y = math.min(BestGoldPos.Y, SceneMan.SceneHeight-30);
+	BestGoldPos.Y = math.min(BestGoldPos.Y, sceneHeight-30);
 	Owner:ClearAIWaypoints();
 	Owner:AddAISceneWaypoint(BestGoldPos);
 	AI:CreateGoToBehavior(Owner);
@@ -565,7 +560,6 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 	return true;
 end
 
--- build a defensive position with the Constructor tool
 function HumanBehaviors.Engineer(AI, Owner, Abort)
 	if not Owner:EquipDeviceInGroup("Tools - Constructors", true) then
 		return true;

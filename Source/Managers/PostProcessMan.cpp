@@ -109,11 +109,17 @@ void PostProcessMan::CreateGLBackBuffers() {
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
 	UpdatePalette();
 
-	m_BlitFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0 ,g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h), FloatRect(0, 0 ,g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h));
-	m_PostProcessFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0 ,g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h), FloatRect(0, 0 ,g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h));
+	m_ProjectionMatrix = std::make_unique<glm::mat4>(glm::ortho(0.0F, static_cast<float>(g_WindowMan.GetResX()), 0.0F, static_cast<float>(g_WindowMan.GetResY()), -1.0F, 1.0F));
+
+	// Effect buffers are rendered at the full render resolution, while effect positions stay in logical screen space.
+	const int renderX = std::max(g_WindowMan.GetResX(), g_WindowMan.GetRenderResX());
+	const int renderY = std::max(g_WindowMan.GetResY(), g_WindowMan.GetRenderResY());
+	const FloatRect logicalSize(0, 0, g_WindowMan.GetResX(), g_WindowMan.GetResY());
+
+	m_BlitFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
+	m_PostProcessFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
 
 	GL_CHECK(glActiveTexture(GL_TEXTURE0));
-	m_ProjectionMatrix = std::make_unique<glm::mat4>(glm::ortho(0.0F, static_cast<float>(g_WindowMan.GetResX()), 0.0F, static_cast<float>(g_WindowMan.GetResY()), -1.0F, 1.0F));
 }
 
 void PostProcessMan::UpdatePalette() {
@@ -147,18 +153,26 @@ void PostProcessMan::AdjustEffectsPosToPlayerScreen(int playerScreen, BITMAP* ta
 	int occludedOffsetX = targetBitmap->w + screenOcclusionOffsetX;
 	int occludedOffsetY = targetBitmap->h + screenOcclusionOffsetY;
 
+	// Effect and glow positions are relative to the camera offset in world pixels. Convert them to zoomed screen pixels so they stay aligned with the world.
+	float zoom = g_CameraMan.GetZoom(playerScreen);
+	Vector screenSize(static_cast<float>(targetBitmap->w), static_cast<float>(targetBitmap->h));
+
 	// Adjust for the player screen's position on the final buffer
 	for (const PostEffect& postEffect: screenRelativeEffectsList) {
+		Vector screenPos = g_CameraMan.ApplyZoomToScreenPos(postEffect.m_Pos, screenSize, playerScreen);
 		// Make sure we won't be adding any effects to a part of the screen that is occluded by menus and such
-		if (postEffect.m_Pos.GetFloorIntX() > screenOcclusionOffsetX && postEffect.m_Pos.GetFloorIntY() > screenOcclusionOffsetY && postEffect.m_Pos.GetFloorIntX() < occludedOffsetX && postEffect.m_Pos.GetFloorIntY() < occludedOffsetY) {
-			m_PostScreenEffects.emplace_back(postEffect.m_Pos + targetBitmapOffset, postEffect.m_Bitmap, postEffect.m_BitmapHash, postEffect.m_Strength, postEffect.m_Angle);
+		if (screenPos.GetFloorIntX() > screenOcclusionOffsetX && screenPos.GetFloorIntY() > screenOcclusionOffsetY && screenPos.GetFloorIntX() < occludedOffsetX && screenPos.GetFloorIntY() < occludedOffsetY) {
+			m_PostScreenEffects.emplace_back(screenPos + targetBitmapOffset, postEffect.m_Bitmap, postEffect.m_BitmapHash, postEffect.m_Strength, postEffect.m_Angle);
 		}
 	}
 	// Adjust glow areas for the player screen's position on the final buffer
 	for (const Box& glowBox: screenRelativeGlowBoxesList) {
 		m_PostScreenGlowBoxes.push_back(glowBox);
 		// Adjust each added glow area for the player screen's position on the final buffer
-		m_PostScreenGlowBoxes.back().m_Corner += targetBitmapOffset;
+		Box& adjustedGlowBox = m_PostScreenGlowBoxes.back();
+		adjustedGlowBox.m_Corner = g_CameraMan.ApplyZoomToScreenPos(glowBox.m_Corner, screenSize, playerScreen) + targetBitmapOffset;
+		adjustedGlowBox.m_Width *= zoom;
+		adjustedGlowBox.m_Height *= zoom;
 	}
 }
 
@@ -335,7 +349,11 @@ void PostProcessMan::PostProcess() {
 	//rlSetUniformSampler(paletteUniform, m_Palette8Texture);
 	rlDisableColorBlend();
 	rlDisableDepthTest();
-	DrawTextureRec(g_FrameMan.GetBackBuffer()->GetColorTexture(), {0, 0, g_FrameMan.GetBackBuffer()->GetSize().w, -g_FrameMan.GetBackBuffer()->GetSize().h}, {0.0f, 0.0f}, {255, 255, 255, 255});
+	const Texture2D& backBufferTexture = g_FrameMan.GetBackBuffer()->GetColorTexture();
+	DrawTexturePro(backBufferTexture,
+	               {0, 0, static_cast<float>(backBufferTexture.width), -static_cast<float>(backBufferTexture.height)},
+	               {0, 0, static_cast<float>(g_WindowMan.GetResX()), static_cast<float>(g_WindowMan.GetResY())},
+	               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
 	//m_Blit8->End();
 	// Draw the copy while blending is still off, otherwise anything drawn translucent comes out darker.
 	rlDrawRenderBatchActive();

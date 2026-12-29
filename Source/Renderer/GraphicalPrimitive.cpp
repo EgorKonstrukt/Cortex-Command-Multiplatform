@@ -1,4 +1,5 @@
 #include "GraphicalPrimitive.h"
+#include "CameraMan.h"
 #include "Matrix.h"
 #include "FrameMan.h"
 #include "SceneMan.h"
@@ -7,6 +8,7 @@
 
 #include "GUI.h"
 #include "AllegroBitmap.h"
+#include "AllegroScreen.h"
 
 #include "Draw.h"
 
@@ -49,8 +51,16 @@ void GraphicalPrimitive::DrawTiled(BITMAP* drawScreen, const Vector& targetPos) 
 
 	float bitmapWidth = g_SceneMan.GetSceneWidth();
 	float bitmapHeight = g_SceneMan.GetSceneHeight();
-	float areaToCoverX = drawScreen->w + g_SceneMan.GetTerrain()->GetOffset().m_X;
-	float areaToCoverY = drawScreen->h + g_SceneMan.GetTerrain()->GetOffset().m_Y;
+	// When drawing a player screen, cover the whole visible world at the current camera zoom, not just the screen pixel size.
+	float coverWidth = static_cast<float>(drawScreen->w);
+	float coverHeight = static_cast<float>(drawScreen->h);
+	if (drawScreen->w == g_FrameMan.GetPlayerScreenWidth() && drawScreen->h == g_FrameMan.GetPlayerScreenHeight()) {
+		Vector visibleFrameSize = g_CameraMan.GetFrameSize(g_SceneMan.GetLastUpdatedScreen());
+		coverWidth = visibleFrameSize.GetX();
+		coverHeight = visibleFrameSize.GetY();
+	}
+	float areaToCoverX = coverWidth + g_SceneMan.GetTerrain()->GetOffset().m_X;
+	float areaToCoverY = coverHeight + g_SceneMan.GetTerrain()->GetOffset().m_Y;
 
 	for (int tiledOffsetX = 0; tiledOffsetX < areaToCoverX;) {
 		float destX = tiledOffsetX - tiledTarget.m_X;
@@ -226,27 +236,59 @@ void TextPrimitive::CreateTextBitmap() {
 	int textHeight = font->CalculateHeight(m_Text);
 
 	drawing_mode(DRAW_MODE_SOLID, nullptr, 0, 0);
-	
-	m_TextBitmap = create_bitmap_ex(8, textWidth * 2, textHeight);
+
+	// Render the text using the render resolution font so it stays sharp when the frame is drawn at that resolution.
+	GUIFont* bitmapFont = font;
+	m_TextBitmapScale = 1.0F;
+	if (GUIFont* highResFont = g_FrameMan.GetHighResHudFont(font); highResFont && highResFont != font && highResFont->GetScale() > 1.01F) {
+		bitmapFont = highResFont;
+		m_TextBitmapScale = highResFont->GetScale();
+		bitmapFont->SetColor(font->GetColor());
+	}
+
+	const int bitmapWidth = std::max(1, static_cast<int>(std::lround(static_cast<float>(textWidth * 2) * m_TextBitmapScale)));
+	const int bitmapHeight = std::max(1, static_cast<int>(std::lround(static_cast<float>(textHeight) * m_TextBitmapScale)));
+
+	m_TextBitmap = create_bitmap_ex(8, bitmapWidth, bitmapHeight);
 	clear_to_color(m_TextBitmap, ColorKeys::g_MaskColor);
-	AllegroBitmap tempDrawAllegroBitmap(m_TextBitmap);
-	font->DrawAligned(&tempDrawAllegroBitmap, textWidth, 0, m_Text, m_Alignment);
+	AllegroBitmap tempDrawAllegroBitmap(m_TextBitmap, m_TextBitmapScale);
+	bitmapFont->DrawAligned(&tempDrawAllegroBitmap, textWidth, 0, m_Text, m_Alignment);
 
 	m_TargetPosAlignment = Vector(static_cast<float>(textWidth), 0);
 }
 
 void TextPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
+	if (m_Text.empty()) {
+		return;
+	}
+
+	const Vector anchorPos = WrapCoordinates(targetPos, m_StartPos);
+
+	// Draw the text natively at the render resolution straight into the high resolution HUD layer when it's available.
+	if (g_FrameMan.IsMirroringHudText() && g_FrameMan.GetHighResHUDScreen() && m_RotAngle == 0.0F) {
+		GUIFont* font = m_IsSmall ? g_FrameMan.GetSmallFont() : g_FrameMan.GetLargeFont();
+		if (GUIFont* highResFont = g_FrameMan.GetHighResHudFont(font); highResFont && highResFont != font) {
+			highResFont->SetColor(font->GetColor());
+			Vector screenPos = g_CameraMan.ApplyZoomToScreenPos(anchorPos, Vector(static_cast<float>(drawScreen->w), static_cast<float>(drawScreen->h)), g_SceneMan.GetLastUpdatedScreen());
+			highResFont->DrawAligned(g_FrameMan.GetHighResHUDScreen()->GetBitmap(),
+			                         screenPos.GetFloorIntX() + g_FrameMan.GetHudMirrorOffsetX(),
+			                         screenPos.GetFloorIntY() + g_FrameMan.GetHudMirrorOffsetY(),
+			                         m_Text, m_Alignment);
+			return;
+		}
+	}
+
 	if (!m_TextBitmap) {
 		return;
 	}
 
-	Vector drawStart = WrapCoordinates(targetPos, m_StartPos) - m_TargetPosAlignment;
+	Vector drawStart = anchorPos - m_TargetPosAlignment;
 	Rectangle bitmapRect(0.0f, 0.0f, m_TextBitmap->w, m_TextBitmap->h);
 	Rectangle destRect(
 		drawStart.m_X,
 		drawStart.m_Y,
-		m_TextBitmap->w,
-		m_TextBitmap->h);
+		m_TextBitmap->w / m_TextBitmapScale,
+		m_TextBitmap->h / m_TextBitmapScale);
 	DrawTexturePro(m_TextBitmap, bitmapRect, destRect, {0.0f, 0.0f}, m_RotAngle, {255, 255, 255, 255});
 }
 

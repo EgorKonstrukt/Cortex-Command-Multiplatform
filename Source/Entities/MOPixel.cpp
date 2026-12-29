@@ -4,6 +4,8 @@
 #include "PostProcessMan.h"
 #include "FrameMan.h"
 #include "Profiler.h"
+#include "PyroParticle.h"
+#include "TimerMan.h"
 
 using namespace RTE;
 
@@ -25,6 +27,7 @@ void MOPixel::Clear() {
 	m_MaxLethalRange = 1;
 	m_LethalSharpness = 1;
 	m_Staininess = 0;
+	m_Pyro.Clear();
 	m_PostEffectEnabled = true; // Default to true for backwards compatibility reasons
 }
 
@@ -68,6 +71,7 @@ int MOPixel::Create(const MOPixel& reference) {
 	m_MaxLethalRange = reference.m_MaxLethalRange;
 	m_LethalSharpness = reference.m_LethalSharpness;
 	m_Staininess = reference.m_Staininess;
+	m_Pyro = reference.m_Pyro;
 
 	return 0;
 }
@@ -86,6 +90,10 @@ int MOPixel::ReadProperty(const std::string_view& propName, Reader& reader) {
 	MatchProperty("MinLethalRange", { reader >> m_MinLethalRange; });
 	MatchProperty("MaxLethalRange", { reader >> m_MaxLethalRange; });
 	MatchProperty("Staininess", { reader >> m_Staininess; });
+	MatchProperty("Buoyancy", { reader >> m_Pyro.m_Buoyancy; });
+	MatchProperty("Turbulence", { reader >> m_Pyro.m_Turbulence; });
+	MatchProperty("Drag", { reader >> m_Pyro.m_Drag; });
+	MatchProperty("Heat", { reader >> m_Pyro.m_Heat; });
 
 	EndPropertyList;
 }
@@ -103,6 +111,14 @@ int MOPixel::Save(Writer& writer) const {
 	writer << m_MaxLethalRange;
 	writer.NewProperty("Staininess");
 	writer << m_Staininess;
+	writer.NewProperty("Buoyancy");
+	writer << m_Pyro.m_Buoyancy;
+	writer.NewProperty("Turbulence");
+	writer << m_Pyro.m_Turbulence;
+	writer.NewProperty("Drag");
+	writer << m_Pyro.m_Drag;
+	writer.NewProperty("Heat");
+	writer << m_Pyro.m_Heat;
 
 	return 0;
 }
@@ -221,6 +237,10 @@ void MOPixel::Update() {
 				m_Sharpness *= 1.0F - (10.0F * g_TimerMan.GetDeltaTimeSecs());
 			}
 		}
+	}
+
+	if (m_Pyro.IsActive()) {
+		m_Pyro.Update(m_Vel, m_Pos, m_AgeTimer.GetElapsedSimTimeMS(), m_Lifetime, g_TimerMan.GetDeltaTimeSecs());
 	}
 }
 

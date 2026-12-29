@@ -1,5 +1,8 @@
 #include "ObjectPickerGUI.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "CameraMan.h"
 #include "WindowMan.h"
 #include "FrameMan.h"
@@ -29,6 +32,7 @@ BITMAP* ObjectPickerGUI::s_Cursor = nullptr;
 
 void ObjectPickerGUI::Clear() {
 	m_GUIScreen = nullptr;
+	m_UsesHighResHud = false;
 	m_GUIInput = nullptr;
 	m_GUIControlManager = nullptr;
 	m_ParentBox = nullptr;
@@ -61,7 +65,13 @@ int ObjectPickerGUI::Create(Controller* controller, int whichModuleSpace, const 
 	m_Controller = controller;
 
 	if (!m_GUIScreen) {
-		m_GUIScreen = std::make_unique<AllegroScreen>(g_FrameMan.GetBackBuffer8());
+		if (BITMAP* highResHudBitmap = g_FrameMan.GetHighResHUDBitmap(); highResHudBitmap && g_FrameMan.GetHighResHUDScale() > 1.01F) {
+			// Render the picker directly at the render resolution so its text stays crisp instead of being upscaled with the back buffer.
+			m_GUIScreen = std::make_unique<AllegroScreen>(highResHudBitmap, g_FrameMan.GetHighResHUDScale());
+			m_UsesHighResHud = true;
+		} else {
+			m_GUIScreen = std::make_unique<AllegroScreen>(g_FrameMan.GetBackBuffer8());
+		}
 	}
 	if (!m_GUIInput) {
 		m_GUIInput = std::make_unique<GUIInputWrapper>(controller->GetPlayer());
@@ -596,6 +606,36 @@ void ObjectPickerGUI::AnimateOpenClose() {
 }
 
 void ObjectPickerGUI::Draw(BITMAP* drawBitmap) const {
+	if (m_UsesHighResHud && g_FrameMan.IsMirroringHudText() && g_FrameMan.GetHighResHUDBitmap() && g_FrameMan.GetHighResHUDScale() > 1.01F) {
+		// Draw into the high resolution HUD overlay, restricted to this player's screen area.
+		const float scale = g_FrameMan.GetHighResHUDScale();
+		BITMAP* hudBitmap = g_FrameMan.GetHighResHUDBitmap();
+		const int offsetX = static_cast<int>(std::lround(static_cast<float>(g_FrameMan.GetHudMirrorOffsetX()) * scale));
+		const int offsetY = static_cast<int>(std::lround(static_cast<float>(g_FrameMan.GetHudMirrorOffsetY()) * scale));
+		const int regionWidth = std::min(static_cast<int>(std::lround(static_cast<float>(drawBitmap->w) * scale)), hudBitmap->w - offsetX);
+		const int regionHeight = std::min(static_cast<int>(std::lround(static_cast<float>(drawBitmap->h) * scale)), hudBitmap->h - offsetY);
+		if (regionWidth > 0 && regionHeight > 0) {
+			BITMAP* regionBitmap = create_sub_bitmap(hudBitmap, offsetX, offsetY, regionWidth, regionHeight);
+			if (regionBitmap) {
+				AllegroScreen regionScreen(regionBitmap, scale);
+				m_GUIControlManager->Draw(&regionScreen);
+				if (IsEnabled() && m_Controller->IsMouseControlled()) {
+					if (g_SettingsMan.FactionBuyMenuThemeCursorsDisabled()) {
+						int mousePosX;
+						int mousePosY;
+						m_GUIInput->GetMousePosition(&mousePosX, &mousePosY);
+						AllegroBitmap cursorBitmap(s_Cursor);
+						cursorBitmap.DrawTrans(regionScreen.GetBitmap(), mousePosX, mousePosY, nullptr);
+					} else {
+						m_GUIControlManager->DrawMouse(&regionScreen);
+					}
+				}
+				destroy_bitmap(regionBitmap);
+			}
+			return;
+		}
+	}
+
 	AllegroScreen drawScreen(drawBitmap);
 	m_GUIControlManager->Draw(&drawScreen);
 	if (IsEnabled() && m_Controller->IsMouseControlled()) {

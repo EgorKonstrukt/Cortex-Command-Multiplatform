@@ -3,6 +3,8 @@
 #include "CameraMan.h"
 #include "PresetMan.h"
 #include "MovableMan.h"
+#include "PyroMan.h"
+#include "AEmitter.h"
 #include "WindowMan.h"
 #include "FrameMan.h"
 #include "UInputMan.h"
@@ -676,6 +678,9 @@ int GameActivity::Start() {
 	if (error < 0)
 		return error;
 
+	// Drop any leftover pyro effects from a previous scene.
+	g_PyroMan.Clear();
+
 	m_WinnerTeam = Teams::NoTeam;
 
 	////////////////////////////////
@@ -1049,6 +1054,8 @@ void GameActivity::UpdateEditing() {
 void GameActivity::Update() {
 	Activity::Update();
 
+	g_PyroMan.Update();
+
 	// Avoid game logic when we're editing
 	if (m_ActivityState == ActivityState::Editing) {
 		UpdateEditing();
@@ -1188,7 +1195,7 @@ void GameActivity::Update() {
 			// If we're observing game over state, freeze the view for a bit so the player's input doesn't ruin the focus
 			if (!(m_ActivityState == ActivityState::Over && !m_GameOverTimer.IsPastRealMS(1000))) {
 				// Get cursor input
-				m_PlayerController[player].RelativeCursorMovement(m_ObservationTarget[player], 1.2f);
+				m_PlayerController[player].RelativeCursorMovement(m_ObservationTarget[player], 1.2f / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
 			}
 			// Set the view to the observation position
 			g_SceneMan.ForceBounds(m_ObservationTarget[player]);
@@ -1202,7 +1209,7 @@ void GameActivity::Update() {
 			// Continuously display message
 			g_FrameMan.SetScreenText("Select a body to switch control to...", ScreenOfPlayer(player));
 			// Get cursor input
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player]);
+			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
 
 			// Find the actor closest to the cursor, if any within the radius
 			Vector markedDistance;
@@ -1279,7 +1286,7 @@ void GameActivity::Update() {
 			// Continuously display message
 			g_FrameMan.SetScreenText("Set waypoints for the AI to go to...", ScreenOfPlayer(player));
 			// Get cursor input
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player]);
+			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
 
 			// If we are pointing to an actor to follow, then snap cursor to that actor's position
 			Actor* pTargetActor = 0;
@@ -1336,7 +1343,7 @@ void GameActivity::Update() {
 			// Continuously display message
 			g_FrameMan.SetScreenText("Select units to group...", ScreenOfPlayer(player));
 
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player]);
+			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
 
 			Vector relativeToActor = m_ActorCursor[player] - m_ControlledActor[player]->GetPos();
 
@@ -1437,7 +1444,7 @@ void GameActivity::Update() {
 				m_LandingZone[player].m_X += m_PlayerController[player].GetAnalogMove().m_X * 8;
 			// Try the mouse
 			else if (!m_PlayerController[player].GetMouseMovement().IsZero())
-				m_LandingZone[player].m_X += m_PlayerController[player].GetMouseMovement().m_X;
+				m_LandingZone[player].m_X += m_PlayerController[player].GetMouseMovement().m_X / g_CameraMan.GetZoom(ScreenOfPlayer(player));
 			// Digital movement
 			else {
 				if (m_PlayerController[player].IsState(MOVE_RIGHT))
@@ -1670,6 +1677,42 @@ void GameActivity::Update() {
 			m_pBuyGUI[player]->Update();
 		}
 
+		// Mouse wheel camera zoom, smoothly glided to by CameraMan.
+		// In the normal view the plain wheel switches weapons, so zooming there needs Ctrl held (weapon switching is suppressed while Ctrl is held, see Controller).
+		// In observe/select views there is no weapon to switch, so the plain wheel zooms directly. Buy/inventory menus keep their wheel for scrolling.
+		if (m_IsActive[player] && m_IsHuman[player] && m_PlayerController[player].IsMouseControlled()
+		    && (m_ActivityState == ActivityState::Running || m_ActivityState == ActivityState::PreGame)
+		    && !m_pBuyGUI[player]->IsEnabled() && !m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel() && !m_LuaLockActor[player]
+		    && (g_UInputMan.FlagCtrlState() || m_ViewState[player] != ViewState::Normal)) {
+			float wheelDelta = g_UInputMan.MouseWheelMovedPreciseByPlayer(player);
+			if (wheelDelta != 0.0F) {
+				const int playerScreen = ScreenOfPlayer(player);
+				const float screenWidth = static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen));
+				const float screenHeight = static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(playerScreen));
+				Vector anchorScreen(screenWidth * 0.5F, screenHeight * 0.5F);
+				// Zoom around the mouse cursor when it is free to move on this player's screen; while the mouse is trapped for relative aiming this is the screen center.
+				if (!g_UInputMan.IsMouseTrapped() && g_WindowMan.GetResMultiplier() > 0.0F) {
+					Vector mouseScreen = g_UInputMan.GetAbsoluteMousePosition(player) / g_WindowMan.GetResMultiplier();
+					Vector screenOffset;
+					if (g_FrameMan.GetScreenCount() > 1) {
+						// Same layout as the actual split-screen placement on the frame.
+						if (playerScreen == 3) {
+							screenOffset.SetXY(g_WindowMan.GetResX() * 0.5F, g_WindowMan.GetResY() * 0.5F);
+						} else if (playerScreen == 2 || (g_FrameMan.GetHSplit() && !g_FrameMan.GetVSplit())) {
+							screenOffset.SetXY(0.0F, g_WindowMan.GetResY() * 0.5F);
+						} else if (playerScreen == 1) {
+							screenOffset.SetXY(g_WindowMan.GetResX() * 0.5F, 0.0F);
+						}
+					}
+					mouseScreen -= screenOffset;
+					if (mouseScreen.GetX() >= 0.0F && mouseScreen.GetY() >= 0.0F && mouseScreen.GetX() < screenWidth && mouseScreen.GetY() < screenHeight) {
+						anchorScreen = mouseScreen;
+					}
+				}
+				g_CameraMan.AddZoomWheelAt(wheelDelta, anchorScreen, playerScreen);
+			}
+		}
+
 		// Trap the mouse if we're in gameplay and not in menus
 		g_UInputMan.TrapMousePos(!m_pBuyGUI[player]->IsEnabled() && !m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel() && !m_LuaLockActor[player], player);
 
@@ -1846,7 +1889,10 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	int PoS = PlayerOfScreen(which);
 	if (PoS < Players::PlayerOne || PoS >= Players::MaxPlayerCount)
 		return;
-	Box screenBox(targetPos, pTargetBitmap->w, pTargetBitmap->h);
+	// The visible world box at the current camera zoom. At zoom 1.0 this is the whole target bitmap at the camera offset.
+	Vector visibleFrameSize = g_CameraMan.GetFrameSize(which);
+	Vector visibleTopLeft = targetPos + Vector(static_cast<float>(pTargetBitmap->w) * 0.5F - visibleFrameSize.GetX() * 0.5F, static_cast<float>(pTargetBitmap->h) * 0.5F - visibleFrameSize.GetY() * 0.5F);
+	Box screenBox(visibleTopLeft, visibleFrameSize.GetX(), visibleFrameSize.GetY());
 	GUIFont* pLargeFont = g_FrameMan.GetLargeFont();
 	GUIFont* pSmallFont = g_FrameMan.GetSmallFont();
 	AllegroBitmap pBitmapInt(pTargetBitmap);
@@ -1864,7 +1910,8 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 			if (team == Teams::NoTeam)
 				continue;
 			cursor = team;
-			landZone = m_LandingZone[player] - targetPos;
+			Vector landZoneLogical = m_LandingZone[player] - targetPos;
+			landZone = g_CameraMan.ApplyZoomToScreenPos(landZoneLogical, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 			// Cursor
 			draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], landZone.m_X - halfWidth, landZone.m_Y - 48);
 			draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], landZone.m_X + halfWidth - m_aLZCursor[cursor][frame]->w, landZone.m_Y - 48);
@@ -1873,16 +1920,17 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 			pSmallFont->DrawAligned(&pBitmapInt, landZone.m_X, landZone.m_Y - 36, "and then", GUIFont::Centre);
 			pLargeFont->DrawAligned(&pBitmapInt, landZone.m_X, landZone.m_Y - 30, m_AIReturnCraft[player] ? "RETURN" : "STAY", GUIFont::Centre);
 			// Draw wrap around the world if necessary, and only if this is being drawn directly to a scenewide target bitmap
-			if (targetPos.IsZero() && (landZone.m_X < halfWidth || landZone.m_X > g_SceneMan.GetSceneWidth() - halfWidth)) {
+			if (targetPos.IsZero() && (landZoneLogical.m_X < halfWidth || landZoneLogical.m_X > g_SceneMan.GetSceneWidth() - halfWidth)) {
 				// Wrap shit around and draw dupe on the other side
-				int wrappedX = landZone.m_X + (landZone.m_X < halfWidth ? g_SceneMan.GetSceneWidth() : -g_SceneMan.GetSceneWidth());
+				int wrappedX = landZoneLogical.m_X + (landZoneLogical.m_X < halfWidth ? g_SceneMan.GetSceneWidth() : -g_SceneMan.GetSceneWidth());
+				Vector wrappedPos = g_CameraMan.ApplyZoomToScreenPos(Vector(static_cast<float>(wrappedX), landZoneLogical.m_Y), Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 				// Cursor
-				draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedX - halfWidth, landZone.m_Y - 48);
-				draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedX + halfWidth - m_aLZCursor[cursor][frame]->w, landZone.m_Y - 48);
+				draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedPos.m_X - halfWidth, wrappedPos.m_Y - 48);
+				draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedPos.m_X + halfWidth - m_aLZCursor[cursor][frame]->w, wrappedPos.m_Y - 48);
 				// Text
-				pSmallFont->DrawAligned(&pBitmapInt, wrappedX, landZone.m_Y - 42, m_AIReturnCraft[player] ? "Deliver here" : "Travel here", GUIFont::Centre);
-				pSmallFont->DrawAligned(&pBitmapInt, wrappedX, landZone.m_Y - 36, "and then", GUIFont::Centre);
-				pLargeFont->DrawAligned(&pBitmapInt, wrappedX, landZone.m_Y - 30, m_AIReturnCraft[player] ? "RETURN" : "STAY", GUIFont::Centre);
+				pSmallFont->DrawAligned(&pBitmapInt, wrappedPos.m_X, wrappedPos.m_Y - 42, m_AIReturnCraft[player] ? "Deliver here" : "Travel here", GUIFont::Centre);
+				pSmallFont->DrawAligned(&pBitmapInt, wrappedPos.m_X, wrappedPos.m_Y - 36, "and then", GUIFont::Centre);
+				pLargeFont->DrawAligned(&pBitmapInt, wrappedPos.m_X, wrappedPos.m_Y - 30, m_AIReturnCraft[player] ? "RETURN" : "STAY", GUIFont::Centre);
 			}
 		}
 	}
@@ -1895,7 +1943,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 		cursor = team;
 		for (std::deque<Delivery>::iterator itr = m_Deliveries[team].begin(); itr != m_Deliveries[team].end(); ++itr) {
 			int halfWidth = 24;
-			landZone = itr->landingZone - targetPos;
+			Vector landZoneLogical = itr->landingZone - targetPos;
 			bool anyPlayerOnTeamIsInLandingZoneSelectViewState = false;
 			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 				if (GetTeamOfPlayer(player) == team && m_ViewState[player] == ViewState::LandingZoneSelect) {
@@ -1904,8 +1952,9 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 				}
 			}
 			if (!anyPlayerOnTeamIsInLandingZoneSelectViewState) {
-				landZone.m_Y -= itr->multiOrderYOffset;
+				landZoneLogical.m_Y -= itr->multiOrderYOffset;
 			}
+			landZone = g_CameraMan.ApplyZoomToScreenPos(landZoneLogical, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 			// Cursor
 			draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], landZone.m_X - halfWidth, landZone.m_Y - 48);
 			draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], landZone.m_X + halfWidth - m_aLZCursor[cursor][frame]->w, landZone.m_Y - 48);
@@ -1917,15 +1966,16 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 				std::snprintf(str, sizeof(str), "%is", ((int)itr->delay - (int)itr->timer.GetElapsedSimTimeMS()) / 1000);
 			pLargeFont->DrawAligned(&pBitmapInt, landZone.m_X, landZone.m_Y - 32, str, GUIFont::Centre);
 			// Draw wrap around the world if necessary, and only if this is being drawn directly to a scenewide target bitmap
-			if (targetPos.IsZero() && (landZone.m_X < halfWidth || landZone.m_X > g_SceneMan.GetSceneWidth() - halfWidth)) {
+			if (targetPos.IsZero() && (landZoneLogical.m_X < halfWidth || landZoneLogical.m_X > g_SceneMan.GetSceneWidth() - halfWidth)) {
 				// Wrap shit around and draw dupe on the other side
-				int wrappedX = landZone.m_X + (landZone.m_X < halfWidth ? g_SceneMan.GetSceneWidth() : -g_SceneMan.GetSceneWidth());
+				int wrappedX = landZoneLogical.m_X + (landZoneLogical.m_X < halfWidth ? g_SceneMan.GetSceneWidth() : -g_SceneMan.GetSceneWidth());
+				Vector wrappedPos = g_CameraMan.ApplyZoomToScreenPos(Vector(static_cast<float>(wrappedX), landZoneLogical.m_Y), Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 				// Cursor
-				draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedX - halfWidth, landZone.m_Y - 48);
-				draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedX + halfWidth - m_aLZCursor[cursor][frame]->w, landZone.m_Y - 48);
+				draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedPos.m_X - halfWidth, wrappedPos.m_Y - 48);
+				draw_sprite_h_flip(pTargetBitmap, m_aLZCursor[cursor][frame], wrappedPos.m_X + halfWidth - m_aLZCursor[cursor][frame]->w, wrappedPos.m_Y - 48);
 				// Text
-				pSmallFont->DrawAligned(&pBitmapInt, wrappedX, landZone.m_Y - 38, "ETA:", GUIFont::Centre);
-				pLargeFont->DrawAligned(&pBitmapInt, wrappedX, landZone.m_Y - 32, str, GUIFont::Centre);
+				pSmallFont->DrawAligned(&pBitmapInt, wrappedPos.m_X, wrappedPos.m_Y - 38, "ETA:", GUIFont::Centre);
+				pLargeFont->DrawAligned(&pBitmapInt, wrappedPos.m_X, wrappedPos.m_Y - 32, str, GUIFont::Centre);
 			}
 		}
 	}
@@ -1945,13 +1995,12 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	Vector wrappingOffset, objScenePos, onScreenEdgePos;
 	float distance, shortestDist;
 	float sceneWidth = static_cast<float>(g_SceneMan.GetSceneWidth());
-	float halfScreenWidth = pTargetBitmap->w / 2;
-	float halfScreenHeight = pTargetBitmap->h / 2;
+	float halfScreenWidth = visibleFrameSize.GetX() / 2;
 	// THis is the max distance that is possible between a point inside the scene, but outside the screen box, and the screen box's outer edge closest to the point (taking wrapping into account)
-	float maxOffScreenSceneWidth = g_SceneMan.SceneWrapsX() ? ((sceneWidth / 2) - halfScreenWidth) : (sceneWidth - pTargetBitmap->w);
+	float maxOffScreenSceneWidth = g_SceneMan.SceneWrapsX() ? ((sceneWidth / 2) - halfScreenWidth) : (sceneWidth - visibleFrameSize.GetX());
 	// These handle arranging the left and right stacks of arrows, so they don't pile up on top of each other
 	cursor = team;
-	float leftStackY = halfScreenHeight - m_aObjCursor[cursor][frame]->h * 2;
+	float leftStackY = static_cast<float>(pTargetBitmap->h) / 2 - m_aObjCursor[cursor][frame]->h * 2;
 	float rightStackY = leftStackY;
 
 	// Draw the objective points this player should care about
@@ -1985,7 +2034,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 
 			// Objective is within the screen, so draw the set arrow over it
 			if (withinAny)
-				itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], objScenePos - targetPos, itr->m_ArrowDir);
+				itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], g_CameraMan.ApplyZoomToScreenPos(objScenePos - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which), itr->m_ArrowDir);
 			// Outside the screen, so draw it at the edge of it
 			else {
 				// Figure out which point is closest to the box, taking scene wrapping into account
@@ -1996,7 +2045,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 				// Make the arrow point toward the edge of the screen
 				if (objScenePos.m_X >= nearestBoxItr->GetCorner().m_X + nearestBoxItr->GetWidth()) {
 					// Make the edge position approach the center of the vertical edge of the screen the farther away the objective position is from the screen
-					onScreenEdgePos = nearestBoxItr->GetWithinBox(objScenePos) - targetPos;
+					onScreenEdgePos = g_CameraMan.ApplyZoomToScreenPos(nearestBoxItr->GetWithinBox(objScenePos) - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 					// Double the EaseIn to make it even more exponential, want the arrow to stay close to the edge for a long time
 					onScreenEdgePos.m_Y = rightStackY + EaseIn(0, onScreenEdgePos.m_Y - rightStackY, EaseIn(0, 1.0, 1.0 - (shortestDist / maxOffScreenSceneWidth)));
 					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], onScreenEdgePos, ARROWRIGHT);
@@ -2004,16 +2053,16 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 					rightStackY += m_aObjCursor[cursor][frame]->h;
 				} else if (objScenePos.m_X < nearestBoxItr->GetCorner().m_X) {
 					// Make the edge position approach the center of the vertical edge of the screen the farther away the objective position is from the screen
-					onScreenEdgePos = nearestBoxItr->GetWithinBox(objScenePos) - targetPos;
+					onScreenEdgePos = g_CameraMan.ApplyZoomToScreenPos(nearestBoxItr->GetWithinBox(objScenePos) - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 					// Double the EaseIn to make it even more exponential, want the arrow to stay close to the edge for a long time
 					onScreenEdgePos.m_Y = leftStackY + EaseIn(0, onScreenEdgePos.m_Y - leftStackY, EaseIn(0, 1.0, 1.0 - (shortestDist / maxOffScreenSceneWidth)));
 					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], onScreenEdgePos, ARROWLEFT);
 					// Stack cursor moves down an arrowheight
 					leftStackY += m_aObjCursor[cursor][frame]->h;
 				} else if (objScenePos.m_Y < nearestBoxItr->GetCorner().m_Y)
-					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], nearestBoxItr->GetWithinBox(objScenePos) - targetPos, ARROWUP);
+					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], g_CameraMan.ApplyZoomToScreenPos(nearestBoxItr->GetWithinBox(objScenePos) - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which), ARROWUP);
 				else
-					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], nearestBoxItr->GetWithinBox(objScenePos) - targetPos, ARROWDOWN);
+					itr->Draw(pTargetBitmap, m_aObjCursor[cursor][frame], g_CameraMan.ApplyZoomToScreenPos(nearestBoxItr->GetWithinBox(objScenePos) - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which), ARROWDOWN);
 			}
 		}
 	}
@@ -2044,6 +2093,14 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 		}
 	}
 
+	// Draw the per-pixel pyro simulation on top of the world, below the menus.
+	if (which == 0) {
+		Vector visibleFrameSize = g_CameraMan.GetFrameSize(which);
+		Vector visibleTopLeft = targetPos + Vector(static_cast<float>(pTargetBitmap->w) * 0.5F - visibleFrameSize.GetX() * 0.5F, static_cast<float>(pTargetBitmap->h) * 0.5F - visibleFrameSize.GetY() * 0.5F);
+		g_PyroMan.SetView(visibleTopLeft, visibleFrameSize.GetFloorIntX(), visibleFrameSize.GetFloorIntY(), g_CameraMan.GetZoom(which));
+	}
+	g_PyroMan.Draw(pTargetBitmap, targetPos);
+
 	if (m_ActivityState == ActivityState::Running) {
 		if (m_InventoryMenuGUI[PoS] && m_InventoryMenuGUI[PoS]->IsVisible()) {
 			m_InventoryMenuGUI[PoS]->Draw(pTargetBitmap, targetPos);
@@ -2055,7 +2112,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 
 	// Draw actor picking crosshairs if applicable
 	if (m_ViewState[PoS] == ViewState::ActorSelect && m_IsActive[PoS] && m_IsHuman[PoS]) {
-		Vector center = m_ActorCursor[PoS] - targetPos;
+		Vector center = g_CameraMan.ApplyZoomToScreenPos(m_ActorCursor[PoS] - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
 		// Add pixel glow area around it, in scene coordinates
 		g_PostProcessMan.RegisterGlowArea(m_ActorCursor[PoS], 10);
@@ -2069,7 +2126,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	}
 	// AI point commands cursor
 	else if (m_ViewState[PoS] == ViewState::AIGoToPoint) {
-		Vector center = m_ActorCursor[PoS] - targetPos;
+		Vector center = g_CameraMan.ApplyZoomToScreenPos(m_ActorCursor[PoS] - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
 		circlefill(pTargetBitmap, center.m_X, center.m_Y, 2, g_YellowGlowColor);
 		//            putpixel(pTargetBitmap, center.m_X, center.m_Y, g_YellowGlowColor);
@@ -2078,7 +2135,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 
 		// Draw a line from the last set waypoint to the cursor
 		if (m_ControlledActor[PoS] && g_MovableMan.IsActor(m_ControlledActor[PoS]))
-			g_FrameMan.DrawLine(pTargetBitmap, m_ControlledActor[PoS]->GetLastAIWaypoint() - targetPos, m_ActorCursor[PoS] - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
+			g_FrameMan.DrawLine(pTargetBitmap, g_CameraMan.ApplyZoomToScreenPos(m_ControlledActor[PoS]->GetLastAIWaypoint() - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which), center, g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
 	}
 	// Group selection circle
 	else if (m_ViewState[PoS] == ViewState::UnitSelectCircle) {
@@ -2126,6 +2183,10 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 						drawPos.m_Y += sceneHeight;
 				}
 			}
+
+			// Keep the selection circle aligned with the zoomed world
+			cursorDrawPos = g_CameraMan.ApplyZoomToScreenPos(cursorDrawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
+			drawPos = g_CameraMan.ApplyZoomToScreenPos(drawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 
 			float radius = g_SceneMan.ShortestDistance(m_ActorCursor[PoS], m_ControlledActor[PoS]->GetPos(), true).GetMagnitude();
 
@@ -2180,6 +2241,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 						}
 					}
 
+					dotDrawPos = g_CameraMan.ApplyZoomToScreenPos(dotDrawPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 					circlefill(pTargetBitmap, dotDrawPos.m_X, dotDrawPos.m_Y, 1, g_YellowGlowColor);
 					g_PostProcessMan.RegisterGlowArea(dotPos, 3);
 				}

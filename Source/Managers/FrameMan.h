@@ -63,6 +63,10 @@ namespace RTE {
 		/// @return A pointer to the BITMAP 8bpp backbuffer. OWNERSHIP IS NOT TRANSFERRED!
 		BITMAP* GetBackBuffer8() const { return m_BackBuffer8.get(); }
 
+		/// Gets the 8bpp bitmap a player screen is drawn to. Same as the backbuffer when not split-screen.
+		/// @return A pointer to the BITMAP 8bpp player screen. OWNERSHIP IS NOT TRANSFERRED!
+		BITMAP* GetPlayerScreen8() const { return m_PlayerScreen8.get(); }
+
 		/// Gets the 32bpp backbuffer bitmap. Make sure you don't do any blending stuff to the 8bpp one!
 		/// @return A pointer to the BITMAP 32bpp backbuffer. OWNERSHIP IS NOT TRANSFERRED!
 		BITMAP* GetBackBuffer32() const { return m_BackBuffer32.get(); }
@@ -70,6 +74,35 @@ namespace RTE {
 		/// Gets the 32bpp bitmap that is used for overlaying the screen.
 		/// @return A pointer to the overlay BITMAP. OWNERSHIP IS NOT TRANSFERRED!
 		BITMAP* GetOverlayBitmap32() const { return m_OverlayBitmap32.get(); }
+
+		/// Gets the high resolution HUD bitmap used to render crisp HUD text over the upscaled game frame. May be null when high resolution HUD is not used.
+		/// @return Pointer to the high resolution HUD bitmap, or nullptr.
+		BITMAP* GetHighResHUDBitmap() const { return m_HighResHUDBitmap; }
+
+		/// Gets the GUIScreen wrapping the high resolution HUD bitmap. May be null when high resolution HUD is not used.
+		/// @return Pointer to the high resolution HUD screen, or nullptr.
+		AllegroScreen* GetHighResHUDScreen() const { return m_HighResHUDScreen; }
+
+		/// Gets the scale the high resolution HUD bitmap is rendered at.
+		/// @return Render scale of the high resolution HUD, 1 when it isn't used.
+		float GetHighResHUDScale() const { return m_HudRenderScale; }
+
+		/// Gets the high resolution HUD font corresponding to the passed in low resolution font.
+		/// @param source Font used for the normal resolution HUD.
+		/// @return Pointer to the high resolution font, or nullptr if high resolution HUD is not used.
+		GUIFont* GetHighResHudFont(const GUIFont* source);
+
+		/// Whether HUD text draws are currently being mirrored into the high resolution HUD bitmap.
+		/// @return True while the high resolution HUD is being filled.
+		bool IsMirroringHudText() const { return m_MirrorHudText; }
+
+		/// Gets the logical offset of the current player screen inside the full HUD bitmap.
+		/// @return The X offset in logical pixels.
+		int GetHudMirrorOffsetX() const { return m_HudMirrorOffsetX; }
+
+		/// Gets the logical offset of the current player screen inside the full HUD bitmap.
+		/// @return The Y offset in logical pixels.
+		int GetHudMirrorOffsetY() const { return m_HudMirrorOffsetY; }
 
 		std::shared_ptr<RenderTarget> GetBackBuffer() const { return m_BackBuffer; }
 #pragma endregion
@@ -345,6 +378,16 @@ namespace RTE {
 		std::array<AllegroScreen*, 2> m_GUIScreens; //!< GUI screen objects kept and owned just for the fonts.
 		std::array<GUIFont*, 2> m_SmallFonts; //!< Pointers to the standard small font for quick access.
 		std::array<GUIFont*, 2> m_LargeFonts; //!< Pointers to the standard large font for quick access.
+
+		BITMAP* m_HighResHUDBitmap = nullptr; //!< High resolution HUD bitmap used for crisp HUD text, or nullptr.
+		AllegroScreen* m_HighResHUDScreen = nullptr; //!< GUIScreen wrapping the high resolution HUD bitmap. Owned by this.
+		GUIFont* m_HighResSmallFont = nullptr; //!< High resolution version of the small HUD font. Owned by this.
+		GUIFont* m_HighResLargeFont = nullptr; //!< High resolution version of the large HUD font. Owned by this.
+		GUIFont* m_HighResConsoleFont = nullptr; //!< High resolution version of the monospace console font. Owned by this.
+		float m_HudRenderScale = 1.0F; //!< Render scale for the high resolution HUD.
+		bool m_MirrorHudText = false; //!< Whether HUD text draws are being mirrored into the high resolution HUD bitmap.
+		int m_HudMirrorOffsetX = 0; //!< X offset of the current player screen inside the high resolution HUD bitmap, in logical pixels.
+		int m_HudMirrorOffsetY = 0; //!< Y offset of the current player screen inside the high resolution HUD bitmap, in logical pixels.
 
 		std::string m_ScreenText[c_MaxScreenCount]; //!< The text to be displayed on each player's screen.
 		bool m_TextCentered[c_MaxScreenCount]; //!< Whether screen text is centered vertically.

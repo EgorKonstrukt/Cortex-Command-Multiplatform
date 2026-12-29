@@ -15,9 +15,11 @@ namespace RTE {
 
 		/// Constructor method used to instantiate an AllegroBitmap object in system memory and make it ready for use.
 		/// @param bitmap The underlaying BITMAP of this AllegroBitmap. Ownership is NOT transferred!
-		explicit AllegroBitmap(BITMAP* bitmap) {
+		/// @param scale Render scale of this bitmap. 1.0 means the bitmap is rendered at its logical resolution.
+		explicit AllegroBitmap(BITMAP* bitmap, float scale = 1.0F) {
 			Clear();
 			m_Bitmap = bitmap;
+			m_Scale = scale;
 		}
 
 		/// Creates an AllegroBitmap from a file.
@@ -25,10 +27,11 @@ namespace RTE {
 		void Create(const std::string& fileName);
 
 		/// Creates an empty BITMAP that is owned by this AllegroBitmap.
-		/// @param width Bitmap width.
-		/// @param height Bitmap height.
+		/// @param width Bitmap logical width.
+		/// @param height Bitmap logical height.
 		/// @param colorDepth Bitmap color depth (8 or 32).
-		void Create(int width, int height, int colorDepth = 8);
+		/// @param scale Render scale of this bitmap. 1.0 means the bitmap is rendered at its logical resolution.
+		void Create(int width, int height, int colorDepth = 8, float scale = 1.0F);
 #pragma endregion
 
 #pragma region Destruction
@@ -66,6 +69,10 @@ namespace RTE {
 		/// Gets the number of bits per pixel color depth of the bitmap.
 		/// @return The color depth of the bitmap.
 		int GetColorDepth() const override;
+
+		/// Gets the render scale of this bitmap.
+		/// @return The render scale. 1.0 means the bitmap is rendered at its logical resolution.
+		float GetScale() const override { return m_Scale; }
 
 		/// Gets the color of a pixel at a specific point on the bitmap.
 		/// @param posX X position on bitmap.
@@ -141,6 +148,17 @@ namespace RTE {
 		BITMAP* m_Bitmap; //!< The underlaying BITMAP.
 		ContentFile m_BitmapFile; //!< The ContentFile the underlaying BITMAP was created from, if created from a file.
 		bool m_SelfCreated; //!< Whether the underlaying BITMAP was created by this and is owned.
+		float m_Scale; //!< Render scale of this bitmap. 1.0 means it is rendered at its logical resolution.
+		mutable BITMAP* m_ConvertedBitmap; //!< Cached copy of the bitmap converted to another color depth, or nullptr.
+		mutable int m_ConvertedColorDepth; //!< Color depth of the cached converted bitmap.
+
+		/// Gets the underlaying bitmap converted to the given color depth, using a cached conversion when possible.
+		/// @param colorDepth The desired color depth.
+		/// @return The original bitmap if it already has the requested depth, otherwise the converted bitmap.
+		BITMAP* GetBitmapForColorDepth(int colorDepth) const;
+
+		/// Frees the cached depth-converted bitmap, call this whenever the bitmap's pixels change.
+		void InvalidateConvertedBitmap() const;
 
 		/// Clears all the member variables of this AllegroBitmap, effectively resetting the members of this abstraction level only.
 		void Clear();

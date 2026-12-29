@@ -15,7 +15,9 @@ namespace RTE {
 		/// @param bitDepth The color depth of this target, either 8 or 32 (default 32)
 		/// @param colorTexture Optional color texture, if specified, bitDepth will be ignored.
 		/// @param defaultFB0 Make this target for the window backbuffer.
-		RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth = 32, Texture2D colorTexture = {0, 0, 0, 0, -1}, bool defaultFB0 = false);
+		/// @param projectionSize Size of the coordinate space used for drawing into this target. When empty, it matches the pixel size of the target.
+		///        Passing a smaller projection size lets the target hold a higher resolution image while all drawing keeps using the smaller logical coordinate space.
+		RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth = 32, Texture2D colorTexture = {0, 0, 0, 0, -1}, bool defaultFB0 = false, const FloatRect& projectionSize = {});
 		/// Destructor.
 		virtual ~RenderTarget();
 		
@@ -37,9 +39,14 @@ namespace RTE {
 		/// Getter for the size of this target.
 		const FloatRect& GetSize() { return m_Size; }
 
+		/// Getter for the logical coordinate space size used when drawing into this target.
+		/// @return The projection size of this target.
+		const FloatRect& GetProjectionSize() { return m_ProjectionSize; }
+
 	protected:
 		FloatRect m_Viewport{};
 		FloatRect m_Size{};
+		FloatRect m_ProjectionSize{};
 		GLuint m_FBO{0};
 
 	private:

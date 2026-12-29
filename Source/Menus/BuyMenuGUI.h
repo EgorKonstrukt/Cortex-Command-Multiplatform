@@ -381,6 +381,8 @@ namespace RTE {
 		Controller* m_pController;
 		// GUI Screen for use by the in-game GUI
 		GUIScreen* m_pGUIScreen;
+		// Whether the GUI Screen renders into the high resolution HUD overlay instead of the low resolution back buffer
+		bool m_UsesHighResHud;
 		// Input controller
 		GUIInput* m_pGUIInput;
 		// The control manager which holds all the controls

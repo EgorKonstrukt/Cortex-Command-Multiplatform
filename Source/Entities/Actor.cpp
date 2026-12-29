@@ -12,6 +12,8 @@
 #include "RTETools.h"
 #include "SceneMan.h"
 #include "HeldDevice.h"
+#include "AHuman.h"
+#include "AEJetpack.h"
 #include "PresetMan.h"
 #include "AEmitter.h"
 #include "Material.h"
@@ -28,6 +30,7 @@
 #include "Profiler.h"
 
 #include "tracy/Tracy.hpp"
+#include <cstdio>
 
 using namespace RTE;
 
@@ -1074,14 +1077,24 @@ void Actor::SetPieMenu(PieMenu* newPieMenu) {
 
 void Actor::OnNewMovePath() {
 	if (!m_MovePath.empty()) {
-		// Remove the first one; it's our position
+		// Remove the first one; it's our exact position.
 		m_PrevPathTarget = m_MovePath.front();
 		m_MovePath.pop_front();
-		// Also remove the one after that; it may move in opposite direction since it heads to the nearest PathNode center
-		// Unless it is the last one, in which case it shouldn't be removed
+		// The next one may just be the center of the node we're in and point backwards; skip it in that case. When paths have been
+		// compressed into longer straight runs it can be a real corner waypoint, so keep it unless it is very close or behind us.
 		if (m_MovePath.size() > 1) {
-			m_PrevPathTarget = m_MovePath.front();
-			m_MovePath.pop_front();
+			const Vector firstWaypoint = m_MovePath.front();
+			std::list<Vector>::iterator secondItr = m_MovePath.begin();
+			++secondItr;
+			const Vector secondWaypoint = *secondItr;
+			const Vector toFirst = g_SceneMan.ShortestDistance(m_Pos, firstWaypoint, false);
+			const Vector toSecond = g_SceneMan.ShortestDistance(m_Pos, secondWaypoint, false);
+			const float firstDistance = toFirst.GetMagnitude();
+			const float backwardDot = (toFirst.m_X * toSecond.m_X) + (toFirst.m_Y * toSecond.m_Y);
+			if (firstDistance < m_MoveProximityLimit * 0.75F || (backwardDot < 0.0F && firstDistance < static_cast<float>(g_SettingsMan.GetPathFinderGridNodeSize()) * 1.75F)) {
+				m_PrevPathTarget = m_MovePath.front();
+				m_MovePath.pop_front();
+			}
 		}
 	} else if (m_pMOMoveTarget) {
 		m_MoveTarget = m_pMOMoveTarget->GetPos();
@@ -1090,17 +1103,43 @@ void Actor::OnNewMovePath() {
 		m_MoveTarget = m_PrevPathTarget = m_Pos;
 	}
 
+	// A failed path request leaves an empty move path. There is nothing to ground-snap or follow in that case.
+	if (m_MovePath.empty()) {
+		return;
+	}
+
 	// Smash all non-airborne waypoints down to just above the ground, so they more accurately represent the ground path
 	std::list<Vector>::iterator finalItr = m_MovePath.end();
 	--finalItr;
 	for (std::list<Vector>::iterator lItr = m_MovePath.begin(); lItr != finalItr; ++lItr) {
-		(*lItr) = g_SceneMan.MovePointToGround((*lItr), m_CharHeight * 0.2, 0, g_SettingsMan.GetPathFinderGridNodeSize() * 2.5f);
+		const Vector rawPoint = *lItr;
+		const Vector snappedPoint = g_SceneMan.MovePointToGround(rawPoint, m_CharHeight * 0.2, 0, g_SettingsMan.GetPathFinderGridNodeSize() * 2.5f);
+		// Only snap points that move UP to standing height above a floor. Moving a high air waypoint
+		// DOWN toward a floor destroys the vertical clearance the coarse path grid chose around ledges
+		// and walls (e.g. a top-room exit waypoint dragged below a ceiling made actors run into the wall).
+		if (snappedPoint.m_Y <= rawPoint.m_Y) {
+			*lItr = snappedPoint;
+		}
 	}
 }
 
 void Actor::PreControllerUpdate() {
 	PROFILE_SCOPE("Actor PreControllerUpdate");
 	if (m_PathRequest && m_PathRequest->complete) {
+		if (m_Team == Activity::TeamOne && m_AIMode == AIMODE_GOTO) {
+			FILE* f = std::fopen("move_log.txt", "a");
+			if (f) {
+				const PathRequest& req = const_cast<const PathRequest&>(*m_PathRequest);
+				std::fprintf(f, "RAW id=%d status=%d len=%.0f pos=%.1f,%.1f charH=%.1f", GetUniqueID(), req.status, req.pathLength, m_Pos.m_X, m_Pos.m_Y, m_CharHeight);
+				int ri = 0;
+				for (const Vector& p: req.path) {
+					if (ri++ >= 12) { break; }
+					std::fprintf(f, " rp%d=%.0f,%.0f", ri, p.m_X, p.m_Y);
+				}
+				std::fprintf(f, "\n");
+				std::fclose(f);
+			}
+		}
 		m_MovePath = const_cast<std::list<Vector>&>(m_PathRequest->path);
 		m_PathRequest.reset();
 		OnNewMovePath();
@@ -1110,6 +1149,43 @@ void Actor::PreControllerUpdate() {
 	// In future maybe we can move this back, but it doesn't make much difference
 	if (m_UpdateMovePath) {
 		UpdateMovePath();
+	}
+
+	// TEMP MOVE LOG
+	if (m_Team == Activity::TeamOne && m_AIMode == AIMODE_GOTO) {
+		static int s_LogTick = 0;
+		if ((s_LogTick++ % 6) == 0) {
+			FILE* f = std::fopen("move_log.txt", "a");
+			if (f) {
+				std::fprintf(f, "%d id=%d pos=%.1f,%.1f vel=%.1f,%.1f path=%d wp=%d mv=%d hf=%d rot=%.2f aim=%.2f", s_LogTick, GetUniqueID(), m_Pos.m_X, m_Pos.m_Y, m_Vel.m_X, m_Vel.m_Y, static_cast<int>(m_MovePath.size()), static_cast<int>(m_Waypoints.size()), static_cast<int>(m_MovementState), m_HFlipped ? 1 : 0, GetRotAngle(), GetAimAngle(false));
+				int count = 0;
+				for (const Vector& point: m_MovePath) {
+					if (count++ >= 6) {
+						break;
+					}
+					std::fprintf(f, " pt%d=%.0f,%.0f", count, point.m_X, point.m_Y);
+				}
+				{
+					Vector previousPoint = m_Pos;
+					int segmentIndex = 0;
+					for (const Vector& point: m_MovePath) {
+						if (segmentIndex >= 6) {
+							break;
+						}
+						const Material* segmentMaterial = g_SceneMan.CastMaxStrengthRayMaterial(previousPoint, point, 0, g_MaterialAir);
+						std::fprintf(f, " s%d=%d/%.0f", ++segmentIndex, segmentMaterial ? segmentMaterial->GetIndex() : -1, segmentMaterial ? segmentMaterial->GetIntegrity() : 0.0F);
+						previousPoint = point;
+					}
+				}
+				if (const AHuman* human = dynamic_cast<const AHuman*>(this)) {
+					if (const AEJetpack* jetpack = human->GetJetpack()) {
+						std::fprintf(f, " jet=%.0f/%.0f", jetpack->GetJetTimeLeft(), jetpack->GetJetTimeTotal());
+					}
+				}
+				std::fprintf(f, " ctrl L%d R%d J%d JS%d F%d\n", m_Controller.IsState(MOVE_LEFT) ? 1 : 0, m_Controller.IsState(MOVE_RIGHT) ? 1 : 0, m_Controller.IsState(BODY_JUMP) ? 1 : 0, m_Controller.IsState(BODY_JUMPSTART) ? 1 : 0, m_Controller.IsState(WEAPON_FIRE) ? 1 : 0);
+				std::fclose(f);
+			}
+		}
 	}
 }
 
@@ -1341,9 +1417,7 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 
 	// Only draw if the team viewing this is on the same team OR has seen the space where this is located.
 	int viewingTeam = g_ActivityMan.GetActivity()->GetTeamOfPlayer(g_ActivityMan.GetActivity()->PlayerOfScreen(whichScreen));
-	if (viewingTeam != m_Team && viewingTeam != Activity::NoTeam && (!g_SettingsMan.ShowEnemyHUD() || g_SceneMan.IsUnseen(m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY(), viewingTeam))) {
-		return;
-	}
+	const bool visibleToViewingTeam = !(viewingTeam != m_Team && viewingTeam != Activity::NoTeam && (!g_SettingsMan.ShowEnemyHUD() || g_SceneMan.IsUnseen(m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY(), viewingTeam)));
 
 	// Draw stat info HUD
 	char str[64];
@@ -1380,10 +1454,23 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 		}
 	}
 
+	// CPU-drawn world HUD is computed in logical (zoom 1.0) screen coordinates; convert the anchors to zoomed screen coordinates so the HUD stays aligned with the actor.
+	const Vector hudScreenSize(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h));
+	auto toZoomedScreenPos = [&hudScreenSize, whichScreen](const Vector& logicalPos) { return g_CameraMan.ApplyZoomToScreenPos(logicalPos, hudScreenSize, whichScreen); };
+	drawPos = toZoomedScreenPos(drawPos);
+	cpuPos = toZoomedScreenPos(cpuPos);
+
+	if (g_SettingsMan.IsAIDebugEnabled() || g_SettingsMan.IsPathfindingDebugEnabled()) {
+		DrawDebugOverlay(pTargetBitmap, targetPos, whichScreen);
+	}
+	if (!visibleToViewingTeam) {
+		return;
+	}
+
 	int actorScreen = g_ActivityMan.GetActivity() ? g_ActivityMan.GetActivity()->ScreenOfPlayer(m_Controller.GetPlayer()) : -1;
 	bool screenTeamIsSameAsActorTeam = g_ActivityMan.GetActivity() ? g_ActivityMan.GetActivity()->GetTeamOfPlayer(g_ActivityMan.GetActivity()->PlayerOfScreen(whichScreen)) == m_Team : true;
 	if (m_PieMenu->IsVisible() && screenTeamIsSameAsActorTeam && (!m_PieMenu->IsInNormalAnimationMode() || (actorScreen == whichScreen))) {
-		m_PieMenu->Draw(pTargetBitmap, targetPos);
+		m_PieMenu->Draw(pTargetBitmap, targetPos, whichScreen);
 	}
 
 	if (!m_HUDVisible) {
@@ -1476,11 +1563,11 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 			vItr = m_Waypoints.rbegin();
 			for (; vItr != m_Waypoints.rend(); ++vItr) {
 				// Draw the line
-				g_FrameMan.DrawLine(pTargetBitmap, (*vLast).first - targetPos, (*vItr).first - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
+				g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos((*vLast).first - targetPos), toZoomedScreenPos((*vItr).first - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
 				vLast = vItr;
 
 				// Draw the points
-				waypoint = (*vItr).first - targetPos;
+				waypoint = toZoomedScreenPos((*vItr).first - targetPos);
 				circlefill(pTargetBitmap, waypoint.m_X, waypoint.m_Y, 2, g_YellowGlowColor);
 
 				// Add pixel glow area around it, in scene coordinates
@@ -1489,9 +1576,9 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 
 			// Draw line from the last movetarget on the current path to the first waypoint in queue after that
 			if (!m_MovePath.empty()) {
-				g_FrameMan.DrawLine(pTargetBitmap, m_MovePath.back() - targetPos, m_Waypoints.front().first - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
+				g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos(m_MovePath.back() - targetPos), toZoomedScreenPos(m_Waypoints.front().first - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
 			} else {
-				g_FrameMan.DrawLine(pTargetBitmap, m_MoveTarget - targetPos, m_Waypoints.front().first - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
+				g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos(m_MoveTarget - targetPos), toZoomedScreenPos(m_Waypoints.front().first - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, 0, true);
 			}
 		}
 
@@ -1501,15 +1588,15 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 			lItr = m_MovePath.rbegin();
 			for (; lItr != m_MovePath.rend(); ++lItr) {
 				// Draw these backwards so the skip phase works
-				skipPhase = g_FrameMan.DrawLine(pTargetBitmap, (*lLast) - targetPos, (*lItr) - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
+				skipPhase = g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos((*lLast) - targetPos), toZoomedScreenPos((*lItr) - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
 				lLast = lItr;
 			}
 
 			// Draw the line between the current position and to the start of the movepath, backwards so the dotted lines doesn't crawl
-			skipPhase = g_FrameMan.DrawLine(pTargetBitmap, m_MovePath.front() - targetPos, m_Pos - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
+			skipPhase = g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos(m_MovePath.front() - targetPos), toZoomedScreenPos(m_Pos - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
 
 			// Draw the first destination/waypoint point
-			waypoint = m_MovePath.back() - targetPos;
+			waypoint = toZoomedScreenPos(m_MovePath.back() - targetPos);
 			circlefill(pTargetBitmap, waypoint.m_X, waypoint.m_Y, 2, g_YellowGlowColor);
 
 			// Add pixel glow area around it, in scene coordinates
@@ -1518,10 +1605,10 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 			// No points left on movepath, so draw straight line to the movetarget
 
 			// Draw it backwards so the dotted lines doesn't crawl
-			skipPhase = g_FrameMan.DrawLine(pTargetBitmap, m_MoveTarget - targetPos, m_Pos - targetPos, g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
+			skipPhase = g_FrameMan.DrawLine(pTargetBitmap, toZoomedScreenPos(m_MoveTarget - targetPos), toZoomedScreenPos(m_Pos - targetPos), g_YellowGlowColor, 0, AILINEDOTSPACING, skipPhase, true);
 
 			// Draw the first destination/waypoint point
-			waypoint = m_MoveTarget - targetPos;
+			waypoint = toZoomedScreenPos(m_MoveTarget - targetPos);
 			circlefill(pTargetBitmap, waypoint.m_X, waypoint.m_Y, 2, g_YellowGlowColor);
 
 			// Add pixel glow area around it, in scene coordinates
@@ -1601,6 +1688,122 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 				// Self selected icon
 				iconPos = cpuPos;
 				draw_sprite(pTargetBitmap, GetAIModeIcon(), iconPos.m_X - 6, iconPos.m_Y - 6);
+			}
+		}
+	}
+}
+
+void Actor::DrawDebugOverlay(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScreen) const {
+	if (!pTargetBitmap) {
+		return;
+	}
+	const bool showPath = g_SettingsMan.IsPathfindingDebugEnabled();
+	const bool showAI = g_SettingsMan.IsAIDebugEnabled();
+	if (!showPath && !showAI) {
+		return;
+	}
+	const float zoom = g_CameraMan.GetZoom(whichScreen);
+	if (zoom <= 0.0F) {
+		return;
+	}
+
+	// Only draw overlays for actors reasonably close to the visible view.
+	const Vector visibleSize = g_CameraMan.GetFrameSize(whichScreen);
+	const Vector relativePos = g_SceneMan.ShortestDistance(targetPos, m_Pos, false);
+	if (relativePos.m_X < -96.0F || relativePos.m_Y < -96.0F || relativePos.m_X > visibleSize.m_X + 96.0F || relativePos.m_Y > visibleSize.m_Y + 160.0F) {
+		return;
+	}
+
+	auto toScreen = [&targetPos, zoom](const Vector& worldPos) {
+		return Vector((worldPos.m_X - targetPos.m_X) * zoom, (worldPos.m_Y - targetPos.m_Y) * zoom);
+	};
+	const int teamColor = m_Team == Activity::TeamOne ? g_RedColor : (m_Team == Activity::TeamTwo ? g_GreenColor : g_WhiteColor);
+	const Vector actorScreen = toScreen(m_Pos);
+
+	if (showPath) {
+		// Actor marker.
+		circle(pTargetBitmap, actorScreen.m_X, actorScreen.m_Y, 5, teamColor);
+		circlefill(pTargetBitmap, actorScreen.m_X, actorScreen.m_Y, 2, teamColor);
+
+		// Current move path waypoints.
+		Vector previousScreen = actorScreen;
+		for (const Vector& pathPoint: m_MovePath) {
+			const Vector pathScreen = toScreen(pathPoint);
+			line(pTargetBitmap, previousScreen.m_X, previousScreen.m_Y, pathScreen.m_X, pathScreen.m_Y, g_WhiteColor);
+			circlefill(pTargetBitmap, pathScreen.m_X, pathScreen.m_Y, 2, g_WhiteColor);
+			previousScreen = pathScreen;
+		}
+		if (!m_MovePath.empty()) {
+			circle(pTargetBitmap, previousScreen.m_X, previousScreen.m_Y, 5, g_YellowGlowColor);
+		} else {
+			const Vector moveTargetScreen = toScreen(m_MoveTarget);
+			circle(pTargetBitmap, moveTargetScreen.m_X, moveTargetScreen.m_Y, 4, g_WhiteColor);
+		}
+
+		// Queued AI waypoints beyond the current move path.
+		const Vector firstWaypointOrigin = !m_MovePath.empty() ? m_MovePath.back() : m_MoveTarget;
+		Vector waypointPreviousScreen = toScreen(firstWaypointOrigin);
+		for (const std::pair<Vector, const MovableObject*>& waypoint: m_Waypoints) {
+			const Vector waypointScreen = toScreen(waypoint.first);
+			line(pTargetBitmap, waypointPreviousScreen.m_X, waypointPreviousScreen.m_Y, waypointScreen.m_X, waypointScreen.m_Y, g_YellowGlowColor);
+			circlefill(pTargetBitmap, waypointScreen.m_X, waypointScreen.m_Y, 2, teamColor);
+			waypointPreviousScreen = waypointScreen;
+		}
+
+		// Pending pathing request target.
+		if (m_PathRequest) {
+			const PathRequest& request = const_cast<const PathRequest&>(*m_PathRequest);
+			const Vector requestTargetScreen = toScreen(request.targetPos);
+			line(pTargetBitmap, actorScreen.m_X, actorScreen.m_Y, requestTargetScreen.m_X, requestTargetScreen.m_Y, g_YellowGlowColor);
+			line(pTargetBitmap, requestTargetScreen.m_X - 4, requestTargetScreen.m_Y, requestTargetScreen.m_X + 4, requestTargetScreen.m_Y, g_YellowGlowColor);
+			line(pTargetBitmap, requestTargetScreen.m_X, requestTargetScreen.m_Y - 4, requestTargetScreen.m_X, requestTargetScreen.m_Y + 4, g_YellowGlowColor);
+		}
+	}
+
+	if (showAI) {
+		static const char* const modeNames[] = {"NONE", "SENTRY", "PATROL", "GOTO", "BRAINHUNT", "GOLDDIG", "RETURN", "STAY", "SCUTTLE", "DELIVER", "BOMB", "SQUAD"};
+		static const char* const movementNames[] = {"NOMOVE", "CROUCH", "STAND", "WALK", "RUN", "JUMP", "DISLODGE", "PRONE", "CRAWL", "ARMCRAWL", "CLIMB"};
+		const int modeIndex = std::clamp(static_cast<int>(m_AIMode), 0, static_cast<int>(AIMODE_COUNT) - 1);
+		const int movementIndex = std::clamp(static_cast<int>(m_MovementState), 0, static_cast<int>(MOVEMENTSTATECOUNT) - 1);
+		const char* requestState = m_PathRequest ? (m_PathRequest->complete ? "done" : "wait") : "idle";
+		const Vector pathEnd = GetMovePathEnd();
+
+		char line1[160];
+		char line2[192];
+		char line3[192];
+		std::snprintf(line1, sizeof(line1), "AI %s | T%d %s | hp %.0f/%.0f | vel %.0f, %.0f", modeNames[modeIndex], m_Team, movementNames[movementIndex], m_Health, m_MaxHealth, m_Vel.m_X, m_Vel.m_Y);
+		std::snprintf(line2, sizeof(line2), "path %d | wp %d | req %s | tgt %.0f, %.0f | end %.0f, %.0f", static_cast<int>(m_MovePath.size()), static_cast<int>(m_Waypoints.size()), requestState, m_MoveTarget.m_X, m_MoveTarget.m_Y, pathEnd.m_X, pathEnd.m_Y);
+
+		line3[0] = '\0';
+		if (const AHuman* human = dynamic_cast<const AHuman*>(this)) {
+			const AEJetpack* jetpack = human->GetJetpack();
+			const HeldDevice* heldDevice = human->GetEquippedItem();
+			const float jumpHeight = EstimateJumpHeight();
+			char jetText[48] = "jet -";
+			char deviceText[48] = "item -";
+			char jumpText[32] = "jump FLT_MAX";
+			if (jetpack) {
+				std::snprintf(jetText, sizeof(jetText), "jet %.0f/%.0f", jetpack->GetJetTimeLeft(), jetpack->GetJetTimeTotal());
+			}
+			if (heldDevice) {
+				std::snprintf(deviceText, sizeof(deviceText), "item %.20s", heldDevice->GetPresetName().c_str());
+			}
+			if (jumpHeight != FLT_MAX) {
+				std::snprintf(jumpText, sizeof(jumpText), "jump %.0f", jumpHeight);
+			}
+			std::snprintf(line3, sizeof(line3), "%s | %s | %s | dig %.0f | gold %.0f", jetText, deviceText, jumpText, EstimateDigStrength(), GetGoldCarried());
+		}
+
+		if (GUIFont* debugFont = g_FrameMan.GetSmallFont()) {
+			AllegroBitmap hudBitmap(pTargetBitmap);
+			const int textX = static_cast<int>(actorScreen.m_X) + 16;
+			int textY = static_cast<int>(actorScreen.m_Y) - 10;
+			debugFont->DrawAligned(&hudBitmap, textX, textY, line1, GUIFont::Left);
+			textY += 10;
+			debugFont->DrawAligned(&hudBitmap, textX, textY, line2, GUIFont::Left);
+			if (line3[0] != '\0') {
+				textY += 10;
+				debugFont->DrawAligned(&hudBitmap, textX, textY, line3, GUIFont::Left);
 			}
 		}
 	}

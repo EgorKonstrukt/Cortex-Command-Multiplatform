@@ -1,10 +1,14 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 namespace RTE {
 
 	class GUIControlManager;
 	class GUICollectionBox;
 	class GUICheckbox;
+	class GUIComboBox;
 	class GUILabel;
 	class GUISlider;
 	class GUIEvent;
@@ -22,7 +26,7 @@ namespace RTE {
 #pragma region Concrete Methods
 		/// Enables or disables the SettingsMiscGUI.
 		/// @param enable Show and enable or hide and disable the SettingsMiscGUI.
-		void SetEnabled(bool enable = true) const;
+		void SetEnabled(bool enable = true);
 
 		/// Handles the player interaction with the SettingsMiscGUI GUI elements.
 		/// @param guiEvent The GUIEvent containing information about the player interaction with an element.
@@ -42,10 +46,16 @@ namespace RTE {
 		GUICheckbox* m_UseMonospaceConsoleFontCheckbox;
 		GUICheckbox* m_DisableFactionBuyMenuThemesCheckbox;
 		GUICheckbox* m_DisableFactionBuyMenuThemeCursorsCheckbox;
+		GUIComboBox* m_UIFontComboBox;
+		std::vector<std::string> m_UIFontValues;
+		bool m_UIFontListPopulated;
 		GUILabel* m_SceneBackgroundAutoScaleLabel;
 		GUISlider* m_SceneBackgroundAutoScaleSlider;
 
 #pragma region Misc Settings Handling
+		/// Fills the font selection combo box with the fonts available on this system.
+		void PopulateUIFontComboBox();
+
 		/// Updates the Scene background auto-scale label according to the setting.
 		void UpdateSceneBackgroundAutoScaleLabel();
 #pragma endregion

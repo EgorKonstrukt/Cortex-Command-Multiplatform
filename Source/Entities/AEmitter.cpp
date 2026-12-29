@@ -2,8 +2,13 @@
 #include "Atom.h"
 #include "Emission.h"
 #include "PresetMan.h"
+#include "PyroMan.h"
 #include "SoundContainer.h"
 #include "PostProcessMan.h"
+
+#include <algorithm>
+#include <cctype>
+#include <string>
 
 using namespace RTE;
 
@@ -416,6 +421,15 @@ void AEmitter::Update() {
 			// Play burst sound
 			if (m_BurstSound && m_PlayBurstSound) {
 				m_BurstSound->Play(m_Pos);
+			}
+			// Feed the per-pixel pyro simulation with real explosions.
+			std::string presetName = GetPresetName();
+			std::transform(presetName.begin(), presetName.end(), presetName.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+			if (presetName.find("explosion") != std::string::npos) {
+				g_PyroMan.AddExplosion(m_Pos, static_cast<float>(std::clamp(GetSpriteWidth() * 6, 80, 320)), 5000);
+			} else {
+				// Thrusters, muzzle blasts and other bursts of gas also push the air around.
+				g_PyroMan.AddPressure(m_Pos, static_cast<float>(std::clamp(GetSpriteWidth() * 2, 16, 64)), 1.0F);
 			}
 			// Start timing until next burst
 			m_BurstTimer.Reset();

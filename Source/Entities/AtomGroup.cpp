@@ -1162,36 +1162,52 @@ Vector AtomGroup::PushTravel(Vector& position, const Vector& velocity, float pus
 					unsigned char hitMaterialID = readTerrainMatter(hitPos[X], hitPos[Y]);
 					hitMaterial = g_SceneMan.GetMaterialFromID(hitMaterialID);
 
-					// Check for and react upon a collision in the dominant direction of travel.
-					if (delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
+					// Check which pixel edges were hit and build the collision normal pointing away from the terrain.
+					bool hitDom = delta[dom] && ((dom == X && readTerrainMatter(hitPos[X], intPos[Y])) || (dom == Y && readTerrainMatter(intPos[X], hitPos[Y])));
+					bool hitSub = subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])));
+					if (!hitDom && !hitSub) {
+						// Hit right on the corner of a pixel.
+						hitDom = hitSub = true;
+					}
+					if (hitDom) {
 						hit[dom] = true;
-						unsigned char domMaterialID = (dom == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
-						domMaterial = g_SceneMan.GetMaterialFromID(domMaterialID);
-
-						// Bounce according to the collision.
-						newVel[dom] = -newVel[dom] * hitTerrAtomsEntry.first->GetMaterial()->GetRestitution() * domMaterial->GetRestitution();
+						domMaterial = g_SceneMan.GetMaterialFromID((dom == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]));
+					}
+					if (hitSub) {
+						hit[sub] = true;
+						subMaterial = g_SceneMan.GetMaterialFromID((sub == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]));
 					}
 
-					// Check for and react upon a collision in the submissive direction of travel.
-					if (subStepped && delta[sub] && ((sub == X && readTerrainMatter(hitPos[X], intPos[Y])) || (sub == Y && readTerrainMatter(intPos[X], hitPos[Y])))) {
-						hit[sub] = true;
-						unsigned char subMaterialID = (sub == X) ? readTerrainMatter(hitPos[X], intPos[Y]) : readTerrainMatter(intPos[X], hitPos[Y]);
-						subMaterial = g_SceneMan.GetMaterialFromID(subMaterialID);
-
-						// Bounce according to the collision.
-						newVel[sub] = -newVel[sub] * hitTerrAtomsEntry.first->GetMaterial()->GetRestitution() * subMaterial->GetRestitution();
+					Vector normal;
+					const Material* surfaceMaterial = hitMaterial;
+					if (hitDom && hitSub) {
+						normal.SetXY(static_cast<float>(-increment[X]), static_cast<float>(-increment[Y]));
+						normal.Normalize();
+						surfaceMaterial = hitMaterial;
+					} else if (hitDom) {
+						normal.SetXY(0.0F, 0.0F);
+						normal[dom] = static_cast<float>(-increment[dom]);
+						surfaceMaterial = domMaterial;
+					} else {
+						normal.SetXY(0.0F, 0.0F);
+						normal[sub] = static_cast<float>(-increment[sub]);
+						surfaceMaterial = subMaterial;
 					}
 
-					// If hit right on the corner of a pixel, bounce straight back with no friction.
-					if (!hit[dom] && !hit[sub]) {
-						hit[dom] = true;
-						newVel[dom] = -newVel[dom] * hitTerrAtomsEntry.first->GetMaterial()->GetRestitution() * hitMaterial->GetRestitution();
-						hit[sub] = true;
-						newVel[sub] = -newVel[sub] * hitTerrAtomsEntry.first->GetMaterial()->GetRestitution() * hitMaterial->GetRestitution();
-					} else if (hit[dom] && !hit[sub]) {
-						newVel[sub] -= newVel[sub] * hitTerrAtomsEntry.first->GetMaterial()->GetFriction() * domMaterial->GetFriction();
-					} else if (hit[sub] && !hit[dom]) {
-						newVel[dom] -= newVel[dom] * hitTerrAtomsEntry.first->GetMaterial()->GetFriction() * subMaterial->GetFriction();
+					// Coulomb friction: limited by the normal impulse so light contact does not snag the limb or object.
+					const Material* atomMaterial = hitTerrAtomsEntry.first->GetMaterial();
+					const float restitution = atomMaterial->GetRestitution() * surfaceMaterial->GetRestitution();
+					const float friction = atomMaterial->GetFriction() * surfaceMaterial->GetFriction();
+					const float normalVelocity = forceVel.Dot(normal);
+					if (normalVelocity < 0.0F) {
+						const float normalDeltaVelocity = -(1.0F + restitution) * normalVelocity;
+						newVel = forceVel + normal * normalDeltaVelocity;
+						const Vector tangentVelocity = forceVel - normal * normalVelocity;
+						const float tangentSpeed = tangentVelocity.GetMagnitude();
+						if (tangentSpeed > 0.0001F && friction > 0.0F) {
+							const float frictionDeltaVelocity = std::min(tangentSpeed, friction * normalDeltaVelocity);
+							newVel -= tangentVelocity * (frictionDeltaVelocity / tangentSpeed);
+						}
 					}
 
 					// Compute and store this Atom's collision response impulse force.

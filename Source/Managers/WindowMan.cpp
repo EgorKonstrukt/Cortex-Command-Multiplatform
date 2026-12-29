@@ -8,6 +8,7 @@
 #include "ConsoleMan.h"
 #include "PresetMan.h"
 #include "PostProcessMan.h"
+#include "MenuMan.h"
 #include "RenderTarget.h"
 #include "GLResourceMan.h"
 #include "System.h"
@@ -49,6 +50,9 @@ void WindowMan::Clear() {
 
 	m_PrimaryWindow.reset();
 	m_BackBuffer32Texture = 0;
+	m_HighResMenuTexture = 0;
+	m_HighResMenuTextureWidth = 0;
+	m_HighResMenuTextureHeight = 0;
 	m_ScreenVAO = 0;
 	m_ScreenVBO = 0;
 	ClearMultiDisplayData();
@@ -76,6 +80,10 @@ void WindowMan::Clear() {
 	m_ScreenScalingFilter = ScreenScalingFilter::Nearest;
 	m_UseMultiDisplays = false;
 	m_LaunchMinimised = false;
+
+	m_RenderResX = c_DefaultResX;
+	m_RenderResY = c_DefaultResY;
+	m_RenderScale = 1.0F;
 }
 
 void WindowMan::ClearMultiDisplayData() {
@@ -95,6 +103,12 @@ void WindowMan::Destroy() {
 	ImGui_ImplSDL3_Shutdown();
 	ImGui::DestroyContext();
 	GL_CHECK(glDeleteTextures(1, &m_BackBuffer32Texture));
+	if (m_HighResMenuTexture) {
+		GL_CHECK(glDeleteTextures(1, &m_HighResMenuTexture));
+		m_HighResMenuTexture = 0;
+		m_HighResMenuTextureWidth = 0;
+		m_HighResMenuTextureHeight = 0;
+	}
 	GL_CHECK(glDeleteBuffers(1, &m_ScreenVBO));
 	GL_CHECK(glDeleteVertexArrays(1, &m_ScreenVAO));
 }
@@ -260,14 +274,24 @@ void WindowMan::InitializeOpenGL() {
 }
 
 void WindowMan::CreateBackBufferTexture() {
-	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_ResX, m_ResY), FloatRect(0, 0, m_ResX, m_ResY));
+	// Render the whole game frame at a higher pixel resolution than the logical game resolution, so nothing has to be
+	// upscaled at the very end. The scale is kept integral to keep pixel art perfectly regular.
+	const float requestedScale = std::max(1.0F, m_ResMultiplier);
+	const float integralScale = std::max(1.0F, std::floor(requestedScale + 0.001F));
+	m_RenderScale = std::min(integralScale, 4.0F);
+	m_RenderResX = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResX) * m_RenderScale)));
+	m_RenderResY = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResY) * m_RenderScale)));
 
-	// The screen buffer is stretched to the window size, so its filter decides whether the upscale is smooth or blocky.
-	// Sharp bilinear does its own edge smoothing in the shader, but still needs hardware bilinear for the ramp.
+	if (m_ScreenBuffer) {
+		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
+	}
+	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
+	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
+
+	// The screen buffer is displayed at 1:1 (or gently downscaled), so bilinear is the right filter here.
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
-	const GLint screenFilter = (m_ScreenScalingFilter == ScreenScalingFilter::Nearest) ? GL_NEAREST : GL_LINEAR;
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
 
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_BackBuffer32Texture));
 	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_ResX, m_ResY, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
@@ -291,9 +315,9 @@ void WindowMan::SetScreenScalingFilter(int filter) {
 	m_ScreenScalingFilter = std::clamp(filter, 0, static_cast<int>(ScreenScalingFilter::ScreenScalingFilterCount) - 1);
 	if (m_ScreenBuffer) {
 		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
-		const GLint screenFilter = (m_ScreenScalingFilter == ScreenScalingFilter::Nearest) ? GL_NEAREST : GL_LINEAR;
-		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, screenFilter));
-		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, screenFilter));
+		// The frame is rendered at its own resolution now, so the buffer only ever needs a plain resample (usually 1:1).
+		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
 	}
 }
 
@@ -563,16 +587,19 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 
 	if (onlyResMultiplierChange) {
 		if (!newResFullyCoversAllDisplays) {
+			m_ResolutionChanged = true;
 			SetViewportLetterboxed();
 			CreateBackBufferTexture();
+			g_FrameMan.CreateBackBuffers();
+			g_PostProcessMan.CreateGLBackBuffers();
 		}
 		g_ConsoleMan.PrintString("SYSTEM: Switched to different resolution multiplier.");
 	} else {
 		m_ResolutionChanged = true;
-		g_FrameMan.CreateBackBuffers();
-		g_PostProcessMan.CreateGLBackBuffers();
 		SetViewportLetterboxed();
 		CreateBackBufferTexture();
+		g_FrameMan.CreateBackBuffers();
+		g_PostProcessMan.CreateGLBackBuffers();
 	}
 #ifdef _WIN32
 	SDL_GL_SetSwapInterval(m_Fullscreen && m_EnableVSync ? 1 : 0);
@@ -782,29 +809,59 @@ void WindowMan::ClearBackbuffer(bool clearFrameMan) {
 }
 
 void WindowMan::UploadFrame() {
-
-	m_ScreenBuffer->Begin(g_ActivityMan.IsInActivity());
+	BITMAP* highResMenu = (g_MenuMan.GetIsInMenuScreen() && g_MenuMan.IsHighResMenuActive()) ? g_MenuMan.GetHighResMenuBitmap() : nullptr;
+	BITMAP* highResHud = (!g_MenuMan.GetIsInMenuScreen() && g_ActivityMan.IsInActivity()) ? g_FrameMan.GetHighResHUDBitmap() : nullptr;
 
 	rlDisableDepthTest();
 	rlDisableColorBlend();
-	//rlSetBlendMode(RL_BLEND_ALPHA);
+
+	BITMAP* highResGui = highResMenu ? highResMenu : highResHud;
+	if (highResGui) {
+		if (!m_HighResMenuTexture || m_HighResMenuTextureWidth != highResGui->w || m_HighResMenuTextureHeight != highResGui->h) {
+			if (m_HighResMenuTexture) {
+				GL_CHECK(glDeleteTextures(1, &m_HighResMenuTexture));
+			}
+			GL_CHECK(glGenTextures(1, &m_HighResMenuTexture));
+			GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_HighResMenuTexture));
+			GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, highResGui->w, highResGui->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+			m_HighResMenuTextureWidth = highResGui->w;
+			m_HighResMenuTextureHeight = highResGui->h;
+		}
+		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_HighResMenuTexture));
+		GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
+		GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, highResGui->w, highResGui->h, GL_RGBA, GL_UNSIGNED_BYTE, highResGui->line[0]));
+	}
 
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_BackBuffer32Texture));
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
 	GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h, GL_RGBA, GL_UNSIGNED_BYTE, g_FrameMan.GetBackBuffer32()->line[0]));
 
-	m_ScreenBlitShader->Begin();
-	rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
-	if (m_DrawPostProcessBuffer) {
-		Texture2D postBuffer = g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture();
-		DrawTextureRec(postBuffer, Rectangle(0.0f, 0.0f, postBuffer.width, -postBuffer.height), {0.0f, 0.0f}, {255, 255, 255, 255});
-	} else {
-		Texture2D empty(rlGetTextureIdDefault(), m_ResX, m_ResY, 1, 0);
-		//rlSetUniformSampler(m_ScreenBlitShader->GetTextureUniform(), 0);
-		DrawTextureRec(m_ScreenBuffer->GetColorTexture(), {0.0f, 0.0f, static_cast<float>(m_ResX), -static_cast<float>(m_ResY)}, {0, 0}, {255, 255, 255, 255});
+	if (!highResMenu) {
+		m_ScreenBuffer->Begin(g_ActivityMan.IsInActivity());
+
+		//rlSetBlendMode(RL_BLEND_ALPHA);
+
+		m_ScreenBlitShader->Begin();
+		m_ScreenBlitShader->SetInt("rteUseLowGui", 0);
+		rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
+		if (m_DrawPostProcessBuffer) {
+			const Texture2D& postBuffer = g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture();
+			DrawTexturePro(postBuffer,
+			               {0.0f, 0.0f, static_cast<float>(postBuffer.width), -static_cast<float>(postBuffer.height)},
+			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+		} else {
+			const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
+			DrawTexturePro(screenTexture,
+			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+		}
+		m_ScreenBlitShader->End();
+		m_ScreenBuffer->End();
 	}
-	m_ScreenBlitShader->End();
-	m_ScreenBuffer->End();
 
 	rlDisableColorBlend();
 	if (m_MultiDisplayWindows.empty()) {
@@ -814,16 +871,27 @@ void WindowMan::UploadFrame() {
 		rlMatrixMode(RL_MODELVIEW);
 		rlLoadIdentity();
 		GL_CHECK(glViewport(m_PrimaryWindowViewport->x, m_PrimaryWindowViewport->y, m_PrimaryWindowViewport->w, m_PrimaryWindowViewport->h));
-		const bool sharpUpscale = m_ScreenScalingFilter == ScreenScalingFilter::SharpBilinear;
-		if (sharpUpscale) {
-			m_ScreenUpscaleShader->Begin();
-			m_ScreenUpscaleShader->SetVector2f("rteTextureSize", glm::vec2(static_cast<float>(m_ResX), static_cast<float>(m_ResY)));
-			m_ScreenUpscaleShader->SetVector2f("rteOutputSize", glm::vec2(static_cast<float>(m_PrimaryWindowViewport->w), static_cast<float>(m_PrimaryWindowViewport->h)));
-		}
-		DrawTextureRec(m_ScreenBuffer->GetColorTexture(), {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(-m_ResY)}, {0.0f, 0.0f}, {255, 255, 255, 255});
-		rlDrawRenderBatchActive();
-		if (sharpUpscale) {
-			m_ScreenUpscaleShader->End();
+		const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
+		if (highResMenu || highResHud) {
+			m_ScreenBlitShader->Begin();
+			// With a high resolution menu the low resolution back buffer UI layer (title screen text, overlays, site markers) still has to be composited.
+			m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
+			if (highResMenu) {
+				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
+			}
+			rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);
+			DrawTexturePro(screenTexture,
+			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+			rlDrawRenderBatchActive();
+			m_ScreenBlitShader->End();
+		} else {
+			DrawTexturePro(screenTexture,
+			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+			rlDrawRenderBatchActive();
 		}
 	} else {
 		for (size_t i = 0; i < m_MultiDisplayWindows.size(); ++i) {
@@ -835,9 +903,28 @@ void WindowMan::UploadFrame() {
 
 			rlMatrixMode(RL_PROJECTION);
 			rlLoadIdentity();
-			rlOrtho(0, windowW, windowH, 0, -1.0, 1.0);
+			rlOrtho(0, m_ResX, m_ResY, 0, -1.0, 1.0);
 
-			DrawTexture(m_ScreenBuffer->GetColorTexture(), 0, 0, {255, 255, 255, 255});
+			const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
+			if (highResMenu || highResHud) {
+				m_ScreenBlitShader->Begin();
+				m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
+				if (highResMenu) {
+					rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
+				}
+				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);
+				DrawTexturePro(screenTexture,
+				               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+				               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+				               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+				rlDrawRenderBatchActive();
+				m_ScreenBlitShader->End();
+			} else {
+				DrawTexturePro(screenTexture,
+				               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+				               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+				               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
+			}
 			rlDrawRenderBatchActive();
 		}
 	}

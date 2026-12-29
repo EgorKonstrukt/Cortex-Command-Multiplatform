@@ -2,11 +2,11 @@
 
 #include "AtomGroup.h"
 #include "Leg.h"
+#include "CameraMan.h"
 #include "Controller.h"
 #include "Matrix.h"
 #include "AEmitter.h"
 #include "HDFirearm.h"
-#include "Controller.h"
 #include "SceneMan.h"
 #include "Scene.h"
 #include "SettingsMan.h"
@@ -811,9 +811,10 @@ void ACraft::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichSc
 			Vector exitRadius = RotateOffset(exit->GetBaseVelocity().GetPerpendicular().SetMagnitude(exit->GetRadius()));
 			Vector exitCorner = m_Pos - targetPos + RotateOffset(exit->GetOffset()) + exitRadius;
 			Vector arrowVec = RotateOffset(exit->GetBaseVelocity().SetMagnitude(exit->GetRange()));
-			g_FrameMan.DrawLine(pTargetBitmap, exitCorner, exitCorner + arrowVec, 120, 120, EXITLINESPACING, m_ExitLinePhase);
+			Vector exitScreenSize(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h));
+			g_FrameMan.DrawLine(pTargetBitmap, g_CameraMan.ApplyZoomToScreenPos(exitCorner, exitScreenSize, whichScreen), g_CameraMan.ApplyZoomToScreenPos(exitCorner + arrowVec, exitScreenSize, whichScreen), 120, 120, EXITLINESPACING, m_ExitLinePhase);
 			exitCorner -= exitRadius * 2;
-			g_FrameMan.DrawLine(pTargetBitmap, exitCorner, exitCorner + arrowVec, 120, 120, EXITLINESPACING, m_ExitLinePhase);
+			g_FrameMan.DrawLine(pTargetBitmap, g_CameraMan.ApplyZoomToScreenPos(exitCorner, exitScreenSize, whichScreen), g_CameraMan.ApplyZoomToScreenPos(exitCorner + arrowVec, exitScreenSize, whichScreen), 120, 120, EXITLINESPACING, m_ExitLinePhase);
 		}
 	}
 }

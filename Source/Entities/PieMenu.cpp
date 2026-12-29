@@ -1,5 +1,6 @@
 #include "PieMenu.h"
 
+#include "CameraMan.h"
 #include "FrameMan.h"
 #include "UInputMan.h"
 #include "PresetMan.h"
@@ -643,10 +644,14 @@ void PieMenu::Update() {
 	}
 }
 
-void PieMenu::Draw(BITMAP* targetBitmap, const Vector& targetPos) const {
+void PieMenu::Draw(BITMAP* targetBitmap, const Vector& targetPos, int whichScreen) const {
 	rlZDepth(c_GuiDepth);
 	Vector drawPos;
 	CalculateDrawPosition(targetBitmap, targetPos, drawPos);
+
+	// The background is drawn through the GPU projection and already follows the camera zoom in logical coordinates.
+	// The CPU-drawn icons and cursor below need the zoomed screen position instead, so they stay centered on the menu.
+	Vector screenDrawPos = g_CameraMan.ApplyZoomToScreenPos(drawPos, Vector(static_cast<float>(targetBitmap->w), static_cast<float>(targetBitmap->h)), whichScreen);
 
 	rlZDepth(c_GuiDepth);
 	if (m_EnabledState != EnabledState::Disabled) {
@@ -662,14 +667,14 @@ void PieMenu::Draw(BITMAP* targetBitmap, const Vector& targetPos) const {
 	rlZDepth(c_DefaultDrawDepth);
 
 	if (m_EnabledState == EnabledState::Enabled) {
-		DrawPieIcons(targetBitmap, drawPos);
+		DrawPieIcons(targetBitmap, screenDrawPos);
 		if (m_CursorInVisiblePosition) {
-			DrawPieCursorAndPieSliceDescriptions(targetBitmap, drawPos);
+			DrawPieCursorAndPieSliceDescriptions(targetBitmap, screenDrawPos);
 		}
 	}
 
 	if (m_ActiveSubPieMenu) {
-		m_ActiveSubPieMenu->Draw(targetBitmap, targetPos);
+		m_ActiveSubPieMenu->Draw(targetBitmap, targetPos, whichScreen);
 	}
 	rlZDepth(c_DefaultDrawDepth);
 }

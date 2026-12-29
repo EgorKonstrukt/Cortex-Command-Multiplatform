@@ -253,7 +253,11 @@ void ACRocket::PreControllerUpdate() {
 	if ((m_Status == STABLE || m_Status == UNSTABLE) && !m_Controller.IsDisabled()) {
 		if (m_pMThruster) {
 			if (m_MaxGimbalAngle != 0) {
-				m_pMThruster->SetInheritedRotAngleOffset(std::sin(m_Rotation.GetRadAngle()) * m_MaxGimbalAngle - c_HalfPI);
+				// PD controlled thrust vectoring: proportional to tilt plus angular velocity damping, clamped to the gimbal range.
+				// The old sin(angle) based deflection gave almost no correction at small angles and had no damping, so rockets
+				// oscillated or failed to recover from a spin.
+				const float gimbalDeflection = std::clamp(1.0F * m_Rotation.GetRadAngle() + 0.25F * m_AngularVel, -m_MaxGimbalAngle, m_MaxGimbalAngle);
+				m_pMThruster->SetInheritedRotAngleOffset(gimbalDeflection - c_HalfPI);
 			}
 
 			if (m_Controller.IsState(MOVE_UP) || m_Controller.IsState(AIM_UP)) {

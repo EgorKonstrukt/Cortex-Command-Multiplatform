@@ -11,7 +11,8 @@ namespace RTE {
 #pragma region Creation
 		/// Constructor method used to instantiate an AllegroScreen object in system memory and make it ready for use.
 		/// @param backBuffer A bitmap that represents the back buffer. Ownership is NOT transferred!
-		explicit AllegroScreen(BITMAP* backBuffer);
+		/// @param scale Render scale applied to this screen. 1.0 means the screen is rendered at its logical resolution.
+		explicit AllegroScreen(BITMAP* backBuffer, float scale = 1.0F);
 
 		/// Creates a bitmap from a file.
 		/// @param fileName File name to create bitmap from.
@@ -37,6 +38,10 @@ namespace RTE {
 		/// Gets the bitmap representing the screen.
 		/// @return Pointer to the bitmap representing the screen. Ownership is NOT transferred!
 		GUIBitmap* GetBitmap() const override { return m_BackBufferBitmap.get(); }
+
+		/// Gets the render scale applied to this screen.
+		/// @return The render scale.
+		float GetScale() const override { return m_Scale; }
 #pragma endregion
 
 #pragma region Drawing
@@ -64,6 +69,7 @@ namespace RTE {
 #pragma endregion
 
 	private:
+		float m_Scale; //!< Render scale applied to this screen.
 		std::unique_ptr<AllegroBitmap> m_BackBufferBitmap; //!< The AllegroBitmap that makes this AllegroScreen.
 
 		// Disallow the use of some implicit methods.

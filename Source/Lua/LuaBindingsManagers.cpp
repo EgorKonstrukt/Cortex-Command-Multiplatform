@@ -384,7 +384,13 @@ LuaBindingRegisterFunctionDefinitionForType(ManagerLuaBindings, CameraMan) {
 	    .addFunction("CheckOffset", &CameraMan::CheckOffset)
 	    .addFunction("SetScroll", &CameraMan::SetScroll)
 	    .addFunction("AddScreenShake", (void(CameraMan::*)(float, int)) & CameraMan::AddScreenShake)
-	    .addFunction("AddScreenShake", (void(CameraMan::*)(float, const Vector&)) & CameraMan::AddScreenShake);
+	    .addFunction("AddScreenShake", (void(CameraMan::*)(float, const Vector&)) & CameraMan::AddScreenShake)
+	    .addFunction("GetZoom", &CameraMan::GetZoom)
+	    .addFunction("SetZoom", &CameraMan::SetZoom)
+	    .addFunction("GetTargetZoom", &CameraMan::GetTargetZoom)
+	    .addFunction("SetTargetZoom", &CameraMan::SetTargetZoom)
+	    .addFunction("AddZoomWheel", &CameraMan::AddZoomWheel)
+	    .addFunction("ResetZoom", &CameraMan::ResetZoom);
 }
 
 LuaBindingRegisterFunctionDefinitionForType(ManagerLuaBindings, SettingsMan) {
@@ -394,7 +400,10 @@ LuaBindingRegisterFunctionDefinitionForType(ManagerLuaBindings, SettingsMan) {
 	    .addProperty("RecommendedMOIDCount", &SettingsMan::RecommendedMOIDCount)
 	    .addProperty("AIUpdateInterval", &SettingsMan::GetAIUpdateInterval, &SettingsMan::SetAIUpdateInterval)
 	    .addProperty("ShowEnemyHUD", &SettingsMan::ShowEnemyHUD)
-	    .addProperty("AutomaticGoldDeposit", &SettingsMan::GetAutomaticGoldDeposit);
+	    .addProperty("AutomaticGoldDeposit", &SettingsMan::GetAutomaticGoldDeposit)
+	    .addProperty("PathfindingDebug", &SettingsMan::IsPathfindingDebugEnabled, &SettingsMan::SetPathfindingDebugEnabled)
+	    .addProperty("AIDebug", &SettingsMan::IsAIDebugEnabled, &SettingsMan::SetAIDebugEnabled)
+	    .addProperty("PerformanceDebug", &SettingsMan::IsPerformanceDebugEnabled, &SettingsMan::SetPerformanceDebugEnabled);
 }
 
 LuaBindingRegisterFunctionDefinitionForType(ManagerLuaBindings, TimerMan) {

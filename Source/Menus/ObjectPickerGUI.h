@@ -142,6 +142,7 @@ namespace RTE {
 		static BITMAP* s_Cursor; //!< The cursor image shared by all pickers.
 
 		std::unique_ptr<AllegroScreen> m_GUIScreen; //!< The GUIScreen interface that will be used by this ObjectPickerGUI's GUIControlManager.
+		bool m_UsesHighResHud; //!< Whether the GUI Screen renders into the high resolution HUD overlay instead of the low resolution back buffer.
 		std::unique_ptr<GUIInputWrapper> m_GUIInput; //!< The GUIInput interface that will be used by this ObjectPickerGUI's GUIControlManager.
 		std::unique_ptr<GUIControlManager> m_GUIControlManager; //!< The control manager which holds all the controls.
 		GUICollectionBox* m_ParentBox; //!< Collection box of the picker GUI.
