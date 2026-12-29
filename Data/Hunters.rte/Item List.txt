@@ -1,0 +1,39 @@
+///////
+//Crafts
+
+Eagle
+
+///////
+//Actors
+
+Masked Man
+Black Guard
+Scout Drone
+Watcher
+
+///////
+//Weapons
+
+Wasp
+Light Crossbow
+Predator
+Phantom
+Ricochet Gun
+Hawk
+Shockwave
+Backstab
+Frag Launcher
+Heavy Crossbow
+
+///////
+//Tools
+
+Sonar
+Drill
+
+///////
+//Bombs
+
+Layer Grenade
+Portable Turret
+Drill Bomb

@@ -1,0 +1,2 @@
+AudioMan:PlayMusic("Something.rte/music.mp3",-1,AudioMan.MusicVolume);
+in lua

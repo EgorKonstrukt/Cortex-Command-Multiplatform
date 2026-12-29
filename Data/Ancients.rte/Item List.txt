@@ -1,0 +1,34 @@
+///////
+//Crafts
+
+Pyramid
+
+///////
+//Actors
+
+Mummy
+Stone Guardian
+
+///////
+//Weapons
+
+Light Wand
+Wrath Gauntlet
+Wrath Gauntlet (Off-Hand)
+Nova Mace
+Moon Staff
+Thunder Spear
+Sun Spear
+Star Scepter
+Quasar Scepter
+
+///////
+//Tools
+
+Earth Mace
+
+///////
+//Bombs
+
+Storm Grenade
+Force Field

@@ -1,0 +1,36 @@
+///////
+//Crafts
+
+Cocoon
+
+///////
+//Actors
+
+Biotroop
+Infector
+Acid Trap
+Mastermind
+
+///////
+//Weapons
+
+Ac01 Sprayer
+Cp01 Machinegun
+Cp02 Launcher
+Gs01 Blower
+Ac02 Burst
+Gs02 Sniper
+Cp03 Autocannon
+Ms01 Rainfall
+
+///////
+//Tools
+
+Tl01 Thruster
+Tl02 Digger
+
+///////
+//Bombs
+
+Ex01 Melter
+Ex02 Toxic
