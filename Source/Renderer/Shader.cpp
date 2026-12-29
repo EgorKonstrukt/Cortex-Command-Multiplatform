@@ -180,16 +180,20 @@ bool Shader::CompileShader(GLuint shaderID, const std::string& filename, std::st
 		const std::string desktopVersion = "#version 330 core";
 		const size_t versionPosition = dataString.find(desktopVersion);
 		if (versionPosition != std::string::npos) {
-			dataString.replace(versionPosition, desktopVersion.size(), "#version 300 es");
-		}
-		if (isFragment) {
-			const size_t versionLineStart = dataString.find("#version");
-			if (versionLineStart != std::string::npos) {
-				const size_t versionLineEnd = dataString.find('\n', versionLineStart);
-				if (versionLineEnd != std::string::npos) {
-					dataString.insert(versionLineEnd + 1, "precision highp float;\nprecision highp int;\n");
-				}
+			size_t lineStart = versionPosition;
+			while (lineStart > 0 && dataString[lineStart - 1] != '\n') {
+				--lineStart;
 			}
+			size_t lineEnd = dataString.find('\n', versionPosition);
+			if (lineEnd == std::string::npos) {
+				lineEnd = dataString.size();
+			}
+			// GLSL ES requires #version on the very first line, so drop leading comments/whitespace and hoist the version line.
+			std::string header = "#version 300 es\n";
+			if (isFragment) {
+				header += "precision highp float;\nprecision highp int;\n";
+			}
+			dataString = header + dataString.substr(lineEnd == dataString.size() ? lineEnd : lineEnd + 1);
 		}
 	}
 #endif
@@ -225,6 +229,16 @@ bool Shader::Link(GLuint vtxShader, GLuint fragShader) {
 	GL_CHECK(glDeleteShader(vtxShader));
 	GL_CHECK(glDeleteShader(fragShader));
 
+	GLint linkStatus = GL_FALSE;
+	GL_CHECK(glGetProgramiv(m_ProgramID, GL_LINK_STATUS, &linkStatus));
+	if (linkStatus != GL_TRUE) {
+		GLint infoLength = 0;
+		GL_CHECK(glGetProgramiv(m_ProgramID, GL_INFO_LOG_LENGTH, &infoLength));
+		std::string info(std::max(1, infoLength), '\0');
+		GL_CHECK(glGetProgramInfoLog(m_ProgramID, infoLength, &infoLength, info.data()));
+		g_ConsoleMan.PrintString("ERROR: Failed to link shader program: " + info);
+		return false;
+	}
 	return true;
 }
 

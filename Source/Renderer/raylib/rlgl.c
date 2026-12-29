@@ -2526,15 +2526,30 @@ unsigned int rlLoadTexture(const void* data, int width, int height, int format, 
 
 #if defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 			if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) {
+#if defined(__ANDROID__)
+				// GLES 3 only allows setting the swizzle channels individually (GL_TEXTURE_SWIZZLE_RGBA is invalid here).
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#else
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ONE};
 				glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
+#endif
 			} else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) {
+#if defined(__ANDROID__)
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_GREEN);
+#else
 #if defined(GRAPHICS_API_OPENGL_21)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ALPHA};
-#elif defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
+#elif defined(GRAPHICS_API_OPENGL_33)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
 #endif
 				glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
+#endif
 			}
 #endif
 		}
@@ -2703,15 +2718,29 @@ unsigned int rlLoadTextureCubemap(const void* data, int size, int format, int mi
 
 #if defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 			if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) {
+#if defined(__ANDROID__)
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_R, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_G, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_B, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+#else
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ONE};
 				glTexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
+#endif
 			} else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) {
+#if defined(__ANDROID__)
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_R, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_G, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_B, GL_RED);
+				glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_A, GL_GREEN);
+#else
 #if defined(GRAPHICS_API_OPENGL_21)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ALPHA};
-#elif defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
+#elif defined(GRAPHICS_API_OPENGL_33)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
 #endif
 				glTexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
+#endif
 			}
 #endif
 			if (face == 5) {
@@ -4513,6 +4542,14 @@ static void rlLoadShaderDefault(void) {
 		RLGL.State.defaultShaderLocs[RL_SHADER_LOC_MATRIX_MVP] = glGetUniformLocation(RLGL.State.defaultShaderId, RL_DEFAULT_SHADER_UNIFORM_NAME_MVP);
 		RLGL.State.defaultShaderLocs[RL_SHADER_LOC_COLOR_DIFFUSE] = glGetUniformLocation(RLGL.State.defaultShaderId, RL_DEFAULT_SHADER_UNIFORM_NAME_COLOR);
 		RLGL.State.defaultShaderLocs[RL_SHADER_LOC_MAP_DIFFUSE] = glGetUniformLocation(RLGL.State.defaultShaderId, RL_DEFAULT_SHADER_SAMPLER2D_NAME_TEXTURE0);
+#if defined(GRAPHICS_API_OPENGL_ES3)
+		// GLSL ES has no uniform initializers (desktop shader initializes colDiffuse to 1.0); the game never sets it explicitly, so do it once here.
+		if (RLGL.State.defaultShaderLocs[RL_SHADER_LOC_COLOR_DIFFUSE] != -1) {
+			glUseProgram(RLGL.State.defaultShaderId);
+			glUniform4f(RLGL.State.defaultShaderLocs[RL_SHADER_LOC_COLOR_DIFFUSE], 1.0f, 1.0f, 1.0f, 1.0f);
+			glUseProgram(0);
+		}
+#endif
 	} else
 		TRACELOG(RL_LOG_WARNING, "SHADER: [ID %i] Failed to load default shader", RLGL.State.defaultShaderId);
 }

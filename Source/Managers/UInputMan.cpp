@@ -546,6 +546,9 @@ void UInputMan::ForceMouseWithinBox(int x, int y, int width, int height, int whi
 
 void UInputMan::ForceMouseWithinPlayerScreen(bool force, int whichPlayer) {
 	float resMultiplier = g_WindowMan.GetResMultiplier();
+	const Vector viewportOrigin = g_WindowMan.GameToWindowPosition(Vector(0, 0));
+	const int originX = viewportOrigin.GetFloorIntX();
+	const int originY = viewportOrigin.GetFloorIntY();
 
 	if (force && (whichPlayer >= Players::PlayerOne && whichPlayer < Players::MaxPlayerCount)) {
 		int screenWidth = g_FrameMan.GetPlayerFrameBufferWidth(whichPlayer) * resMultiplier;
@@ -553,20 +556,20 @@ void UInputMan::ForceMouseWithinPlayerScreen(bool force, int whichPlayer) {
 
 		switch (g_ActivityMan.GetActivity()->ScreenOfPlayer(whichPlayer)) {
 			case 0:
-				m_PlayerScreenMouseBounds = {0, 0, screenWidth, screenHeight};
+				m_PlayerScreenMouseBounds = {originX, originY, screenWidth, screenHeight};
 				break;
 			case 1:
 				if (g_FrameMan.GetVSplit()) {
-					m_PlayerScreenMouseBounds = {screenWidth, 0, screenWidth, screenHeight};
+					m_PlayerScreenMouseBounds = {originX + screenWidth, originY, screenWidth, screenHeight};
 				} else {
-					m_PlayerScreenMouseBounds = {0, screenHeight, screenWidth, screenHeight};
+					m_PlayerScreenMouseBounds = {originX, originY + screenHeight, screenWidth, screenHeight};
 				}
 				break;
 			case 2:
-				m_PlayerScreenMouseBounds = {0, screenHeight, screenWidth, screenHeight};
+				m_PlayerScreenMouseBounds = {originX, originY + screenHeight, screenWidth, screenHeight};
 				break;
 			case 3:
-				m_PlayerScreenMouseBounds = {screenWidth, screenHeight, screenWidth, screenHeight};
+				m_PlayerScreenMouseBounds = {originX + screenWidth, originY + screenHeight, screenWidth, screenHeight};
 				break;
 			default:
 				force = false;
@@ -583,7 +586,7 @@ void UInputMan::ForceMouseWithinPlayerScreen(bool force, int whichPlayer) {
 		}
 	} else {
 		// Set the mouse bounds to the whole window so ForceMouseWithinBox is not stuck being relative to some player screen, because it can still bind the mouse even if this doesn't.
-		m_PlayerScreenMouseBounds = {0, 0, static_cast<int>(g_WindowMan.GetResX() * resMultiplier), static_cast<int>(g_WindowMan.GetResY() * resMultiplier)};
+		m_PlayerScreenMouseBounds = {originX, originY, static_cast<int>(g_WindowMan.GetResX() * resMultiplier), static_cast<int>(g_WindowMan.GetResY() * resMultiplier)};
 		SDL_SetWindowMouseRect(g_WindowMan.GetWindow(), nullptr);
 	}
 }
@@ -1241,8 +1244,9 @@ void UInputMan::UpdateMouseInput() {
 
 	// Enable the mouse cursor positioning again after having been disabled. Only do this when the mouse is within the drawing area so it
 	// won't cause the whole window to move if the user clicks the title bar and unintentionally drags it due to programmatic positioning.
-	int mousePosX = m_MouseStates.at(0).position.m_X / g_WindowMan.GetResMultiplier();
-	int mousePosY = m_MouseStates.at(0).position.m_Y / g_WindowMan.GetResMultiplier();
+	const Vector mousePos = g_WindowMan.WindowToGamePosition(m_MouseStates.at(0).position);
+	const int mousePosX = static_cast<int>(mousePos.m_X);
+	const int mousePosY = static_cast<int>(mousePos.m_Y);
 	if (m_DisableMouseMoving && m_PrepareToEnableMouseMoving && (mousePosX >= 0 && mousePosX < g_WindowMan.GetResX() && mousePosY >= 0 && mousePosY < g_WindowMan.GetResY())) {
 		m_DisableMouseMoving = m_PrepareToEnableMouseMoving = false;
 	}

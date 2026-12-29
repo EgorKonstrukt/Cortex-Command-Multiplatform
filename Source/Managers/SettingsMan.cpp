@@ -53,7 +53,11 @@ void SettingsMan::Clear() {
 	m_NumberOfLuaStatesOverride = -1;
 	m_ForceImmediatePathingRequestCompletion = false;
 
+#ifdef __ANDROID__
+	m_SkipIntro = true; // The 90 second cinematic intro is skipped by default on mobile; can be re-enabled in settings.
+#else
 	m_SkipIntro = false;
+#endif
 	m_ShowToolTips = true;
 	m_DisableLoadingScreenProgressReport = true;
 	m_LoadingScreenProgressReportPrecision = 100;

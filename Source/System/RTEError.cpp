@@ -21,7 +21,7 @@
 
 #ifdef _MSC_VER
 #include <intrin.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
 #include <cpuid.h>
 #endif
 
@@ -87,7 +87,8 @@ bool RTEError::s_DisableCrashDialogs = false;
 std::string RTEError::s_LastIgnoredAssertDescription = "";
 std::source_location RTEError::s_LastIgnoredAssertLocation = {};
 
-#if (defined(__linux__) || (defined(__APPLE__) && defined(__MACH__)))
+#if (defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))) && !defined(__ANDROID__)
+// backward's signal handler recurses forever with Android's ART sigchain handler, so keep native crash handling on Android off.
 backward::SignalHandling sh;
 #endif
 #ifdef _WIN32
@@ -521,7 +522,7 @@ void RTEError::DumpHardwareInfo() {
 	                     "GL Renderer: " + glRenderer + "\n" +
 	                     "Available Extensions: \n" + glExtentions + "\n";
 
-#if defined(_MSC_VER) || defined(__linux__)
+#if defined(_MSC_VER) || (defined(__linux__) && (defined(__x86_64__) || defined(__i386__)))
 	int vendorRegs[4] = {0};
 #ifdef _MSC_VER
 	__cpuid(vendorRegs, 0);
@@ -629,6 +630,10 @@ void RTEError::DumpHardwareInfo() {
 }
 
 bool RTEError::DumpAbortScreen() {
+#ifdef __ANDROID__
+	// OpenGL ES has no front-buffer readback; skip abort screenshots on Android.
+	return false;
+#endif
 	int success = -1;
 	if (glReadPixels != nullptr) {
 		int w, h;

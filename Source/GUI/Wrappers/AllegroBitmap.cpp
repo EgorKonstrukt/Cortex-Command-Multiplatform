@@ -32,19 +32,20 @@ namespace {
 
 		if (sourceDepth == 8 && targetDepth == 32) {
 			// Paletted skin and icon images are by far the most common case, use a lookup table for speed.
-			unsigned long colorTable[256];
+			// 32bpp bitmaps store 4 bytes per pixel on every platform, so never use unsigned long (8 bytes on LP64/Android).
+			uint32_t colorTable[256];
 			for (int index = 0; index < 256; index++) {
 				if (static_cast<unsigned long>(index) == sourceMask) {
-					colorTable[index] = targetMask;
+					colorTable[index] = static_cast<uint32_t>(targetMask);
 				} else {
 					RGB color;
 					get_color(index, &color);
-					colorTable[index] = makecol_depth(targetDepth, color.r, color.g, color.b);
+					colorTable[index] = static_cast<uint32_t>(makecol_depth(targetDepth, color.r, color.g, color.b));
 				}
 			}
 			for (int y = 0; y < source->h; y++) {
 				const unsigned char* sourceLine = source->line[y];
-				unsigned long* targetLine = reinterpret_cast<unsigned long*>(converted->line[y]);
+				uint32_t* targetLine = reinterpret_cast<uint32_t*>(converted->line[y]);
 				for (int x = 0; x < source->w; x++) {
 					targetLine[x] = colorTable[sourceLine[x]];
 				}

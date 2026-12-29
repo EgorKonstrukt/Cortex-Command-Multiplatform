@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Singleton.h"
+#include "Vector.h"
 #include "glm/fwd.hpp"
 #include "GLHeader.h"
 
@@ -163,6 +164,12 @@ namespace RTE {
 		std::shared_ptr<RenderTarget> GetScreenBuffer() const { return m_ScreenBuffer; }
 
 		void RefocusWindow() const;
+
+		/// Converts a window pixel position (SDL coordinates, top-left origin) to logical game coordinates, accounting for the letterboxed viewport.
+		Vector WindowToGamePosition(const Vector& windowPosition) const;
+
+		/// Converts logical game coordinates to a window pixel position (SDL coordinates, top-left origin), accounting for the letterboxed viewport.
+		Vector GameToWindowPosition(const Vector& gamePosition) const;
 #pragma endregion
 
 #pragma region Resolution Change Handling
@@ -232,6 +239,9 @@ namespace RTE {
 		int m_HighResMenuTextureHeight; //!< Height of the high resolution menu texture.
 		
 		std::shared_ptr<RenderTarget> m_ScreenBuffer{};
+		std::shared_ptr<RenderTarget> m_CompositeBuffer{}; //!< Final composited frame (world/menu + low-res GUI overlay); separate target avoids sampling the render target being written.
+		int m_ViewportLeftOffset; //!< Left letterbox offset of the game viewport in window pixels.
+		int m_ViewportTopOffset; //!< Top letterbox offset of the game viewport in window pixels.
 		std::unique_ptr<SDL_Rect> m_PrimaryWindowViewport; //!< Viewport for the main window.
 
 		std::vector<std::shared_ptr<SDL_Window>> m_MultiDisplayWindows; //!< Additional windows for multi-display fullscreen.

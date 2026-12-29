@@ -84,6 +84,8 @@ void WindowMan::Clear() {
 	m_RenderResX = c_DefaultResX;
 	m_RenderResY = c_DefaultResY;
 	m_RenderScale = 1.0F;
+	m_ViewportLeftOffset = 0;
+	m_ViewportTopOffset = 0;
 }
 
 void WindowMan::ClearMultiDisplayData() {
@@ -138,6 +140,10 @@ void WindowMan::Initialize() {
 	MapDisplays(false);
 
 	ValidateResolution(m_ResX, m_ResY, m_ResMultiplier);
+#ifdef __ANDROID__
+	// Android apps are always fullscreen; SDL toggles the immersive sticky system UI mode for fullscreen windows.
+	m_Fullscreen = true;
+#endif
 
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 #ifdef __ANDROID__
@@ -235,7 +241,11 @@ void WindowMan::CreatePrimaryWindow() {
 	}
 
 	SDL_SetWindowMinimumSize(m_PrimaryWindow.get(), c_MinResX, c_MinResY);
+#ifdef __ANDROID__
+	SDL_SetWindowFullscreen(m_PrimaryWindow.get(), true);
+#else
 	SDL_GL_SwapWindow(m_PrimaryWindow.get());
+#endif
 	SDL_SetCursor(NULL);
 
 	// Maximising a minimised window would bring it back up.
@@ -243,7 +253,7 @@ void WindowMan::CreatePrimaryWindow() {
 		SDL_MaximizeWindow(m_PrimaryWindow.get());
 	}
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 	SDL_Surface* iconSurface = IMG_ReadXPMFromArray(ccicon);
 	if (iconSurface) {
 		SDL_SetWindowIcon(m_PrimaryWindow.get(), iconSurface);
@@ -297,6 +307,8 @@ void WindowMan::CreateBackBufferTexture() {
 	}
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
 	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
+	m_CompositeBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
+	                                                  32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
 
 	// The screen buffer is displayed at 1:1 (or gently downscaled), so bilinear is the right filter here.
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
@@ -408,6 +420,10 @@ void WindowMan::MapDisplays(bool updatePrimaryDisplayInfo) {
 
 	SDL_DisplayID* displays = SDL_GetDisplays(&m_NumDisplays);
 
+#ifdef __ANDROID__
+	// Android apps always own the single activity surface; multi-display window arrangements do not apply.
+	m_UseMultiDisplays = false;
+#endif
 	if (!m_UseMultiDisplays || m_NumDisplays == 1) {
 		setSingleDisplayMode();
 		return;
@@ -516,6 +532,19 @@ void WindowMan::SetViewportLetterboxed() {
 	int offsetX = (windowW / 2) - (width / 2);
 	int offsetY = (windowH / 2) - (height / 2);
 	m_PrimaryWindowViewport = std::make_unique<SDL_Rect>(offsetX, windowH - offsetY - height, width, height);
+	m_ViewportLeftOffset = offsetX;
+	m_ViewportTopOffset = offsetY;
+}
+
+Vector WindowMan::WindowToGamePosition(const Vector& windowPosition) const {
+	const float multiplier = std::max(0.001F, m_ResMultiplier);
+	return Vector((windowPosition.GetX() - static_cast<float>(m_ViewportLeftOffset)) / multiplier,
+	              (windowPosition.GetY() - static_cast<float>(m_ViewportTopOffset)) / multiplier);
+}
+
+Vector WindowMan::GameToWindowPosition(const Vector& gamePosition) const {
+	return Vector(gamePosition.GetX() * m_ResMultiplier + static_cast<float>(m_ViewportLeftOffset),
+	              gamePosition.GetY() * m_ResMultiplier + static_cast<float>(m_ViewportTopOffset));
 }
 
 void WindowMan::AttemptToRevertToPreviousResolution(bool revertToDefaults) {
@@ -555,6 +584,21 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 	if (m_ResX == newResX && m_ResY == newResY && glm::epsilonEqual(m_ResMultiplier, newResMultiplier, glm::epsilon<float>()) && m_Fullscreen == fullscreen) {
 		return;
 	}
+
+#ifdef __ANDROID__
+	// The Android surface size is controlled by the system; only the logical game resolution and render buffers change.
+	ValidateResolution(newResX, newResY, newResMultiplier);
+	m_ResX = newResX;
+	m_ResY = newResY;
+	m_Fullscreen = true;
+	m_ResolutionChanged = true;
+	SetViewportLetterboxed();
+	CreateBackBufferTexture();
+	g_FrameMan.CreateBackBuffers();
+	g_PostProcessMan.CreateGLBackBuffers();
+	g_SettingsMan.UpdateSettingsFile();
+	return;
+#endif
 
 	bool onlyResMultiplierChange = (m_ResX == newResX) && (m_ResY == newResY);
 
@@ -618,6 +662,11 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 }
 
 void WindowMan::ToggleFullscreen() {
+#ifdef __ANDROID__
+	// Android windows are always fullscreen.
+	SetViewportLetterboxed();
+	return;
+#endif
 	bool fullscreen = !m_Fullscreen;
 
 	MapDisplays();
@@ -848,29 +897,22 @@ void WindowMan::UploadFrame() {
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
 	GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h, GL_RGBA, GL_UNSIGNED_BYTE, g_FrameMan.GetBackBuffer32()->line[0]));
 
-	if (!highResMenu) {
-		m_ScreenBuffer->Begin(g_ActivityMan.IsInActivity());
 
-		//rlSetBlendMode(RL_BLEND_ALPHA);
+	if (!highResMenu) {
+		// Composite the base frame (post-processed world, or the menu rendered into the screen buffer) with the low-res GUI overlay
+		// into a separate target, so the source texture is never also the active render target (undefined on strict GLES drivers).
+		const Texture2D& baseTexture = m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture();
+		m_CompositeBuffer->Begin();
 
 		m_ScreenBlitShader->Begin();
 		m_ScreenBlitShader->SetInt("rteUseLowGui", 0);
 		rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
-		if (m_DrawPostProcessBuffer) {
-			const Texture2D& postBuffer = g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture();
-			DrawTexturePro(postBuffer,
-			               {0.0f, 0.0f, static_cast<float>(postBuffer.width), -static_cast<float>(postBuffer.height)},
-			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
-			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
-		} else {
-			const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
-			DrawTexturePro(screenTexture,
-			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
-			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
-			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
-		}
+		DrawTexturePro(baseTexture,
+		               {0.0f, 0.0f, static_cast<float>(baseTexture.width), -static_cast<float>(baseTexture.height)},
+		               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
+		               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
 		m_ScreenBlitShader->End();
-		m_ScreenBuffer->End();
+		m_CompositeBuffer->End();
 	}
 
 	rlDisableColorBlend();
@@ -881,7 +923,7 @@ void WindowMan::UploadFrame() {
 		rlMatrixMode(RL_MODELVIEW);
 		rlLoadIdentity();
 		GL_CHECK(glViewport(m_PrimaryWindowViewport->x, m_PrimaryWindowViewport->y, m_PrimaryWindowViewport->w, m_PrimaryWindowViewport->h));
-		const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
+		const Texture2D& screenTexture = highResMenu ? m_ScreenBuffer->GetColorTexture() : m_CompositeBuffer->GetColorTexture();
 		if (highResMenu || highResHud) {
 			m_ScreenBlitShader->Begin();
 			// With a high resolution menu the low resolution back buffer UI layer (title screen text, overlays, site markers) still has to be composited.
@@ -915,7 +957,7 @@ void WindowMan::UploadFrame() {
 			rlLoadIdentity();
 			rlOrtho(0, m_ResX, m_ResY, 0, -1.0, 1.0);
 
-			const Texture2D& screenTexture = m_ScreenBuffer->GetColorTexture();
+			const Texture2D& screenTexture = highResMenu ? m_ScreenBuffer->GetColorTexture() : m_CompositeBuffer->GetColorTexture();
 			if (highResMenu || highResHud) {
 				m_ScreenBlitShader->Begin();
 				m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);

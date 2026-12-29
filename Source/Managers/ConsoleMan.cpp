@@ -1,4 +1,7 @@
 #include "ConsoleMan.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include "LuaMan.h"
 #include "UInputMan.h"
@@ -213,6 +216,9 @@ void ConsoleMan::PrintString(const std::string& stringToPrint) {
 	if (System::IsLoggingToCLI()) {
 		System::PrintToCLI(stringToPrint);
 	}
+#ifdef __ANDROID__
+	__android_log_print(ANDROID_LOG_INFO, "CortexCommand", "%s", stringToPrint.c_str());
+#endif
 }
 
 void ConsoleMan::ShowShortcuts() {

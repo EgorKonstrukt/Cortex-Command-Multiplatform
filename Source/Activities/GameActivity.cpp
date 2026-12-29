@@ -1692,7 +1692,7 @@ void GameActivity::Update() {
 				Vector anchorScreen(screenWidth * 0.5F, screenHeight * 0.5F);
 				// Zoom around the mouse cursor when it is free to move on this player's screen; while the mouse is trapped for relative aiming this is the screen center.
 				if (!g_UInputMan.IsMouseTrapped() && g_WindowMan.GetResMultiplier() > 0.0F) {
-					Vector mouseScreen = g_UInputMan.GetAbsoluteMousePosition(player) / g_WindowMan.GetResMultiplier();
+					Vector mouseScreen = g_WindowMan.WindowToGamePosition(g_UInputMan.GetAbsoluteMousePosition(player));
 					Vector screenOffset;
 					if (g_FrameMan.GetScreenCount() > 1) {
 						// Same layout as the actual split-screen placement on the frame.
