@@ -113,6 +113,9 @@ User[dD]ata/
 !external/lib/android/**/*.a
 !android/gradlew.bat
 
+# Build scripts are tracked even though their names start with "build"
+!scripts/build-android.ps1
+
 # Android Gradle local state
 android/local.properties
 android/.gradle/
