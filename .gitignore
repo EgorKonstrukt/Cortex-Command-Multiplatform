@@ -112,6 +112,8 @@ User[dD]ata/
 !external/lib/android/**/*.so
 !external/lib/android/**/*.a
 !android/gradlew.bat
+!android/build.gradle.kts
+!android/app/build.gradle.kts
 
 # Build scripts are tracked even though their names start with "build"
 !scripts/build-android.ps1
