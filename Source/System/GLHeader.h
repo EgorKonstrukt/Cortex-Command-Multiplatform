@@ -6,6 +6,6 @@
 #include "glad/gles2.h"
 #define GLAD_LOAD_GL_FUNCTIONS gladLoadGLES2
 #else
-#include "GLHeader.h"
+#include "glad/gl.h"
 #define GLAD_LOAD_GL_FUNCTIONS gladLoadGL
 #endif
