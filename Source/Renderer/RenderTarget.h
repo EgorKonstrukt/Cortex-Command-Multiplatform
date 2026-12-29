@@ -2,7 +2,7 @@
 #include <unordered_map>
 #include <string>
 #include "Rectangles.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "raylib/raylib.h"
 namespace RTE {
 	class Shader;

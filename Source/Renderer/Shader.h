@@ -2,7 +2,7 @@
 
 #include "Entity.h"
 #include "glm/fwd.hpp"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "raylib/raylib.h"
 #include "raylib/rlgl.h"
 

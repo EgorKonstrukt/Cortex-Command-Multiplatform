@@ -1,5 +1,5 @@
 #include "GLCheck.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 
 #include <string>
 #include <sstream>

@@ -1,5 +1,5 @@
 #include "Shader.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "glm/glm.hpp"
 #include "glm/gtc/type_ptr.hpp"
 #include "GLCheck.h"
@@ -159,6 +159,40 @@ bool Shader::CompileShader(GLuint shaderID, const std::string& filename, std::st
 	dataStream << file.rdbuf();
 
 	std::string dataString = dataStream.str();
+
+#ifdef __ANDROID__
+	// Desktop shaders target GLSL 330 core; OpenGL ES 3 needs GLSL 300 es with an explicit float precision and no desktop extensions.
+	{
+		const bool isFragment = filename.size() >= 5 && filename.compare(filename.size() - 5, 5, ".frag") == 0;
+		for (const char* unsupportedExtension: {"GL_KHR_blend_equation_advanced", "GL_ARB_sample_shading"}) {
+			size_t position = 0;
+			while ((position = dataString.find("#extension", position)) != std::string::npos) {
+				const size_t lineEnd = dataString.find('\n', position);
+				const size_t length = (lineEnd == std::string::npos ? dataString.size() : lineEnd) - position;
+				const std::string extensionPrefix = std::string("#extension ") + unsupportedExtension;
+				if (length >= extensionPrefix.size() && dataString.compare(position, extensionPrefix.size(), extensionPrefix) == 0) {
+					dataString.erase(position, lineEnd == std::string::npos ? length : length + 1);
+				} else {
+					position += length;
+				}
+			}
+		}
+		const std::string desktopVersion = "#version 330 core";
+		const size_t versionPosition = dataString.find(desktopVersion);
+		if (versionPosition != std::string::npos) {
+			dataString.replace(versionPosition, desktopVersion.size(), "#version 300 es");
+		}
+		if (isFragment) {
+			const size_t versionLineStart = dataString.find("#version");
+			if (versionLineStart != std::string::npos) {
+				const size_t versionLineEnd = dataString.find('\n', versionLineStart);
+				if (versionLineEnd != std::string::npos) {
+					dataString.insert(versionLineEnd + 1, "precision highp float;\nprecision highp int;\n");
+				}
+			}
+		}
+	}
+#endif
 
 	const char* data = dataString.c_str();
 

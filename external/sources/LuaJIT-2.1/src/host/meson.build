@@ -96,7 +96,7 @@ dasm_arch = lj_arch_list[1]
 buildvm_defines = lj_arch_list[2].split(',')
 # buildvm is built for the machine doing the build, so if LuaJIT is being built for another OS it has to be told which, like LuaJIT's Makefile does.
 if build_machine.system() != host_machine.system()
-    lj_target_os = {'windows': 'LUAJIT_OS_WINDOWS', 'linux': 'LUAJIT_OS_LINUX', 'darwin': 'LUAJIT_OS_OSX'}
+    lj_target_os = {'windows': 'LUAJIT_OS_WINDOWS', 'linux': 'LUAJIT_OS_LINUX', 'android': 'LUAJIT_OS_LINUX', 'darwin': 'LUAJIT_OS_OSX'}
     buildvm_defines += '-DLUAJIT_OS=' + lj_target_os.get(host_machine.system(), 'LUAJIT_OS_OTHER')
 endif
 

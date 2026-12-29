@@ -10,7 +10,7 @@
 
 #include <array>
 #include "Draw.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "Shader.h"
 #include "PresetMan.h"
 

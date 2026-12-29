@@ -111,6 +111,11 @@ User[dD]ata/
 # Android prebuilt native libraries (FMOD, LZ4) must stay tracked
 !external/lib/android/**/*.so
 !external/lib/android/**/*.a
+!android/gradlew.bat
+
+# Android Gradle local state
+android/local.properties
+android/.gradle/
 
 allegro.log
 AbortScreen.*

@@ -56,6 +56,9 @@ lj_defines = [
 
 if host_machine.system() == 'darwin'
     lj_defines += '-DLUAJIT_UNWIND_EXTERNAL'
+elif host_machine.system() == 'android'
+    # NDK clang emits .eh_frame for all C/C++ code, same outcome as test-unwind.sh returning E.
+    lj_defines += '-DLUAJIT_UNWIND_EXTERNAL'
 elif host_machine.system() != 'windows'
     if 'NO_UNWIND' not in dasm_args
         test_unwind = run_command('test-unwind.sh', ' '.join(cc.cmd_array()), check : false)

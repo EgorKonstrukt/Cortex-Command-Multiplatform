@@ -26,7 +26,7 @@
 #include "AllegroScreen.h"
 
 #include "GLCheck.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "Draw.h"
 
 #include "tracy/Tracy.hpp"
@@ -682,8 +682,17 @@ void FrameMan::SaveScreenToBitmap() {
 	}
 
 	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+#ifdef __ANDROID__
+	// OpenGL ES has no glGetTexImage; read the screen render target back through its framebuffer instead.
+	GLint previousFramebuffer = 0;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, g_WindowMan.GetScreenBuffer()->GetFramebuffer()));
+	GL_CHECK(glReadPixels(0, 0, m_ScreenDumpBuffer->w, m_ScreenDumpBuffer->h, GL_RGB, GL_UNSIGNED_BYTE, m_ScreenDumpBuffer->pixels));
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, previousFramebuffer));
+#else
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, g_WindowMan.GetScreenBuffer()->GetColorTexture().id));
 	GL_CHECK(glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_UNSIGNED_BYTE, m_ScreenDumpBuffer->pixels));
+#endif
 
 	// Flip the pixels
 	std::vector<char*> temp(m_ScreenDumpBuffer->pitch);

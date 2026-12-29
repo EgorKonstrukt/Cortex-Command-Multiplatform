@@ -1,6 +1,6 @@
 #include "RenderTarget.h"
 #include "RTEError.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "GLCheck.h"
 #include "raylib/rlgl.h"
 #include "WindowMan.h"

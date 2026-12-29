@@ -5,7 +5,7 @@ allegro_defines = []
 alconfig = configuration_data()
 c_args = []
 
-if host_machine.system() in ['linux', 'darwin']
+if host_machine.system() in ['linux', 'darwin', 'android']
   alconfig.set('ALLEGRO_COLOR8', true)
   alconfig.set('ALLEGRO_COLOR16', true)
   alconfig.set('ALLEGRO_COLOR24', true)
@@ -87,7 +87,7 @@ allegro_args = ['-DALLEGRO_NO_COMPATIBILITY']
 allegro_lib = []
 loadpng_lib = []
 
-if not get_option('use_prebuilt_libraries') or host_machine.system() in ['darwin', 'linux']
+if not get_option('use_prebuilt_libraries') or host_machine.system() in ['darwin', 'linux', 'android']
   tracy = dependency('tracy')
   allegro = static_library('allegro', sources: allegro_sources, dependencies: tracy, include_directories: allegro_include, c_args: [c_args, allegro_defines])
   loadpng = static_library('loadpng', sources: loadpng_sources,  dependencies: loadpng_dependencies, include_directories: allegro_include)

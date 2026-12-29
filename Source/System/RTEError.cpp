@@ -41,6 +41,41 @@ static bool IsOnAppMainThread() { return pthread_main_np() != 0; }
 static bool IsOnAppMainThread() { return true; }
 #endif
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+// Bionic only exposes backtrace_symbols from API 33; provide the glibc-style formatting backward.hpp parses on all API levels.
+extern "C" char** backtrace_symbols(void* const* buffer, int size) {
+	if (size <= 0) {
+		return nullptr;
+	}
+	char** symbols = static_cast<char**>(std::malloc(sizeof(char*) * size));
+	if (!symbols) {
+		return nullptr;
+	}
+	for (int i = 0; i < size; ++i) {
+		Dl_info info{};
+		const char* object = "??";
+		const char* function = "";
+		size_t offset = 0;
+		if (dladdr(buffer[i], &info) != 0) {
+			if (info.dli_fname) {
+				object = info.dli_fname;
+			}
+			if (info.dli_sname) {
+				function = info.dli_sname;
+				offset = static_cast<size_t>(static_cast<const char*>(buffer[i]) - static_cast<const char*>(info.dli_saddr));
+			}
+		}
+		const int length = std::snprintf(nullptr, 0, "%s(%s+0x%zx) [%p]", object, function, offset, buffer[i]);
+		symbols[i] = static_cast<char*>(std::malloc(length + 1));
+		if (symbols[i]) {
+			std::snprintf(symbols[i], length + 1, "%s(%s+0x%zx) [%p]", object, function, offset, buffer[i]);
+		}
+	}
+	return symbols;
+}
+#endif
+
 #include "backward/backward.hpp"
 
 

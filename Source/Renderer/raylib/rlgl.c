@@ -95,6 +95,12 @@ typedef void(GL_APIENTRYP PFNGLVERTEXATTRIBDIVISOREXTPROC)(GLuint index, GLuint 
 #include <string.h> // Required for: strcmp(), strlen() [Used in rlglInit(), on extensions loading]
 #include <math.h> // Required for: sqrtf(), sinf(), cosf(), floor(), log()
 
+#if defined(__ANDROID__)
+#ifndef GL_TEXTURE_SWIZZLE_RGBA
+#define GL_TEXTURE_SWIZZLE_RGBA 0x8E8D
+#endif
+#endif
+
 //----------------------------------------------------------------------------------
 // Defines and Macros
 //----------------------------------------------------------------------------------
@@ -1054,16 +1060,6 @@ void rlActiveDrawBuffers(int count) {
 			TRACELOG(LOG_WARNING, "GL: Max color buffers limited to 8");
 		else {
 			unsigned int buffers[8] = {
-#if defined(GRAPHICS_API_OPENGL_ES3)
-			    GL_COLOR_ATTACHMENT0_EXT,
-			    GL_COLOR_ATTACHMENT1_EXT,
-			    GL_COLOR_ATTACHMENT2_EXT,
-			    GL_COLOR_ATTACHMENT3_EXT,
-			    GL_COLOR_ATTACHMENT4_EXT,
-			    GL_COLOR_ATTACHMENT5_EXT,
-			    GL_COLOR_ATTACHMENT6_EXT,
-			    GL_COLOR_ATTACHMENT7_EXT,
-#else
 			    GL_COLOR_ATTACHMENT0,
 			    GL_COLOR_ATTACHMENT1,
 			    GL_COLOR_ATTACHMENT2,
@@ -1072,14 +1068,9 @@ void rlActiveDrawBuffers(int count) {
 			    GL_COLOR_ATTACHMENT5,
 			    GL_COLOR_ATTACHMENT6,
 			    GL_COLOR_ATTACHMENT7,
-#endif
 			};
 
-#if defined(GRAPHICS_API_OPENGL_ES3)
-			glDrawBuffersEXT(count, buffers);
-#else
 			glDrawBuffers(count, buffers);
-#endif
 		}
 	} else
 		TRACELOG(LOG_WARNING, "GL: One color buffer active by default");
@@ -1410,7 +1401,7 @@ void rlSetBlendFactorsSeparate(int glSrcRGB, int glDstRGB, int glSrcAlpha, int g
 //----------------------------------------------------------------------------------
 // Module Functions Definition - OpenGL Debug
 //----------------------------------------------------------------------------------
-#if defined(RLGL_ENABLE_OPENGL_DEBUG_CONTEXT)
+#if defined(RLGL_ENABLE_OPENGL_DEBUG_CONTEXT) && !defined(GRAPHICS_API_OPENGL_ES2)
 static void GLAPIENTRY rlDebugMessageCallback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* userParam) {
 	// Ignore non-significant error/warning codes (NVidia drivers)
 	// NOTE: Here there are the details with a sample output:
@@ -1512,7 +1503,7 @@ static void GLAPIENTRY rlDebugMessageCallback(GLenum source, GLenum type, GLuint
 // Initialize rlgl: OpenGL extensions, default buffers/shaders/textures, OpenGL states
 void rlglInit(int width, int height) {
 	// Enable OpenGL debug context if required
-#if defined(RLGL_ENABLE_OPENGL_DEBUG_CONTEXT) 
+#if defined(RLGL_ENABLE_OPENGL_DEBUG_CONTEXT) && !defined(GRAPHICS_API_OPENGL_ES2)
 	if (RLGL.ExtSupported.debug_output && (glDebugMessageCallback != NULL) && (glDebugMessageControl != NULL)) {
 		glDebugMessageCallback(rlDebugMessageCallback, 0);
 		// glDebugMessageControl(GL_DEBUG_SOURCE_API, GL_DEBUG_TYPE_ERROR, GL_DEBUG_SEVERITY_HIGH, 0, 0, GL_TRUE);
@@ -1880,9 +1871,9 @@ void rlLoadExtensions(void* loader) {
 	TRACELOG(RL_LOG_INFO, "    GL_MAX_TEXTURE_IMAGE_UNITS: %i", capability);
 	glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &capability);
 	TRACELOG(RL_LOG_INFO, "    GL_MAX_VERTEX_ATTRIBS: %i", capability);
+#if !defined(GRAPHICS_API_OPENGL_ES2)
 	glGetIntegerv(GL_MAX_UNIFORM_LOCATIONS, &capability);
 	TRACELOG(RL_LOG_INFO, "    GL_MAX_UNIFORM_LOCATIONS: %i", capability);
-#if !defined(GRAPHICS_API_OPENGL_ES2)
 	glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &capability);
 	TRACELOG(RL_LOG_INFO, "    GL_MAX_UNIFORM_BLOCK_SIZE: %i", capability);
 	glGetIntegerv(GL_MAX_DRAW_BUFFERS, &capability);
@@ -2533,14 +2524,14 @@ unsigned int rlLoadTexture(const void* data, int width, int height, int format, 
 				glCompressedTexImage2D(GL_TEXTURE_2D, i, glInternalFormat, mipWidth, mipHeight, 0, mipSize, dataPtr);
 #endif
 
-#if defined(GRAPHICS_API_OPENGL_33)
+#if defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 			if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) {
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ONE};
 				glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
 			} else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) {
 #if defined(GRAPHICS_API_OPENGL_21)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ALPHA};
-#elif defined(GRAPHICS_API_OPENGL_33)
+#elif defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
 #endif
 				glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
@@ -2619,7 +2610,10 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer) {
 	// Possible formats: GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT32 and GL_DEPTH_COMPONENT32F
 	unsigned int glInternalFormat = GL_DEPTH_COMPONENT;
 
-#if (defined(GRAPHICS_API_OPENGL_ES2) || defined(GRAPHICS_API_OPENGL_ES3))
+#if defined(__ANDROID__)
+	// OpenGL ES 3 core supports sized depth textures directly.
+	glInternalFormat = GL_DEPTH_COMPONENT24;
+#elif (defined(GRAPHICS_API_OPENGL_ES2) || defined(GRAPHICS_API_OPENGL_ES3))
 	// WARNING: WebGL platform requires unsized internal format definition (GL_DEPTH_COMPONENT)
 	// while other platforms using OpenGL ES 2.0 require/support sized internal formats depending on the GPU capabilities
 	if (!RLGL.ExtSupported.texDepthWebGL || useRenderBuffer) {
@@ -2707,14 +2701,14 @@ unsigned int rlLoadTextureCubemap(const void* data, int size, int format, int mi
 					glCompressedTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, mipmapLevel, glInternalFormat, mipSize, mipSize, 0, dataSize, (unsigned char*)dataPtr + face * dataSize);
 			}
 
-#if defined(GRAPHICS_API_OPENGL_33)
+#if defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 			if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) {
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ONE};
 				glTexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
 			} else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) {
 #if defined(GRAPHICS_API_OPENGL_21)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_ALPHA};
-#elif defined(GRAPHICS_API_OPENGL_33)
+#elif defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 				GLint swizzleMask[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
 #endif
 				glTexParameteriv(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_SWIZZLE_RGBA, swizzleMask);
@@ -2779,7 +2773,7 @@ void rlGetGlTextureFormats(int format, unsigned int* glInternalFormat, unsigned 
 	*glType = 0;
 
 	switch (format) {
-#if defined(GRAPHICS_API_OPENGL_11) || defined(GRAPHICS_API_OPENGL_21) || defined(GRAPHICS_API_OPENGL_ES2)
+#if defined(GRAPHICS_API_OPENGL_11) || defined(GRAPHICS_API_OPENGL_21) || (defined(GRAPHICS_API_OPENGL_ES2) && !defined(__ANDROID__))
 		// NOTE: on OpenGL ES 2.0 (WebGL), internalFormat must match format and options allowed are: GL_LUMINANCE, GL_RGB, GL_RGBA
 		case RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
 			*glInternalFormat = GL_LUMINANCE;
@@ -2914,7 +2908,7 @@ void rlGetGlTextureFormats(int format, unsigned int* glInternalFormat, unsigned 
 #endif
 #endif
 #endif
-#elif defined(GRAPHICS_API_OPENGL_33)
+#elif defined(GRAPHICS_API_OPENGL_33) || defined(__ANDROID__)
 		case RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
 			*glInternalFormat = GL_R8;
 			*glFormat = GL_RED;

@@ -4,4 +4,6 @@ elif host_machine.system() == 'windows'
   subdir('win')
 elif host_machine.system() == 'darwin'
   subdir('macos')
+elif host_machine.system() == 'android'
+  subdir('android')
 endif

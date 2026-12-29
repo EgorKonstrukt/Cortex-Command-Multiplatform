@@ -64,9 +64,16 @@
 #include "windows.h"
 #endif
 
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>
+#include "AndroidStorage.h"
+#endif
+
+#ifndef __ANDROID__
 extern "C" {
 FILE __iob_func[3] = {*stdin, *stdout, *stderr};
 }
+#endif
 
 using namespace RTE;
 
@@ -572,6 +579,10 @@ int main(int argc, char** argv) {
 	loadpng_init();
 
 	SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD );
+
+#ifdef __ANDROID__
+	PrepareAndroidStorage();
+#endif
 
 	SDL_SetHint(SDL_HINT_MOUSE_AUTO_CAPTURE, "0");
 	SDL_SetHint("SDL_ALLOW_TOPMOST", "0");

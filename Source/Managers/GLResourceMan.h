@@ -2,7 +2,7 @@
 
 #include "Singleton.h"
 
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include <unordered_map>
 #include <vector>
 #include <string>

@@ -1,5 +1,5 @@
 #include "BigTexture.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include <algorithm>
 #include <cmath>
 #include "Draw.h"

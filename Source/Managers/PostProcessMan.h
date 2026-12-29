@@ -2,7 +2,7 @@
 
 #include "Singleton.h"
 #include "Box.h"
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "glm/fwd.hpp"
 #include "SceneMan.h"
 #include "Shader.h"

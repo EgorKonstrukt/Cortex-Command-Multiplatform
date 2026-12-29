@@ -148,7 +148,11 @@
 #define RL_FREE(p) free(p)
 #endif
 
+#if defined(__ANDROID__)
+#define GRAPHICS_API_OPENGL_ES3
+#else
 #define GRAPHICS_API_OPENGL_33
+#endif
 
 // Security check in case no GRAPHICS_API_OPENGL_* defined
 #if !defined(GRAPHICS_API_OPENGL_11) && \

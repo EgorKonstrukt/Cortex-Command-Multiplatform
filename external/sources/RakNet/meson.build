@@ -21,7 +21,7 @@ elif cxx.get_argument_syntax() == 'msvc'
   cpp_options = ['cpp_std=vc++20']
 endif
 
-if not get_option('use_prebuilt_libraries') or host_machine.system() in ['darwin', 'linux']
+if not get_option('use_prebuilt_libraries') or host_machine.system() in ['darwin', 'linux', 'android']
   raknet = static_library('raknet', raknet_src, include_directories: raknet_include, cpp_args: cpp_args, override_options: ['warning_level=0']+cpp_options)
 else
   raknet = []

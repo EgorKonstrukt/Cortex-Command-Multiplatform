@@ -7,7 +7,7 @@
 
 #include <array>
 #include <unordered_map>
-#include "glad/gl.h"
+#include "GLHeader.h"
 
 #define g_FrameMan FrameMan::Instance()
 

@@ -16,7 +16,7 @@
 
 #include "GLCheck.h"
 #include <SDL3/SDL.h>
-#include "glad/gl.h"
+#include "GLHeader.h"
 #include "raylib/raylib.h"
 #include "raylib/rlgl.h"
 #include "Shader.h"
@@ -140,9 +140,15 @@ void WindowMan::Initialize() {
 	ValidateResolution(m_ResX, m_ResY, m_ResMultiplier);
 
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+#ifdef __ANDROID__
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
 	CreatePrimaryWindow();
 	InitializeOpenGL();
 
@@ -154,7 +160,11 @@ void WindowMan::Initialize() {
 
 	ImGui::StyleColorsDark();
 	ImGui_ImplSDL3_InitForOpenGL(m_PrimaryWindow.get(), m_GLContext.get());
+#ifdef __ANDROID__
+	ImGui_ImplOpenGL3_Init("#version 300 es");
+#else
 	ImGui_ImplOpenGL3_Init("#version 330 core");
+#endif
 	ImGui_ImplOpenGL3_NewFrame();
 	ImGui_ImplSDL3_NewFrame();
 	ImGui::NewFrame();
@@ -249,7 +259,7 @@ void WindowMan::InitializeOpenGL() {
 		RTEAbort("Failed to create OpenGL context because:\n" + std::string(SDL_GetError()));
 	}
 
-	if (!gladLoadGL((GLADloadfunc)SDL_GL_GetProcAddress)) {
+	if (!GLAD_LOAD_GL_FUNCTIONS((GLADloadfunc)SDL_GL_GetProcAddress)) {
 		RTEAbort("Failed to load GL functions!");
 	}
 

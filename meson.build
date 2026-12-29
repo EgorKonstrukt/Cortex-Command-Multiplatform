@@ -225,6 +225,24 @@ elif host_machine.system() == 'windows'
   # Windows Libraries
   opengl = compiler.find_library('opengl32')
   deps += [zlib_dep, minizip_dep, libpng_dep, opengl]
+elif host_machine.system() == 'android'
+  # System libraries from the NDK sysroot; libpng/minizip/lz4 build from bundled sources, FMOD from external/lib/android.
+  deps += [
+    dependency('threads'),
+    compiler.find_library('GLESv3'),
+    compiler.find_library('EGL'),
+    compiler.find_library('log'),
+    compiler.find_library('android'),
+    compiler.find_library('dl'),
+  ]
+  libpng = subproject('libpng-1.6.40')
+  libpng_dep = dependency('libpng')
+  minizip = subproject('minizip-ng-4.0.0')
+  minizip_dep = dependency('minizip')
+  lz4_proj = subproject('lz4-1.9.3')
+  lz4_dep = dependency('lz4')
+  deps += [libpng_dep, minizip_dep, lz4_dep]
+  build_rpath = ''
 endif
 
 
@@ -232,15 +250,26 @@ external_objects = []
 external_libs = []
 subdir('external')
 
-sdl3_opt = cmake.subproject_options()
-sdl3_opt.add_cmake_defines({'CMAKE_POSITION_INDEPENDENT_CODE': get_option('b_staticpic'), 'BUILD_SHARED_LIBS':false, 'BUILD_STATIC_LIBS': true})
-sdl3_opt.append_compile_args('c','-DUSE_XINPUT2_KEYBOARD')
-if host_machine.system() == 'darwin'
-  sdl3_dep = dependency('sdl3')
-else
-  sdl3_proj = cmake.subproject('SDL3-3.2.10', options: sdl3_opt)
-  sdl3_dep = sdl3_proj.dependency('SDL3-static')
+if host_machine.system() == 'android'
+  # SDL3 is cross-built separately as libSDL3.so (its meson build does not support Android);
+  # the build script passes the directory containing libSDL3.so as the sdl3_dir external property.
+  sdl3_dir = meson.get_external_property('sdl3_dir')
+  sdl3_dep = declare_dependency(
+    include_directories: include_directories('external/sources/SDL3-3.2.10/include'),
+    dependencies: compiler.find_library('SDL3', dirs: sdl3_dir),
+  )
   meson.override_dependency('sdl3', sdl3_dep)
+else
+  sdl3_opt = cmake.subproject_options()
+  sdl3_opt.add_cmake_defines({'CMAKE_POSITION_INDEPENDENT_CODE': get_option('b_staticpic'), 'BUILD_SHARED_LIBS':false, 'BUILD_STATIC_LIBS': true})
+  sdl3_opt.append_compile_args('c','-DUSE_XINPUT2_KEYBOARD')
+  if host_machine.system() == 'darwin'
+    sdl3_dep = dependency('sdl3')
+  else
+    sdl3_proj = cmake.subproject('SDL3-3.2.10', options: sdl3_opt)
+    sdl3_dep = sdl3_proj.dependency('SDL3-static')
+    meson.override_dependency('sdl3', sdl3_dep)
+  endif
 endif
 
 sdl3_image_proj = subproject('SDL3_image-3.2.4')
@@ -266,15 +295,26 @@ subdir('Resources')
 
 
 #### Target Definitions ####
-cccpelf = executable(
-  elfname, ['Source/Main.cpp', sources], include_directories:[source_inc_dirs, external_inc_dirs], cpp_pch:pch, # Sources options
-  link_with:[external_libs, source_libs], objects:[external_objects], dependencies:deps,                                # Link options
-  cpp_args:[extra_args, preprocessor_flags], link_args:[link_args], build_rpath:build_rpath,               # Compiler setup
-  name_suffix:suffix,   # Executable name options
-  build_by_default:true, # Meson options
-  install: true, install_rpath: install_rpath, install_dir: get_option('install_runner') ? get_option('libdir')/'CortexCommand' : get_option('bindir'),
-  win_subsystem:'windows', # Windows mark as GUI app
-)
+if host_machine.system() == 'android'
+  # SDLActivity loads libmain.so and calls its exported SDL_main() entry point.
+  cccpelf = shared_library(
+    'main', ['Source/Main.cpp', sources], include_directories:[source_inc_dirs, external_inc_dirs], cpp_pch:pch,
+    link_with:[external_libs, source_libs], objects:[external_objects], dependencies:deps,
+    cpp_args:[extra_args, preprocessor_flags], link_args:[link_args, '-Wl,-soname,libmain.so'],
+    build_by_default:true,
+    install: false,
+  )
+else
+  cccpelf = executable(
+    elfname, ['Source/Main.cpp', sources], include_directories:[source_inc_dirs, external_inc_dirs], cpp_pch:pch, # Sources options
+    link_with:[external_libs, source_libs], objects:[external_objects], dependencies:deps,                                # Link options
+    cpp_args:[extra_args, preprocessor_flags], link_args:[link_args], build_rpath:build_rpath,               # Compiler setup
+    name_suffix:suffix,   # Executable name options
+    build_by_default:true, # Meson options
+    install: true, install_rpath: install_rpath, install_dir: get_option('install_runner') ? get_option('libdir')/'CortexCommand' : get_option('bindir'),
+    win_subsystem:'windows', # Windows mark as GUI app
+  )
+endif
 
 
 #### Installing #####

@@ -67,7 +67,7 @@ allegro_sources += files(
 'vtable32.c',
 'vtable8.c',
 )
-if host_machine.system() == 'linux' or host_machine.system() == 'darwin'
+if host_machine.system() == 'linux' or host_machine.system() == 'darwin' or host_machine.system() == 'android'
   allegro_sources += files('unix/usystem.c', 'unix/ugfxdrv.c', 'unix/umouse.c', 'unix/ukeybd.c', 'unix/ufile.c', 'unix/utimer.c', 'unix/uptimer.c', 'unix/ustimer.c')
 endif
 if host_machine.system() == 'windows'

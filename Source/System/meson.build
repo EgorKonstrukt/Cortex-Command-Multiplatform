@@ -31,3 +31,7 @@ sources += files(
 'Profiler.cpp',
 'SpatialPartitionGrid.cpp',
 )
+
+if host_machine.system() == 'android'
+sources += files('AndroidStorage.cpp')
+endif

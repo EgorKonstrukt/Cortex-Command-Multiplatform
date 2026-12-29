@@ -2,7 +2,7 @@
 
 #include "Singleton.h"
 #include "glm/fwd.hpp"
-#include "glad/gl.h"
+#include "GLHeader.h"
 
 #include <memory>
 #include <vector>
