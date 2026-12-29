@@ -114,7 +114,7 @@ endian = 'little'
 
     $gameBuild = Join-Path $buildRoot "game-$currentAbi"
     if (-not (Test-Path (Join-Path $gameBuild 'build.ninja'))) {
-        & $meson setup $gameBuild '--cross-file' $crossFile '-Dbuildtype=release' '-Dtracy_enable=false' '-Dtracy_on_demand=false'
+        & $meson setup $gameBuild '--cross-file' $crossFile '-Dbuildtype=release' '-Dtracy_enable=false' '-Dtracy:tracy_enable=false' '-Dtracy:tracy_on_demand=false' '-Dtracy_on_demand=false'
         if ($LASTEXITCODE -ne 0) { throw 'Meson configure failed.' }
     }
     & $meson compile -C $gameBuild
