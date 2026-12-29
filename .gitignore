@@ -96,6 +96,22 @@ Screen[sS]hots/
 Mods/
 User[dD]ata/
 
+# Local tooling / session state
+/.opencode/
+
+# Local scratch and diagnostic output
+/ProfileReport.txt
+/act_test*.txt
+/cdb_out.txt
+/ew_*.txt
+/move_log.txt
+/pyro_debug.txt
+/wd_debug.log
+
+# Android prebuilt native libraries (FMOD, LZ4) must stay tracked
+!external/lib/android/**/*.so
+!external/lib/android/**/*.a
+
 allegro.log
 AbortScreen.*
 AbortLog.txt
