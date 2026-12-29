@@ -35,9 +35,11 @@ if (-not $SdkDir) {
 if (-not (Test-Path $SdkDir)) { throw "Android SDK directory does not exist: $SdkDir" }
 
 if (-not $NdkDir) {
-    if ($env:ANDROID_NDK_HOME) { $NdkDir = $env:ANDROID_NDK_HOME }
+    # Prefer the pinned NDK installed in the SDK over ambient ANDROID_NDK_HOME/ROOT variables,
+    # which hosted CI images may point at a preinstalled older NDK.
+    if (Test-Path (Join-Path $SdkDir 'ndk/30.0.16248370')) { $NdkDir = Join-Path $SdkDir 'ndk/30.0.16248370' }
+    elseif ($env:ANDROID_NDK_HOME) { $NdkDir = $env:ANDROID_NDK_HOME }
     elseif ($env:ANDROID_NDK_ROOT) { $NdkDir = $env:ANDROID_NDK_ROOT }
-    elseif (Test-Path (Join-Path $SdkDir 'ndk/30.0.16248370')) { $NdkDir = Join-Path $SdkDir 'ndk/30.0.16248370' }
     else {
         $ndkRoot = Join-Path $SdkDir 'ndk'
         $latest = Get-ChildItem $ndkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
