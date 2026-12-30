@@ -486,7 +486,7 @@ void AndroidSettingsUI::DrawControlsTab(ImDrawList* drawList, float x, float y, 
 	char valueBuffer[32];
 
 	bool autoFire = g_SettingsMan.TouchAutoFireEnabled();
-	if (DrawToggleRow("##TouchAutoFire", x, cursorY, width, "Auto-fire when aiming", autoFire, scale)) {
+	if (DrawToggleRow("##TouchAutoFire", x, cursorY, width, "Auto-fire when aiming at enemy", autoFire, scale)) {
 		g_SettingsMan.SetTouchAutoFireEnabled(!autoFire);
 		m_FlushSettings = true;
 	}

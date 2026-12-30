@@ -142,6 +142,17 @@ void WindowMan::Initialize() {
 
 	MapDisplays(false);
 
+#ifdef __ANDROID__
+	// The game is landscape-only; some devices report the display bounds in the current (possibly rotated) orientation.
+	if (m_PrimaryWindowDisplayWidth < m_PrimaryWindowDisplayHeight) {
+		std::swap(m_PrimaryWindowDisplayWidth, m_PrimaryWindowDisplayHeight);
+	}
+	if (m_MaxResX < m_MaxResY) {
+		std::swap(m_MaxResX, m_MaxResY);
+		m_MaxResMultiplier = std::min<float>(m_MaxResX / static_cast<float>(c_MinResX), m_MaxResY / static_cast<float>(c_MinResY));
+	}
+#endif
+
 	ValidateResolution(m_ResX, m_ResY, m_ResMultiplier);
 #ifdef __ANDROID__
 	// Android apps are always fullscreen; SDL toggles the immersive sticky system UI mode for fullscreen windows.
@@ -523,6 +534,24 @@ void WindowMan::MapDisplays(bool updatePrimaryDisplayInfo) {
 }
 
 void WindowMan::ValidateResolution(int& resX, int& resY, float& resMultiplier) const {
+#ifdef __ANDROID__
+	// Never show blocking desktop message boxes on Android; silently clamp invalid values instead.
+	if (resX < resY) {
+		std::swap(resX, resY);
+		g_SettingsMan.SetSettingsNeedOverwrite();
+	}
+	if (resX < c_MinResX || resY < c_MinResY) {
+		resX = std::max(resX, c_MinResX);
+		resY = std::max(resY, c_MinResY);
+		g_SettingsMan.SetSettingsNeedOverwrite();
+	}
+	const float maxMultiplier = std::max(1.0F, m_MaxResMultiplier);
+	if (resMultiplier > maxMultiplier) {
+		resMultiplier = std::min(2.0F, maxMultiplier);
+		g_SettingsMan.SetSettingsNeedOverwrite();
+	}
+	return;
+#endif
 	if (resX < c_MinResX || resY < c_MinResY) {
 		resX = c_MinResX;
 		resY = c_MinResY;

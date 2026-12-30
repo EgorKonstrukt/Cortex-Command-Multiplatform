@@ -596,6 +596,8 @@ int main(int argc, char** argv) {
 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 	// Keep the activity alive on back; SDLActivity forwards it to the game as a synthetic Escape key press.
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+	// Lock to landscape in both directions; never allow portrait when the device is rotated.
+	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
 
 #ifdef __ANDROID__

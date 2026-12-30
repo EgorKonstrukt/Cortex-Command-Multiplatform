@@ -30,9 +30,17 @@
 
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:appCategory="game"
+        android:isGame="true"
         android:allowBackup="true"
         android:theme="@style/AppTheme"
         android:hardwareAccelerated="true">
+
+        <!-- Keep the game locked to landscape on Android 16+ large screens (sw600dp) as well. -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+            android:value="true" />
 
         <activity android:name="org.libsdl.app.SDLActivity"
             android:label="@string/app_name"
@@ -42,6 +50,10 @@
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
             android:exported="true">
+            <!-- Keep landscape lock effective on Android 16+ large-screen compatibility mode. -->
+            <property
+                android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+                android:value="true" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

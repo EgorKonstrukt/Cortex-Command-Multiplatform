@@ -204,6 +204,8 @@ Vector UInputMan::AnalogAimValues(int whichPlayer) {
 		if (m_TouchControls->GetAnalogAim(touchAim)) {
 			return touchAim;
 		}
+		// Android aims exclusively with the touch aim stick; never fall back to a stale mouse analog aim vector.
+		return Vector(0, 0);
 	}
 #endif
 	if (device == InputDevice::DEVICE_MOUSE_KEYB) {

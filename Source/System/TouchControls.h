@@ -20,6 +20,7 @@ public:
 	enum class ButtonId {
 		Pie = 0,
 		Fire,
+		AimFire,
 		Jump,
 		Prone,
 		Reload,
@@ -103,6 +104,8 @@ private:
 	// Derived state
 	void UpdateMode();
 	void UpdateGameplayElements();
+	bool IsMeleeWeaponEquipped() const;
+	bool IsEnemyOnTarget() const;
 
 	// Drawing helpers
 	void DrawButton(int buttonIndex, float pressedAlpha, bool toggled) const;
@@ -158,6 +161,7 @@ private:
 	// Sticks
 	bool m_LeftStickActive{false};
 	bool m_RightStickActive{false};
+	bool m_AimFireVisible{false};
 	bool m_PieDragging{false};
 	RTE::Vector m_MoveVector{};
 	RTE::Vector m_AimVector{};

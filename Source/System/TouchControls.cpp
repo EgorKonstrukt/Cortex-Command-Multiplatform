@@ -9,6 +9,14 @@
 #include "WindowMan.h"
 #include "SettingsMan.h"
 #include "AndroidSettingsUI.h"
+#include "Actor.h"
+#include "AHuman.h"
+#include "ACrab.h"
+#include "HeldDevice.h"
+#include "HDFirearm.h"
+#include "ThrownDevice.h"
+#include "MovableMan.h"
+#include "SceneMan.h"
 #include "GUI/imgui/imgui.h"
 
 #include <algorithm>
@@ -83,6 +91,8 @@ void TouchControls::ComputeLayout(float windowWidth, float windowHeight) {
 	// Right-hand action cluster (right thumb reaches up from the aim stick).
 	setButton(ButtonId::Pie, 0.82F, 0.37F, 64.0F, "PIE");
 	setButton(ButtonId::Fire, 0.945F, 0.37F, 66.0F, "FIRE");
+	// Second fire button appears on the opposite side of the aim stick while aiming, so the other thumb can shoot.
+	setButton(ButtonId::AimFire, 0.26F, 0.82F, 60.0F, "FIRE");
 	setButton(ButtonId::Jump, 0.945F, 0.54F, 58.0F, "JUMP");
 	setButton(ButtonId::Reload, 0.84F, 0.52F, 48.0F, "RELOAD");
 	setButton(ButtonId::SwapNext, 0.72F, 0.42F, 46.0F, "SWAP+");
@@ -101,6 +111,9 @@ void TouchControls::ComputeLayout(float windowWidth, float windowHeight) {
 
 bool TouchControls::FindButtonAt(float x, float y, int& outButton) const {
 	for (int i = 0; i < ButtonCount; ++i) {
+		if (i == static_cast<int>(ButtonId::AimFire) && !m_AimFireVisible) {
+			continue;
+		}
 		const ButtonLayout& button = m_Buttons[i];
 		const float hitRadius = button.radius * 1.12F;
 		if (LengthSq(x - button.x, y - button.y) <= hitRadius * hitRadius) {
@@ -149,6 +162,7 @@ void TouchControls::ClearControlState() {
 	m_ProneToggle = false;
 	m_LeftStickActive = false;
 	m_RightStickActive = false;
+	m_AimFireVisible = false;
 	m_PieDragging = false;
 	m_PieDragVector.Reset();
 	m_MoveVector.Reset();
@@ -544,6 +558,7 @@ void TouchControls::UpdateGameplayElements() {
 		}
 	}
 	const float rawRightMagnitude = rightStick.GetMagnitude();
+	m_AimFireVisible = (m_RightStickActive && rawRightMagnitude > 0.05F) || AnyFingerOnButton(static_cast<int>(ButtonId::AimFire));
 	Vector aim = m_PieDragging ? m_PieDragVector : rightStick;
 	if (!m_PieDragging) {
 		aim *= aimSensitivity;
@@ -572,8 +587,13 @@ void TouchControls::UpdateGameplayElements() {
 	setElement(InputElements::INPUT_PRONE, m_ProneToggle);
 	setElement(InputElements::INPUT_PIEMENU_ANALOG, m_ButtonCur[static_cast<int>(ButtonId::Pie)]);
 
-	const bool autoFire = g_SettingsMan.TouchAutoFireEnabled() && m_RightStickActive && rawRightMagnitude > kAutoFireThreshold;
-	setElement(InputElements::INPUT_FIRE, m_ButtonCur[static_cast<int>(ButtonId::Fire)] || autoFire);
+	bool autoFire = false;
+	if (g_SettingsMan.TouchAutoFireEnabled() && m_RightStickActive && rawRightMagnitude > kAutoFireThreshold) {
+		// Melee weapons swing automatically while aiming; firearms auto-fire only when an enemy is lined up on the crosshair.
+		autoFire = IsMeleeWeaponEquipped() || IsEnemyOnTarget();
+	}
+	const bool aimFire = m_ButtonCur[static_cast<int>(ButtonId::AimFire)];
+	setElement(InputElements::INPUT_FIRE, m_ButtonCur[static_cast<int>(ButtonId::Fire)] || aimFire || autoFire);
 
 	setElement(InputElements::INPUT_WEAPON_RELOAD, m_ButtonCur[static_cast<int>(ButtonId::Reload)]);
 	setElement(InputElements::INPUT_WEAPON_CHANGE_NEXT, m_ButtonCur[static_cast<int>(ButtonId::SwapNext)]);
@@ -582,6 +602,81 @@ void TouchControls::UpdateGameplayElements() {
 	setElement(InputElements::INPUT_WEAPON_DROP, m_ButtonCur[static_cast<int>(ButtonId::Drop)]);
 	setElement(InputElements::INPUT_NEXT, m_ButtonCur[static_cast<int>(ButtonId::NextActor)]);
 	setElement(InputElements::INPUT_PREV, m_ButtonCur[static_cast<int>(ButtonId::PrevActor)]);
+}
+
+bool TouchControls::IsMeleeWeaponEquipped() const {
+	Activity* activity = g_ActivityMan.GetActivity();
+	if (!activity) {
+		return false;
+	}
+	const Actor* actor = activity->GetControlledActor(Players::PlayerOne);
+	if (!actor) {
+		return false;
+	}
+	const HeldDevice* device = nullptr;
+	if (const AHuman* human = dynamic_cast<const AHuman*>(actor)) {
+		device = human->GetEquippedItem();
+	} else if (const ACrab* crab = dynamic_cast<const ACrab*>(actor)) {
+		device = dynamic_cast<const HeldDevice*>(crab->GetEquippedItem());
+	}
+	if (!device) {
+		return false;
+	}
+	// Non-firearm, non-thrown held devices are melee weapons/tools (swords, clubs, shields, etc.).
+	return dynamic_cast<const HDFirearm*>(device) == nullptr && dynamic_cast<const ThrownDevice*>(device) == nullptr;
+}
+
+bool TouchControls::IsEnemyOnTarget() const {
+	Activity* activity = g_ActivityMan.GetActivity();
+	if (!activity) {
+		return false;
+	}
+	const Actor* actor = activity->GetControlledActor(Players::PlayerOne);
+	if (!actor || actor->IsDead() || actor->GetStatus() == Actor::INACTIVE) {
+		return false;
+	}
+
+	const Vector aimPos = actor->GetEyePos();
+	Vector aimDirection(1.0F, 0.0F);
+	aimDirection.RadRotate(actor->GetAimAngle(true));
+	const int actorTeam = actor->GetTeam();
+	constexpr float maxAimRange = 1100.0F;
+
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		if (team == actorTeam) {
+			continue;
+		}
+		std::list<Actor*>* roster = g_MovableMan.GetTeamRoster(team);
+		if (!roster) {
+			continue;
+		}
+		for (Actor* enemy : *roster) {
+			if (!enemy || enemy == actor || enemy->IsDead() || enemy->GetStatus() == Actor::INACTIVE || enemy->GetTeam() == actorTeam) {
+				continue;
+			}
+			const Vector toEnemy = g_SceneMan.ShortestDistance(aimPos, enemy->GetPos(), false);
+			const float along = toEnemy.GetX() * aimDirection.GetX() + toEnemy.GetY() * aimDirection.GetY();
+			if (along <= 0.0F || along > maxAimRange) {
+				continue;
+			}
+			const float perpendicular = std::fabs(toEnemy.GetX() * aimDirection.GetY() - toEnemy.GetY() * aimDirection.GetX());
+			const float tolerance = std::max(10.0F, enemy->GetRadius() + 6.0F);
+			if (perpendicular > tolerance) {
+				continue;
+			}
+			// Verify nothing solid blocks the shot before the enemy.
+			const MOID hitID = g_SceneMan.CastMORay(aimPos, toEnemy, actor->GetRootID(), Activity::NoTeam, 0, false, 2);
+			if (hitID == g_NoMOID) {
+				continue;
+			}
+			MovableObject* hitMO = g_MovableMan.GetMOFromID(hitID);
+			MovableObject* hitRoot = hitMO ? hitMO->GetRootParent() : nullptr;
+			if (hitRoot == enemy) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 bool TouchControls::GetElementState(int element, int inputState, bool& outState) const {
@@ -654,6 +749,7 @@ void TouchControls::DrawButton(int buttonIndex, float pressedAlpha, bool toggled
 	switch (static_cast<ButtonId>(buttonIndex)) {
 		case ButtonId::Pie: r = 255; g = 165; b = 55; break;
 		case ButtonId::Fire: r = 255; g = 85; b = 85; break;
+		case ButtonId::AimFire: r = 255; g = 120; b = 80; break;
 		case ButtonId::Jump: r = 95; g = 170; b = 255; break;
 		case ButtonId::Prone: r = 175; g = 130; b = 255; break;
 		case ButtonId::Reload: r = 120; g = 225; b = 200; break;
@@ -775,6 +871,9 @@ void TouchControls::Draw() const {
 	DrawStick(rightBaseX, rightBaseY, m_RightStickActive, rightDeflection, 140.0F, 235.0F, 125.0F, "AIM");
 
 	for (int i = 0; i < ButtonCount; ++i) {
+		if (static_cast<ButtonId>(i) == ButtonId::AimFire && !m_AimFireVisible && !AnyFingerOnButton(i)) {
+			continue;
+		}
 		const bool toggled = (static_cast<ButtonId>(i) == ButtonId::Prone) && m_ProneToggle;
 		DrawButton(i, 0.80F, toggled);
 	}
