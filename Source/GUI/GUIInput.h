@@ -80,6 +80,9 @@ namespace RTE {
 		/// Updates the Input.
 		virtual void Update();
 
+		/// Whether the current input comes from a touch screen rather than a mouse.
+		virtual bool IsTouchInput() const { return false; }
+
 		/// Copies the keyboard buffer into an array. The keyboard buffer is
 		/// ordered by ascii code and each entry contains a GUInput::Event enum
 		/// state.

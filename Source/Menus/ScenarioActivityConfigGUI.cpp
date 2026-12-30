@@ -21,6 +21,17 @@
 
 using namespace RTE;
 
+namespace {
+	bool IsPlayerSlotActive(int player) {
+#ifdef __ANDROID__
+		// Android is single-player touch only: keep Player 1 and the CPU column.
+		return player == Players::PlayerOne || player == Players::MaxPlayerCount;
+#else
+		return true;
+#endif
+	}
+}
+
 ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentControlManager) :
     m_GUIControlManager(parentControlManager) {
 	m_ActivityConfigBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxActivityConfig"));
@@ -65,6 +76,46 @@ ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentCo
 	m_CPULockLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelCPUTeamLock"));
 	m_StartErrorLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelStartError"));
 	m_StartGameButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonStartGame"));
+
+#ifdef __ANDROID__
+	// Touch-friendly single-player layout: hide the split-screen player columns and spread the remaining columns out.
+	for (int player = Players::PlayerTwo; player < Players::MaxPlayerCount; ++player) {
+		const std::string playerNumber = std::to_string(player + 1);
+		if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelPlayer" + playerNumber))) {
+			label->SetVisible(false);
+		}
+		for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
+			if (m_PlayerBoxes[player][team]) {
+				m_PlayerBoxes[player][team]->SetVisible(false);
+			}
+		}
+	}
+	if (GUILabel* cpuLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("CPULabel"))) {
+		cpuLabel->MoveRelative(-100, 0);
+	}
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
+		if (GUICollectionBox* box = m_PlayerBoxes[PlayerColumns::PlayerCPU][team]) {
+			box->MoveRelative(-100, 0);
+		}
+	}
+	GUILabel* techLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeamTech"));
+	if (techLabel) {
+		techLabel->MoveRelative(-65, 0);
+	}
+	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		if (GUILabel* aiLabel = m_TeamAISkillLabels[team]) {
+			aiLabel->MoveRelative(-50, 0);
+			aiLabel->Resize(115, aiLabel->GetHeight());
+		}
+		if (GUISlider* aiSlider = m_TeamAISkillSliders[team]) {
+			aiSlider->MoveRelative(-50, 0);
+			aiSlider->Resize(115, aiSlider->GetHeight());
+		}
+		if (techLabel) {
+			m_TeamTechComboBoxes[team]->Move(techLabel->GetXPos(), m_TeamTechComboBoxes[team]->GetYPos());
+		}
+	}
+#endif
 }
 
 void ScenarioActivityConfigGUI::PopulateTechComboBoxes() {
@@ -146,6 +197,9 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 	m_StartErrorLabel->SetVisible(true);
 
 	for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+		if (!IsPlayerSlotActive(player)) {
+			continue;
+		}
 		for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
 			m_PlayerBoxes[player][team]->SetDrawType(GUICollectionBox::Color);
 			m_PlayerBoxes[player][team]->SetDrawColor(c_GUIColorBlue);
@@ -161,7 +215,12 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 			if (m_LockedCPUTeam != Activity::Teams::NoTeam) {
 				cpuInitialTeam = m_LockedCPUTeam;
 				m_CPULockLabel->SetPositionAbs(m_CPULockLabel->GetXPos(), m_TeamNameLabels.at(m_LockedCPUTeam)->GetYPos());
+#ifdef __ANDROID__
+				// The compact mobile layout has no room for the wide desktop lock banner; the greyed row and CPU icon already show it.
+				m_CPULockLabel->SetVisible(false);
+#else
 				m_CPULockLabel->SetVisible(true);
+#endif
 			} else {
 				m_CPULockLabel->SetVisible(false);
 			}
@@ -251,6 +310,9 @@ void ScenarioActivityConfigGUI::StartGame() {
 		}
 	}
 	for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+		if (!IsPlayerSlotActive(player)) {
+			continue;
+		}
 		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
 			if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Image) {
 				if (player == PlayerColumns::PlayerCPU) {
@@ -289,6 +351,9 @@ bool ScenarioActivityConfigGUI::Update(int mouseX, int mouseY) {
 		bool foundPlayer = false;
 		if (m_SelectedActivity->TeamActive(team)) {
 			for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+				if (!IsPlayerSlotActive(player)) {
+					continue;
+				}
 				if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Image) {
 					foundPlayer = true;
 					if (player != PlayerColumns::PlayerCPU) {
@@ -364,6 +429,9 @@ void ScenarioActivityConfigGUI::UpdatePlayerTeamSetupCell(int mouseX, int mouseY
 		int hoveredPlayer = PlayerColumns::PlayerColumnCount;
 		int hoveredTeam = TeamRows::TeamRowCount;
 		for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+			if (!IsPlayerSlotActive(player)) {
+				continue;
+			}
 			for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
 				if (m_PlayerBoxes.at(player).at(team) == hoveredCell) {
 					hoveredPlayer = player;
@@ -413,6 +481,9 @@ void ScenarioActivityConfigGUI::HandleClickOnPlayerTeamSetupCell(int clickedPlay
 	// Remove human players from their team row if a CPU player is added to it, and vice - versa for CPU players.
 	if (clickedPlayer == PlayerColumns::PlayerCPU && clickedTeam != TeamRows::DisabledTeam) {
 		for (int humanPlayer = Players::PlayerOne; humanPlayer < Players::MaxPlayerCount; ++humanPlayer) {
+			if (!IsPlayerSlotActive(humanPlayer)) {
+				continue;
+			}
 			if (m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->GetDrawType() == GUICollectionBox::Image) {
 				m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->SetDrawType(GUICollectionBox::Color);
 				m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->SetDrawColor(c_GUIColorBlue);
@@ -484,6 +555,9 @@ bool ScenarioActivityConfigGUI::HandleInputEvents() {
 std::vector<int> ScenarioActivityConfigGUI::GetHumanPlayers() {
 	std::vector<int> humanPlayers;
 	for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+		if (!IsPlayerSlotActive(player)) {
+			continue;
+		}
 		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
 			if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Image) {
 				if (player != PlayerColumns::PlayerCPU) {

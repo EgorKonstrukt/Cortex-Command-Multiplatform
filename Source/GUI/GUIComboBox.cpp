@@ -199,6 +199,20 @@ GUIPanel* GUIComboBox::GetPanel() {
 	return this;
 }
 
+void GUIComboBox::OnMouseDown(int X, int Y, int Buttons, int Modifier) {
+	if ((Buttons & MOUSE_LEFT) && m_DropDownStyle == DropDownList && !m_ListPanel->_GetVisible()) {
+		m_ListPanel->_SetVisible(true);
+		m_ListPanel->SetFocus();
+		m_ListPanel->CaptureMouse();
+		m_ListPanel->EndUpdate();
+		m_ListPanel->ChangeZPosition(TopMost);
+		if (m_ListPanel->GetSelectedIndex() >= 0 && m_ListPanel->GetSelectedIndex() < m_ListPanel->GetItemList()->size()) {
+			m_OldSelection = m_ListPanel->GetSelectedIndex();
+		}
+		AddEvent(GUIEvent::Notification, Dropped, 0);
+	}
+}
+
 void GUIComboBox::ReceiveSignal(GUIPanel* Source, int Code, int Data) {
 	assert(Source);
 

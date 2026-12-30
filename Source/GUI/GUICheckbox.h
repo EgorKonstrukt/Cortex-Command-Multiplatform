@@ -6,6 +6,8 @@ namespace RTE {
 	class GUICheckbox : public GUIControl, public GUIPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Check types
 		enum {
 			Unchecked = 0,

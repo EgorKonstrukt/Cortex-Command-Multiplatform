@@ -6,6 +6,8 @@ namespace RTE {
 	class GUISlider : public GUIControl, public GUIPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Slider orientation
 		enum {
 			Horizontal,

@@ -40,7 +40,7 @@ namespace RTE {
 		void CloseActiveDialogBox() const;
 
 		/// Sets the currently active settings menu screen again to refresh it. This is used in case textboxes were left empty or focused on settings screen exit via back button or esc.
-		void RefreshActiveSettingsMenuScreen() { SetActiveSettingsMenuScreen(m_ActiveSettingsMenuScreen, false); }
+		void RefreshActiveSettingsMenuScreen();
 
 		/// Handles the player interaction with the SettingsGUI GUI elements.
 		/// @return Whether the player requested to return to the main menu.

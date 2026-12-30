@@ -7,6 +7,8 @@
 #include "GameActivity.h"
 #include "MenuMan.h"
 #include "WindowMan.h"
+#include "SettingsMan.h"
+#include "AndroidSettingsUI.h"
 #include "GUI/imgui/imgui.h"
 
 #include <algorithm>
@@ -19,7 +21,6 @@ namespace {
 	constexpr int kInputStateHeld = 0;
 	constexpr int kInputStatePressed = 1;
 	constexpr int kInputStateReleased = 2;
-	constexpr float kStickDeadZone = 0.14F;
 	constexpr float kPieDragRadius = 170.0F; // In layout units.
 	constexpr float kAutoFireThreshold = 0.30F;
 
@@ -49,7 +50,9 @@ void TouchControls::Reset() {
 void TouchControls::ComputeLayout(float windowWidth, float windowHeight) {
 	m_WindowWidth = windowWidth;
 	m_WindowHeight = windowHeight;
-	m_Unit = windowHeight / 1200.0F;
+	m_LayoutScale = g_SettingsMan.GetTouchControlsScale();
+	m_LayoutLeftHanded = g_SettingsMan.TouchControlsLeftHanded();
+	m_Unit = (windowHeight / 1200.0F) * m_LayoutScale;
 	if (m_Unit <= 0.0F) {
 		m_Unit = 1.0F;
 	}
@@ -61,14 +64,17 @@ void TouchControls::ComputeLayout(float windowWidth, float windowHeight) {
 	m_StickBaseRadius = 150.0F * u;
 	m_StickKnobRadius = 62.0F * u;
 
-	m_LeftStickHomeX = 0.13F * w;
+	const float moveHomeX = m_LayoutLeftHanded ? 0.87F : 0.13F;
+	const float aimHomeX = m_LayoutLeftHanded ? 0.13F : 0.87F;
+	m_LeftStickHomeX = moveHomeX * w;
 	m_LeftStickHomeY = 0.70F * h;
-	m_RightStickHomeX = 0.87F * w;
+	m_RightStickHomeX = aimHomeX * w;
 	m_RightStickHomeY = 0.70F * h;
 
 	auto setButton = [&](ButtonId id, float nx, float ny, float radius, const char* label) {
 		ButtonLayout& button = m_Buttons[static_cast<int>(id)];
-		button.x = nx * w;
+		const float xPosition = m_LayoutLeftHanded ? (1.0F - nx) : nx;
+		button.x = xPosition * w;
 		button.y = ny * h;
 		button.radius = radius * u;
 		button.label = label;
@@ -184,7 +190,8 @@ void TouchControls::HandleFingerEvent(const SDL_Event& event) {
 	if (windowWidth <= 0.0F || windowHeight <= 0.0F) {
 		return;
 	}
-	if (!m_Initialized || std::fabs(windowWidth - m_WindowWidth) > 0.5F || std::fabs(windowHeight - m_WindowHeight) > 0.5F) {
+	if (!m_Initialized || std::fabs(windowWidth - m_WindowWidth) > 0.5F || std::fabs(windowHeight - m_WindowHeight) > 0.5F ||
+	    std::fabs(g_SettingsMan.GetTouchControlsScale() - m_LayoutScale) > 0.001F || g_SettingsMan.TouchControlsLeftHanded() != m_LayoutLeftHanded) {
 		ComputeLayout(windowWidth, windowHeight);
 		m_Initialized = true;
 	}
@@ -293,7 +300,9 @@ void TouchControls::HandleGameplayDown(SDL_FingerID id, float x, float y) {
 		return;
 	}
 
-	if (!m_LeftStickActive && x < m_WindowWidth * 0.46F && y > m_WindowHeight * 0.30F) {
+	const bool onMoveSide = m_LayoutLeftHanded ? (x > m_WindowWidth * 0.54F) : (x < m_WindowWidth * 0.46F);
+	const bool onAimSide = m_LayoutLeftHanded ? (x < m_WindowWidth * 0.46F) : (x > m_WindowWidth * 0.54F);
+	if (!m_LeftStickActive && onMoveSide && y > m_WindowHeight * 0.30F) {
 		FingerInfo finger;
 		finger.id = id;
 		finger.x = x;
@@ -305,7 +314,7 @@ void TouchControls::HandleGameplayDown(SDL_FingerID id, float x, float y) {
 		m_Fingers.push_back(finger);
 		return;
 	}
-	if (!m_RightStickActive && x > m_WindowWidth * 0.54F && y > m_WindowHeight * 0.60F) {
+	if (!m_RightStickActive && onAimSide && y > m_WindowHeight * 0.60F) {
 		FingerInfo finger;
 		finger.id = id;
 		finger.x = x;
@@ -404,7 +413,10 @@ void TouchControls::UpdateMode() {
 	bool overlayActive = false;
 	bool pointerMode = true;
 	bool relativePointer = false;
-	if (g_ActivityMan.IsInActivity() && !g_MenuMan.GetIsInMenuScreen()) {
+	if (AndroidSettingsUI::Instance().IsOpen()) {
+		// The Android settings UI consumes touches directly while it is open.
+		pointerMode = false;
+	} else if (g_ActivityMan.IsInActivity() && !g_MenuMan.GetIsInMenuScreen()) {
 		const GameActivity* gameActivity = dynamic_cast<const GameActivity*>(g_ActivityMan.GetActivity());
 		if (!gameActivity) {
 			pointerMode = true;
@@ -442,7 +454,8 @@ void TouchControls::Update() {
 	if (windowWidth <= 0.0F || windowHeight <= 0.0F) {
 		return;
 	}
-	if (!m_Initialized || std::fabs(windowWidth - m_WindowWidth) > 0.5F || std::fabs(windowHeight - m_WindowHeight) > 0.5F) {
+	if (!m_Initialized || std::fabs(windowWidth - m_WindowWidth) > 0.5F || std::fabs(windowHeight - m_WindowHeight) > 0.5F ||
+	    std::fabs(g_SettingsMan.GetTouchControlsScale() - m_LayoutScale) > 0.001F || g_SettingsMan.TouchControlsLeftHanded() != m_LayoutLeftHanded) {
 		ComputeLayout(windowWidth, windowHeight);
 		m_Initialized = true;
 	}
@@ -519,16 +532,23 @@ void TouchControls::UpdateGameplayElements() {
 		}
 	}
 
+	const float deadZone = g_SettingsMan.GetTouchStickDeadzone();
+	const float aimSensitivity = g_SettingsMan.GetTouchAimSensitivity();
 	Vector move(0, 0);
 	Vector rightStick(0, 0);
 	for (const FingerInfo& finger: m_Fingers) {
 		if (finger.role == FingerRole::LeftStick) {
-			TryGetStickVector(finger.originX, finger.originY, finger.x, finger.y, kStickDeadZone, move);
+			TryGetStickVector(finger.originX, finger.originY, finger.x, finger.y, deadZone, move);
 		} else if (finger.role == FingerRole::RightStick) {
-			TryGetStickVector(finger.originX, finger.originY, finger.x, finger.y, kStickDeadZone, rightStick);
+			TryGetStickVector(finger.originX, finger.originY, finger.x, finger.y, deadZone, rightStick);
 		}
 	}
-	const Vector aim = m_PieDragging ? m_PieDragVector : rightStick;
+	const float rawRightMagnitude = rightStick.GetMagnitude();
+	Vector aim = m_PieDragging ? m_PieDragVector : rightStick;
+	if (!m_PieDragging) {
+		aim *= aimSensitivity;
+		aim.CapMagnitude(1.0F);
+	}
 	m_MoveVector = move;
 	m_AimVector = aim;
 
@@ -552,7 +572,7 @@ void TouchControls::UpdateGameplayElements() {
 	setElement(InputElements::INPUT_PRONE, m_ProneToggle);
 	setElement(InputElements::INPUT_PIEMENU_ANALOG, m_ButtonCur[static_cast<int>(ButtonId::Pie)]);
 
-	const bool autoFire = m_RightStickActive && rightStick.MagnitudeIsGreaterThan(kAutoFireThreshold);
+	const bool autoFire = g_SettingsMan.TouchAutoFireEnabled() && m_RightStickActive && rawRightMagnitude > kAutoFireThreshold;
 	setElement(InputElements::INPUT_FIRE, m_ButtonCur[static_cast<int>(ButtonId::Fire)] || autoFire);
 
 	setElement(InputElements::INPUT_WEAPON_RELOAD, m_ButtonCur[static_cast<int>(ButtonId::Reload)]);
@@ -644,20 +664,22 @@ void TouchControls::DrawButton(int buttonIndex, float pressedAlpha, bool toggled
 	ImDrawList* drawList = ImGui::GetForegroundDrawList();
 	const ImVec2 center(button.x, button.y);
 	const float u = m_Unit || 1.0F;
+	const float opacity = g_SettingsMan.GetTouchControlsOpacity();
+	auto fade = [opacity](int alpha) { return static_cast<int>(std::lround(static_cast<float>(alpha) * opacity)); };
 
 	// Dark tinted body keeps icons readable over bright terrain and sky.
 	const int fillR = (r * 36 + 18 * 64) / 100;
 	const int fillG = (g * 36 + 20 * 64) / 100;
 	const int fillB = (b * 36 + 26 * 64) / 100;
-	drawList->AddCircleFilled(center, button.radius, ColorU32(fillR, fillG, fillB, pressed ? static_cast<int>(pressedAlpha * 240.0F) : 185), 48);
-	drawList->AddCircle(center, button.radius, ColorU32(r, g, b, pressed ? 250 : 190), 48, std::max(2.0F, 3.5F * u));
-	drawList->AddCircle(center, button.radius + 2.2F * u, ColorU32(0, 0, 0, 120), 48, std::max(1.5F, 2.0F * u));
+	drawList->AddCircleFilled(center, button.radius, ColorU32(fillR, fillG, fillB, pressed ? fade(static_cast<int>(pressedAlpha * 240.0F)) : fade(185)), 48);
+	drawList->AddCircle(center, button.radius, ColorU32(r, g, b, pressed ? fade(250) : fade(190)), 48, std::max(2.0F, 3.5F * u));
+	drawList->AddCircle(center, button.radius + 2.2F * u, ColorU32(0, 0, 0, fade(120)), 48, std::max(1.5F, 2.0F * u));
 
 	// Pie button shows its drag direction as a small knob sliding inside the circle.
 	if (static_cast<ButtonId>(buttonIndex) == ButtonId::Pie && m_PieDragging) {
 		const float knobRadius = button.radius * 0.34F;
 		const ImVec2 knob(button.x + m_PieDragVector.GetX() * button.radius * 0.55F, button.y + m_PieDragVector.GetY() * button.radius * 0.55F);
-		drawList->AddCircleFilled(knob, knobRadius, ColorU32(255, 245, 220, 235), 32);
+		drawList->AddCircleFilled(knob, knobRadius, ColorU32(255, 245, 220, fade(235)), 32);
 	}
 
 	if (button.label && button.label[0] != '\0') {
@@ -666,27 +688,29 @@ void TouchControls::DrawButton(int buttonIndex, float pressedAlpha, bool toggled
 		const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, button.label);
 		const ImVec2 textPos(button.x - textSize.x * 0.5F, button.y - textSize.y * 0.5F);
 		const ImVec2 shadowOffset(1.5F * u, 1.5F * u);
-		drawList->AddText(font, fontSize, ImVec2(textPos.x + shadowOffset.x, textPos.y + shadowOffset.y), ColorU32(0, 0, 0, 230), button.label);
-		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, pressed ? 255 : 240), button.label);
+		drawList->AddText(font, fontSize, ImVec2(textPos.x + shadowOffset.x, textPos.y + shadowOffset.y), ColorU32(0, 0, 0, fade(230)), button.label);
+		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, pressed ? fade(255) : fade(240)), button.label);
 	}
 }
 
 void TouchControls::DrawStick(float baseX, float baseY, bool active, const Vector& deflection, float red, float green, float blue, const char* label) const {
 	ImDrawList* drawList = ImGui::GetForegroundDrawList();
 	const float u = m_Unit || 1.0F;
+	const float opacity = g_SettingsMan.GetTouchControlsOpacity();
+	auto fade = [opacity](int alpha) { return static_cast<int>(std::lround(static_cast<float>(alpha) * opacity)); };
 	const int ri = static_cast<int>(red);
 	const int gi = static_cast<int>(green);
 	const int bi = static_cast<int>(blue);
 
 	// Dark translucent base + colored ring.
-	drawList->AddCircleFilled(ImVec2(baseX, baseY), m_StickBaseRadius, ColorU32(12, 16, 24, active ? 150 : 105), 64);
-	drawList->AddCircle(ImVec2(baseX, baseY), m_StickBaseRadius, ColorU32(ri, gi, bi, active ? 240 : 175), 64, std::max(2.5F, 4.0F * u));
-	drawList->AddCircle(ImVec2(baseX, baseY), m_StickBaseRadius + 2.5F * u, ColorU32(0, 0, 0, 120), 64, std::max(1.5F, 2.0F * u));
+	drawList->AddCircleFilled(ImVec2(baseX, baseY), m_StickBaseRadius, ColorU32(12, 16, 24, fade(active ? 150 : 105)), 64);
+	drawList->AddCircle(ImVec2(baseX, baseY), m_StickBaseRadius, ColorU32(ri, gi, bi, fade(active ? 240 : 175)), 64, std::max(2.5F, 4.0F * u));
+	drawList->AddCircle(ImVec2(baseX, baseY), m_StickBaseRadius + 2.5F * u, ColorU32(0, 0, 0, fade(120)), 64, std::max(1.5F, 2.0F * u));
 
 	// Small directional chevrons.
 	const float arrowOffset = m_StickBaseRadius * 0.78F;
 	const float arrowSize = 14.0F * u;
-	const ImU32 arrowColor = ColorU32(255, 255, 255, active ? 205 : 130);
+	const ImU32 arrowColor = ColorU32(255, 255, 255, fade(active ? 205 : 130));
 	// Left
 	drawList->AddTriangleFilled(ImVec2(baseX - arrowOffset - arrowSize, baseY), ImVec2(baseX - arrowOffset + arrowSize * 0.6F, baseY - arrowSize), ImVec2(baseX - arrowOffset + arrowSize * 0.6F, baseY + arrowSize), arrowColor);
 	// Right
@@ -698,17 +722,17 @@ void TouchControls::DrawStick(float baseX, float baseY, bool active, const Vecto
 
 	const float knobX = baseX + deflection.GetX() * m_StickRadius;
 	const float knobY = baseY + deflection.GetY() * m_StickRadius;
-	drawList->AddCircleFilled(ImVec2(knobX, knobY), m_StickKnobRadius + 2.0F * u, ColorU32(0, 0, 0, 130), 48);
-	drawList->AddCircleFilled(ImVec2(knobX, knobY), m_StickKnobRadius, ColorU32(ri, gi, bi, active ? 235 : 190), 48);
-	drawList->AddCircle(ImVec2(knobX, knobY), m_StickKnobRadius, ColorU32(255, 255, 255, active ? 245 : 200), 48, std::max(2.0F, 3.0F * u));
+	drawList->AddCircleFilled(ImVec2(knobX, knobY), m_StickKnobRadius + 2.0F * u, ColorU32(0, 0, 0, fade(130)), 48);
+	drawList->AddCircleFilled(ImVec2(knobX, knobY), m_StickKnobRadius, ColorU32(ri, gi, bi, fade(active ? 235 : 190)), 48);
+	drawList->AddCircle(ImVec2(knobX, knobY), m_StickKnobRadius, ColorU32(255, 255, 255, fade(active ? 245 : 200)), 48, std::max(2.0F, 3.0F * u));
 
 	if (label) {
 		ImFont* font = ImGui::GetFont();
 		const float fontSize = 24.0F * u;
 		const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, label);
 		const ImVec2 textPos(baseX - textSize.x * 0.5F, baseY + m_StickBaseRadius + 8.0F * u);
-		drawList->AddText(font, fontSize, ImVec2(textPos.x + 1.5F * u, textPos.y + 1.5F * u), ColorU32(0, 0, 0, 225), label);
-		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, active ? 245 : 215), label);
+		drawList->AddText(font, fontSize, ImVec2(textPos.x + 1.5F * u, textPos.y + 1.5F * u), ColorU32(0, 0, 0, fade(225)), label);
+		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, fade(active ? 245 : 215)), label);
 	}
 }
 
@@ -737,8 +761,10 @@ void TouchControls::Draw() const {
 			const float dx = finger.x - finger.originX;
 			const float dy = finger.y - finger.originY;
 			const float magnitude = std::sqrt(LengthSq(dx, dy)) / std::max(0.001F, m_StickRadius);
-			if (magnitude > kStickDeadZone) {
-				const float scaled = std::min(1.0F, (magnitude - kStickDeadZone) / (1.0F - kStickDeadZone));
+			const float deadZone = g_SettingsMan.GetTouchStickDeadzone();
+			if (magnitude > deadZone) {
+				float scaled = std::min(1.0F, (magnitude - deadZone) / (1.0F - deadZone));
+				scaled = std::min(1.0F, scaled * g_SettingsMan.GetTouchAimSensitivity());
 				rightDeflection.SetXY(dx / (magnitude * m_StickRadius) * scaled, dy / (magnitude * m_StickRadius) * scaled);
 			}
 			break;

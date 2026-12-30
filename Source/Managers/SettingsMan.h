@@ -286,6 +286,44 @@ namespace RTE {
 		bool IsGlobalScriptEnabled(const std::string& scriptName) const { return (m_EnabledGlobalScripts.find(scriptName) != m_EnabledGlobalScripts.end()) ? m_EnabledGlobalScripts.at(scriptName) : false; }
 #pragma endregion
 
+#pragma region Touch Controls Settings
+		/// Gets the scale multiplier for the on-screen touch controls.
+		float GetTouchControlsScale() const { return m_TouchControlsScale; }
+
+		/// Sets the scale multiplier for the on-screen touch controls.
+		void SetTouchControlsScale(float scale) { m_TouchControlsScale = std::clamp(scale, 0.7F, 1.4F); }
+
+		/// Gets the opacity of the on-screen touch controls.
+		float GetTouchControlsOpacity() const { return m_TouchControlsOpacity; }
+
+		/// Sets the opacity of the on-screen touch controls.
+		void SetTouchControlsOpacity(float opacity) { m_TouchControlsOpacity = std::clamp(opacity, 0.3F, 1.0F); }
+
+		/// Gets the aim stick sensitivity multiplier.
+		float GetTouchAimSensitivity() const { return m_TouchAimSensitivity; }
+
+		/// Sets the aim stick sensitivity multiplier.
+		void SetTouchAimSensitivity(float sensitivity) { m_TouchAimSensitivity = std::clamp(sensitivity, 0.5F, 1.6F); }
+
+		/// Gets the dead zone applied to the virtual sticks.
+		float GetTouchStickDeadzone() const { return m_TouchStickDeadzone; }
+
+		/// Sets the dead zone applied to the virtual sticks.
+		void SetTouchStickDeadzone(float deadzone) { m_TouchStickDeadzone = std::clamp(deadzone, 0.03F, 0.3F); }
+
+		/// Gets whether pushing the aim stick past the threshold fires automatically.
+		bool TouchAutoFireEnabled() const { return m_TouchAutoFire; }
+
+		/// Sets whether pushing the aim stick past the threshold fires automatically.
+		void SetTouchAutoFireEnabled(bool enable) { m_TouchAutoFire = enable; }
+
+		/// Gets whether the touch layout is mirrored for left-handed play.
+		bool TouchControlsLeftHanded() const { return m_TouchLeftHanded; }
+
+		/// Sets whether the touch layout is mirrored for left-handed play.
+		void SetTouchControlsLeftHanded(bool leftHanded) { m_TouchLeftHanded = leftHanded; }
+#pragma endregion
+
 #pragma region Misc Settings
 		/// Gets the font selected for the game UI. Either "Classic", "Inter", or a "System:<path>" entry.
 		/// @return The selected UI font setting value.
@@ -405,6 +443,13 @@ namespace RTE {
 		bool m_ShowEnemyHUD; //!< Whether the HUD of enemy actors should be visible to the player.
 		bool m_EnableSmartBuyMenuNavigation; //!< Whether swapping to equipment mode and back should change active tabs in the BuyMenu.
 		bool m_AutomaticGoldDeposit; //!< Whether gold gathered by Actors is automatically added into team funds. False means that gold needs to be manually transported into orbit via Craft.
+
+		float m_TouchControlsScale; //!< Scale multiplier for the on-screen touch controls.
+		float m_TouchControlsOpacity; //!< Opacity of the on-screen touch controls.
+		float m_TouchAimSensitivity; //!< Aim stick sensitivity multiplier.
+		float m_TouchStickDeadzone; //!< Dead zone applied to the virtual sticks.
+		bool m_TouchAutoFire; //!< Whether pushing the aim stick fires automatically.
+		bool m_TouchLeftHanded; //!< Whether the touch layout is mirrored for left-handed play.
 
 		std::string m_PlayerNetworkName; //!< Player name used in network multiplayer matches.
 		std::string m_NetworkServerAddress; //!< LAN server address to connect to.

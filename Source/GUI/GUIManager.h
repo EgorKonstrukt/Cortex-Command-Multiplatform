@@ -48,6 +48,12 @@ namespace RTE {
 		/// Gets the input controller object
 		GUIInput* GetInputController() { return m_Input; }
 
+		/// Whether touch input is currently active and controls should use enlarged hit targets.
+		bool IsTouchMode() const { return m_TouchMode; }
+
+		/// Gets the extra hit margin used around interactive controls in touch mode.
+		int GetTouchHitMargin() const { return 8; }
+
 		/// Sets up the manager to enable/disable hover tracking of this panel
 		/// @param Pan Panel, Enabled, Delay (milliseconds)
 		void TrackMouseHover(GUIPanel* Pan, bool Enabled, int Delay);
@@ -64,6 +70,7 @@ namespace RTE {
 
 		GUIInput* m_Input;
 		bool m_MouseEnabled;
+		bool m_TouchMode;
 		int m_OldMouseX;
 		int m_OldMouseY;
 
@@ -91,6 +98,9 @@ namespace RTE {
 		/// wise) panel on a specific point.
 		/// @param X Mouse Position.
 		GUIPanel* FindTopPanel(int X, int Y);
+
+		/// Recursively finds the closest interactive touch target inside the given panel.
+		GUIPanel* FindTouchPanel(GUIPanel* panel, int x, int y, int margin, int& bestDistance);
 
 		/// Checks if the mouse point is inside a rectangle.
 		/// @param Rect Rectangle, Mouse position.

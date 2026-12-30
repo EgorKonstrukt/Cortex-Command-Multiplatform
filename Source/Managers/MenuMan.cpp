@@ -64,7 +64,7 @@ void MenuMan::Initialize(bool firstTimeInit) {
 	m_TitleScreen = std::make_unique<TitleScreen>(m_LowResGUIScreen);
 	m_MainMenu = std::make_unique<MainMenuGUI>(m_GUIScreen.get(), m_GUIInput.get());
 	m_ScenarioMenu = std::make_unique<ScenarioGUI>(m_GUIScreen.get(), m_GUIInput.get());
-	m_PauseMenu = std::make_unique<PauseMenuGUI>(m_LowResGUIScreen, m_GUIInput.get());
+	m_PauseMenu = std::make_unique<PauseMenuGUI>(m_GUIScreen.get(), m_GUIInput.get());
 
 	// TODO: MetaGameGUI doesn't seem to actually do anything with the Controller but removing conflicts with the second Create() method so that needs to be sorted out sometime in the year 3000.
 	m_MenuController = std::make_unique<Controller>(Controller::CIM_PLAYER);
@@ -307,6 +307,7 @@ void MenuMan::Draw() const {
 			g_MetaMan.Draw(g_FrameMan.GetBackBuffer32());
 			break;
 		case ActiveMenu::PauseMenuActive:
+			ClearHighResMenuFrame();
 			m_PauseMenu->Draw();
 			break;
 		default:

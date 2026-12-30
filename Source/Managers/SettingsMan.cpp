@@ -31,6 +31,13 @@ void SettingsMan::Clear() {
 	m_EnableSmartBuyMenuNavigation = true;
 	m_AutomaticGoldDeposit = true;
 
+	m_TouchControlsScale = 1.0F;
+	m_TouchControlsOpacity = 0.85F;
+	m_TouchAimSensitivity = 1.0F;
+	m_TouchStickDeadzone = 0.14F;
+	m_TouchAutoFire = true;
+	m_TouchLeftHanded = false;
+
 	m_NetworkServerAddress = "127.0.0.1:8000";
 	m_PlayerNetworkName = "Dummy";
 	m_NATServiceAddress = "127.0.0.1:61111";
@@ -163,6 +170,12 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("SmartBuyMenuNavigation", { reader >> m_EnableSmartBuyMenuNavigation; });
 	MatchProperty("ScrapCompactingHeight", { reader >> g_SceneMan.m_ScrapCompactingHeight; });
 	MatchProperty("AutomaticGoldDeposit", { reader >> m_AutomaticGoldDeposit; });
+	MatchProperty("TouchControlsScale", { reader >> m_TouchControlsScale; SetTouchControlsScale(m_TouchControlsScale); });
+	MatchProperty("TouchControlsOpacity", { reader >> m_TouchControlsOpacity; SetTouchControlsOpacity(m_TouchControlsOpacity); });
+	MatchProperty("TouchAimSensitivity", { reader >> m_TouchAimSensitivity; SetTouchAimSensitivity(m_TouchAimSensitivity); });
+	MatchProperty("TouchStickDeadzone", { reader >> m_TouchStickDeadzone; SetTouchStickDeadzone(m_TouchStickDeadzone); });
+	MatchProperty("TouchAutoFire", { reader >> m_TouchAutoFire; });
+	MatchProperty("TouchLeftHanded", { reader >> m_TouchLeftHanded; });
 	MatchProperty("ScreenShakeStrength", { reader >> g_CameraMan.m_ScreenShakeStrength; });
 	MatchProperty("ScreenShakeDecay", { reader >> g_CameraMan.m_ScreenShakeDecay; });
 	MatchProperty("MaxScreenShakeTime", { reader >> g_CameraMan.m_MaxScreenShakeTime; });
@@ -285,6 +298,17 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("SmartBuyMenuNavigation", m_EnableSmartBuyMenuNavigation);
 	writer.NewPropertyWithValue("ScrapCompactingHeight", g_SceneMan.m_ScrapCompactingHeight);
 	writer.NewPropertyWithValue("AutomaticGoldDeposit", m_AutomaticGoldDeposit);
+
+	writer.NewLine(false, 2);
+	writer.NewDivider(false);
+	writer.NewLineString("// Touch Controls Settings", false);
+	writer.NewLine(false);
+	writer.NewPropertyWithValue("TouchControlsScale", m_TouchControlsScale);
+	writer.NewPropertyWithValue("TouchControlsOpacity", m_TouchControlsOpacity);
+	writer.NewPropertyWithValue("TouchAimSensitivity", m_TouchAimSensitivity);
+	writer.NewPropertyWithValue("TouchStickDeadzone", m_TouchStickDeadzone);
+	writer.NewPropertyWithValue("TouchAutoFire", m_TouchAutoFire);
+	writer.NewPropertyWithValue("TouchLeftHanded", m_TouchLeftHanded);
 
 	writer.NewLine(false, 2);
 	writer.NewDivider(false);

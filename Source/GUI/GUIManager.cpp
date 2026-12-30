@@ -2,6 +2,7 @@
 #include "Timer.h"
 
 #include <cassert>
+#include <climits>
 
 using namespace RTE;
 
@@ -34,6 +35,7 @@ void GUIManager::Clear() {
 	m_MouseOverPanel = nullptr;
 	m_FocusPanel = nullptr;
 	m_MouseEnabled = true;
+	m_TouchMode = false;
 	m_OldMouseX = m_OldMouseY = 0;
 	m_UniqueIDCount = 0;
 
@@ -66,6 +68,7 @@ void GUIManager::AddPanel(GUIPanel* panel) {
 
 void GUIManager::Update(bool ignoreKeyboardEvents) {
 	m_Input->Update();
+	m_TouchMode = m_Input->IsTouchInput();
 
 	// Mouse Events
 	int i;
@@ -313,7 +316,56 @@ GUIPanel* GUIManager::FindBottomPanel(int X, int Y) {
 	return nullptr;
 }
 
+GUIPanel* GUIManager::FindTouchPanel(GUIPanel* panel, int x, int y, int margin, int& bestDistance) {
+	if (!panel || !panel->_GetVisible() || !panel->_GetEnabled()) {
+		return nullptr;
+	}
+
+	GUIPanel* best = nullptr;
+	const std::vector<GUIPanel*>& children = panel->GetChildren();
+	for (auto it = children.rbegin(); it != children.rend(); ++it) {
+		int childDistance = bestDistance;
+		GUIPanel* candidate = FindTouchPanel(*it, x, y, margin, childDistance);
+		if (candidate && childDistance < bestDistance) {
+			best = candidate;
+			bestDistance = childDistance;
+		}
+	}
+
+	if (panel->IsTouchInteractive()) {
+		const int left = panel->GetXPos();
+		const int top = panel->GetYPos();
+		const int right = left + panel->GetWidth();
+		const int bottom = top + panel->GetHeight();
+		if (x >= left - margin && x <= right + margin && y >= top - margin && y <= bottom + margin) {
+			const int dx = x < left ? left - x : (x > right ? x - right : 0);
+			const int dy = y < top ? top - y : (y > bottom ? y - bottom : 0);
+			const int distance = dx + dy;
+			if (distance < bestDistance) {
+				best = panel;
+				bestDistance = distance;
+			}
+		}
+	}
+	return best;
+}
+
 GUIPanel* GUIManager::FindTopPanel(int X, int Y) {
+	if (m_TouchMode) {
+		// Touch screens need larger hit targets than their visual control size: pick the closest interactive control within a small margin.
+		GUIPanel* bestPanel = nullptr;
+		int bestDistance = INT_MAX;
+		for (auto it = m_PanelList.rbegin(); it != m_PanelList.rend(); ++it) {
+			int rootDistance = bestDistance;
+			GUIPanel* candidate = FindTouchPanel(*it, X, Y, GetTouchHitMargin(), rootDistance);
+			if (candidate && rootDistance < bestDistance) {
+				bestPanel = candidate;
+				bestDistance = rootDistance;
+			}
+		}
+		return bestPanel;
+	}
+
 	std::vector<GUIPanel*>::reverse_iterator it;
 
 	for (it = m_PanelList.rbegin(); it != m_PanelList.rend(); it++) {

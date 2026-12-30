@@ -321,6 +321,10 @@ void GUIControlManager::Draw(GUIScreen* pScreen) {
 }
 
 void GUIControlManager::DrawMouse(GUIScreen* guiScreen) {
+#ifdef __ANDROID__
+	// Android is touch-first: the pointer is invisible and highlights/taps controls directly.
+	return;
+#endif
 	int MouseX;
 	int MouseY;
 	m_Input->GetMousePosition(&MouseX, &MouseY);

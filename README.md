@@ -160,8 +160,11 @@ The APK is written to `android/app/build/outputs/apk/<variant>/`. Install it wit
 
 ## Runtime Notes
 
-* Touch input is handled natively: menus and cursor-driven GUIs use touch-as-mouse, while gameplay shows an on-screen dual-stick overlay (left stick moves, right stick aims and auto-fires, buttons cover pie menu, fire, jump, prone, reload, weapon swap, pickup/drop, actor switching and pause).
-* The Android back button/gesture acts as Escape (pause in game, back in menus).
+* Touch input is handled natively: menus and cursor-driven GUIs use touch-as-mouse with enlarged hit targets, drag scrolling in lists and dropdowns, and no mouse cursor. Gameplay shows an on-screen dual-stick overlay (movement stick, aim stick with optional auto-fire, and buttons for pie menu, fire, jump, prone, reload, weapon swap, pickup/drop, actor switching and pause).
+* The Android settings screen is a native-resolution touch UI with Display, Audio, Controls and Gameplay tabs. The Controls tab lets you tune touch control size, opacity, aim sensitivity, dead stick zone, auto-fire and left-handed mirrored layout. Settings are saved automatically.
+* UI text, HUD text and menus are rendered at full native resolution using the bundled Inter font (matching the desktop high-resolution UI path).
+* Desktop-only features are removed or hidden on Android: gamepads are not initialised, input remapping/gamepad tabs are gone, local split-screen player 2-4 columns are removed from activity setup, Game Editors are hidden from the main menu, and windowed/fullscreen/multi-display settings are replaced by fullscreen-native resolution presets.
+* The Android back button/gesture acts as Escape (pause in game, back in menus/settings).
 
 ***
 

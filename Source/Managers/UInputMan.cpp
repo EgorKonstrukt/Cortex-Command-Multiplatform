@@ -80,6 +80,7 @@ int UInputMan::Initialize() {
 
 	m_MouseStates[0] = {};
 
+#ifndef __ANDROID__
 	int controllerIndex = 0;
 	int joystickCount = 0;
 	SDL_JoystickID* joysticks = SDL_GetGamepads(&joystickCount);
@@ -114,6 +115,7 @@ int UInputMan::Initialize() {
 	}
 
 	SDL_free(joysticks);
+#endif
 
 	int playerMouseControlled = 0;
 	for (int player = PlayerOne; player < MaxPlayerCount; player++) {
@@ -150,6 +152,10 @@ void UInputMan::DrawTouchControls() {
 	if (m_TouchControls) {
 		m_TouchControls->Draw();
 	}
+}
+
+bool UInputMan::IsTouchPointerInputActive() const {
+	return m_TouchControls && m_TouchControls->IsPointerMode();
 }
 #endif
 

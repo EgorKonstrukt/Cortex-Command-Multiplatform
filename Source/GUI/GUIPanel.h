@@ -238,6 +238,12 @@ namespace RTE {
 		/// @return A boolean of the check result
 		virtual bool PointInside(int X, int Y);
 
+		/// Whether this panel is an interactive control that should receive fat-finger touch hits.
+		virtual bool IsTouchInteractive() const { return false; }
+
+		/// Gets the child panels of this panel.
+		const std::vector<GUIPanel*>& GetChildren() const { return m_Children; }
+
 		/// Sets the focus of this panel.
 		void SetFocus();
 

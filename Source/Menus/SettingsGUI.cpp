@@ -1,5 +1,8 @@
 #include "SettingsGUI.h"
 #include "WindowMan.h"
+#ifdef __ANDROID__
+#include "AndroidSettingsUI.h"
+#endif
 
 #include "GUI.h"
 #include "AllegroScreen.h"
@@ -11,6 +14,11 @@
 using namespace RTE;
 
 SettingsGUI::SettingsGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool createForPauseMenu) {
+#ifdef __ANDROID__
+	// Android uses the native-resolution, touch-first ImGui settings interface; no Allegro GUI controls are needed.
+	m_ActiveSettingsMenuScreen = SettingsMenuScreen::VideoSettingsMenu;
+	return;
+#endif
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
 	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuSubMenuSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
 	m_GUIControlManager->Load(createForPauseMenu ? "Base.rte/GUIs/SettingsPauseGUI.ini" : "Base.rte/GUIs/SettingsGUI.ini");
@@ -52,7 +60,18 @@ SettingsGUI::SettingsGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bo
 	m_SettingsMenuTabs[m_ActiveSettingsMenuScreen]->SetCheck(true);
 }
 
+void SettingsGUI::RefreshActiveSettingsMenuScreen() {
+#ifdef __ANDROID__
+	AndroidSettingsUI::Instance().Close();
+#else
+	SetActiveSettingsMenuScreen(m_ActiveSettingsMenuScreen, false);
+#endif
+}
+
 GUICollectionBox* SettingsGUI::GetActiveDialogBox() const {
+#ifdef __ANDROID__
+	return nullptr;
+#endif
 	GUICollectionBox* activeDialogBox = nullptr;
 	switch (m_ActiveSettingsMenuScreen) {
 		case SettingsMenuScreen::VideoSettingsMenu:
@@ -70,6 +89,10 @@ GUICollectionBox* SettingsGUI::GetActiveDialogBox() const {
 }
 
 void SettingsGUI::CloseActiveDialogBox() const {
+#ifdef __ANDROID__
+	AndroidSettingsUI::Instance().Close();
+	return;
+#endif
 	switch (m_ActiveSettingsMenuScreen) {
 		case SettingsMenuScreen::VideoSettingsMenu:
 			m_VideoSettingsMenu->CloseActiveDialogBox();
@@ -85,6 +108,9 @@ void SettingsGUI::CloseActiveDialogBox() const {
 }
 
 void SettingsGUI::DisableSettingsMenuNavigation(bool disable) const {
+#ifdef __ANDROID__
+	return;
+#endif
 	m_BackToMainButton->SetEnabled(!disable);
 	for (GUITab* settingsTabberTab: m_SettingsMenuTabs) {
 		settingsTabberTab->SetEnabled(!disable);
@@ -92,6 +118,9 @@ void SettingsGUI::DisableSettingsMenuNavigation(bool disable) const {
 }
 
 void SettingsGUI::SetActiveSettingsMenuScreen(SettingsMenuScreen activeMenu, bool playButtonPressSound) {
+#ifdef __ANDROID__
+	return;
+#endif
 	m_VideoSettingsMenu->SetEnabled(false);
 	m_AudioSettingsMenu->SetEnabled(false);
 	m_InputSettingsMenu->SetEnabled(false);
@@ -128,6 +157,9 @@ void SettingsGUI::SetActiveSettingsMenuScreen(SettingsMenuScreen activeMenu, boo
 }
 
 bool SettingsGUI::HandleInputEvents() {
+#ifdef __ANDROID__
+	return AndroidSettingsUI::Instance().Update();
+#endif
 	m_GUIControlManager->Update();
 
 	GUIEvent guiEvent;
@@ -191,6 +223,9 @@ bool SettingsGUI::HandleInputEvents() {
 }
 
 void SettingsGUI::Draw() const {
+#ifdef __ANDROID__
+	return;
+#endif
 	m_GUIControlManager->Draw();
 	m_GUIControlManager->DrawMouse();
 }

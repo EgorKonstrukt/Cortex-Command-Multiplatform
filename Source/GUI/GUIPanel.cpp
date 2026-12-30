@@ -247,10 +247,11 @@ bool GUIPanel::PointInside(int X, int Y) {
 	if (!m_Visible) {
 		return false;
 	}
-	if (X < m_X || Y < m_Y) {
+	const int touchMargin = (m_Manager && m_Manager->IsTouchMode() && IsTouchInteractive()) ? m_Manager->GetTouchHitMargin() : 0;
+	if (X < m_X - touchMargin || Y < m_Y - touchMargin) {
 		return false;
 	}
-	if (X > m_X + m_Width || Y > m_Y + m_Height) {
+	if (X > m_X + m_Width + touchMargin || Y > m_Y + m_Height + touchMargin) {
 		return false;
 	}
 	// Mouse is inside

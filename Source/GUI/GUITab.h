@@ -6,6 +6,8 @@ namespace RTE {
 	class GUITab : public GUIControl, public GUIPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Tab Notifications
 		enum {
 			Hovered = 0,

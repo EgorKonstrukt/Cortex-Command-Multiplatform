@@ -80,6 +80,9 @@ namespace RTE {
 
 		/// Draws the Android touch overlay (no-op on other platforms after ImGui frame starts).
 		void DrawTouchControls();
+
+		/// Whether touch input is currently acting as a mouse pointer for menus/GUIs.
+		bool IsTouchPointerInputActive() const;
 #endif
 
 		/// Updates the state of this UInputMan. Supposed to be done every frame.

@@ -50,6 +50,12 @@ void GUIInputWrapper::Update() {
 	float keyElapsedTime = static_cast<float>(m_KeyTimer->GetElapsedRealTimeS());
 	m_KeyTimer->Reset();
 
+#ifdef __ANDROID__
+	m_TouchInput = g_UInputMan.IsTouchPointerInputActive();
+#else
+	m_TouchInput = false;
+#endif
+
 	UpdateKeyboardInput(keyElapsedTime);
 	UpdateMouseInput();
 

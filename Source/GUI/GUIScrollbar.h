@@ -8,6 +8,8 @@ namespace RTE {
 	class GUIScrollbar : public GUIControl, public GUIScrollPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Notifications
 		enum {
 			ChangeValue = 0,

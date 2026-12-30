@@ -12,6 +12,12 @@ namespace RTE {
 
 		/// Public member variable, method and friend function declarations
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
+		/// Called when the mouse goes down on the panel
+		/// @param X Mouse Position, Mouse Buttons, Modifier.
+		void OnMouseDown(int X, int Y, int Buttons, int Modifier) override;
+
 		// Notifications
 		enum {
 			Dropped, // When listpanel has dropped

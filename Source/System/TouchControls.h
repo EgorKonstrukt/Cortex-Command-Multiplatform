@@ -48,6 +48,9 @@ public:
 	/// Draws the overlay with ImGui (called right before ImGui::Render).
 	void Draw() const;
 
+	/// Whether touch input is currently emulating the mouse pointer for menus and cursor-driven GUIs.
+	bool IsPointerMode() const { return m_PointerMode && !m_OverlayActive; }
+
 	/// Queries a touch-driven input element state. Returns false for elements not owned by the touch layer.
 	bool GetElementState(int element, int inputState, bool& outState) const;
 
@@ -114,6 +117,8 @@ private:
 	float m_WindowWidth{0};
 	float m_WindowHeight{0};
 	float m_Unit{1.0f};
+	float m_LayoutScale{1.0f};
+	bool m_LayoutLeftHanded{false};
 	std::array<ButtonLayout, ButtonCount> m_Buttons{};
 	float m_LeftStickHomeX{0};
 	float m_LeftStickHomeY{0};

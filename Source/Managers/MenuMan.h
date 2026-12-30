@@ -65,7 +65,7 @@ namespace RTE {
 
 		/// Whether the currently active menu is rendered into the high resolution menu frame buffer.
 		/// @return True if the active menu uses the high resolution frame buffer.
-		bool IsHighResMenuActive() const { return m_ActiveMenu == ActiveMenu::MainMenuActive || m_ActiveMenu == ActiveMenu::ScenarioMenuActive; }
+		bool IsHighResMenuActive() const { return m_ActiveMenu == ActiveMenu::MainMenuActive || m_ActiveMenu == ActiveMenu::ScenarioMenuActive || m_ActiveMenu == ActiveMenu::PauseMenuActive; }
 #pragma endregion
 
 	private:

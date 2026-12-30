@@ -8,6 +8,8 @@ namespace RTE {
 	class GUITextBox : public GUIControl, public GUITextPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Notifications
 		enum {
 			Changed = 0,

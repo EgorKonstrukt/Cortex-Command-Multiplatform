@@ -35,6 +35,11 @@ GUIListPanel::GUIListPanel(GUIManager* Manager) :
 	m_AlternateDrawMode = false;
 	m_LoopSelectionScroll = false;
 	m_MouseScroll = false;
+	m_TouchScrollTracking = false;
+	m_TouchScrollDragging = false;
+	m_TouchScrollCaptured = false;
+	m_TouchScrollStartY = 0;
+	m_TouchScrollLastY = 0;
 }
 
 GUIListPanel::GUIListPanel() :
@@ -65,6 +70,11 @@ GUIListPanel::GUIListPanel() :
 	m_AlternateDrawMode = false;
 	m_LoopSelectionScroll = false;
 	m_MouseScroll = false;
+	m_TouchScrollTracking = false;
+	m_TouchScrollDragging = false;
+	m_TouchScrollCaptured = false;
+	m_TouchScrollStartY = 0;
+	m_TouchScrollLastY = 0;
 }
 
 void GUIListPanel::Create(int X, int Y, int Width, int Height) {
@@ -407,6 +417,15 @@ void GUIListPanel::Draw(GUIScreen* Screen) {
 void GUIListPanel::OnMouseDown(int X, int Y, int Buttons, int Modifier) {
 	m_ExternalCapture = IsCaptured();
 
+	m_TouchScrollTracking = false;
+	m_TouchScrollDragging = false;
+	m_TouchScrollCaptured = false;
+	if (m_Manager && m_Manager->IsTouchMode() && (Buttons & MOUSE_LEFT) && m_VertScroll->_GetVisible() && !m_VertScroll->PointInside(X, Y)) {
+		m_TouchScrollTracking = true;
+		m_TouchScrollStartY = Y;
+		m_TouchScrollLastY = Y;
+	}
+
 	// Over a scrollbar
 	if (m_VertScroll->_GetVisible() && m_VertScroll->PointInside(X, Y)) {
 		m_VertScroll->OnMouseDown(X, Y, Buttons, Modifier);
@@ -561,6 +580,18 @@ void GUIListPanel::SelectItem(int X, int Y, int Modifier) {
 }
 
 void GUIListPanel::OnMouseUp(int X, int Y, int Buttons, int Modifier) {
+	const bool wasTouchDragging = m_TouchScrollDragging;
+	if (m_TouchScrollCaptured) {
+		m_TouchScrollCaptured = false;
+		ReleaseMouse();
+	}
+	m_TouchScrollTracking = false;
+	m_TouchScrollDragging = false;
+
+	if (wasTouchDragging) {
+		return;
+	}
+
 	if (m_CapturedVert) {
 		m_VertScroll->OnMouseUp(X, Y, Buttons, Modifier);
 	} else if (m_CapturedHorz) {
@@ -575,6 +606,24 @@ void GUIListPanel::OnMouseUp(int X, int Y, int Buttons, int Modifier) {
 }
 
 void GUIListPanel::OnMouseMove(int X, int Y, int Buttons, int Modifier) {
+	if (m_TouchScrollTracking && (Buttons & MOUSE_LEFT)) {
+		if (!m_TouchScrollDragging) {
+			if (std::abs(Y - m_TouchScrollStartY) > 8) {
+				m_TouchScrollDragging = true;
+				m_TouchScrollCaptured = true;
+				m_TouchScrollLastY = Y;
+				CaptureMouse();
+			}
+			return;
+		}
+		const int delta = m_TouchScrollLastY - Y;
+		if (delta != 0) {
+			ScrollByPixels(delta);
+			m_TouchScrollLastY = Y;
+		}
+		return;
+	}
+
 	if (m_CapturedVert) {
 		m_VertScroll->OnMouseMove(X, Y, Buttons, Modifier);
 	} else if (m_CapturedHorz) {
@@ -693,6 +742,18 @@ void GUIListPanel::SetSelectionScrollingLoop(bool scrollLoop) {
 
 void GUIListPanel::SetMouseScrolling(bool mouseScroll) {
 	m_MouseScroll = mouseScroll;
+}
+
+void GUIListPanel::ScrollByPixels(int deltaPixels) {
+	if (!m_VertScroll || !m_VertScroll->_GetVisible()) {
+		return;
+	}
+	const int maxValue = std::max(0, m_VertScroll->GetMaximum() - m_VertScroll->GetPageSize());
+	const int newValue = std::clamp(m_VertScroll->GetValue() + deltaPixels, 0, maxValue);
+	if (newValue != m_VertScroll->GetValue()) {
+		m_VertScroll->SetValue(newValue);
+		BuildBitmap(false, true);
+	}
 }
 
 void GUIListPanel::ScrollBarScrolling(int mouseWheelChange) {

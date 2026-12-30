@@ -6,6 +6,8 @@ namespace RTE {
 	class GUIRadioButton : public GUIControl, public GUIPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// RadioButton Notifications
 		enum {
 			Pushed = 0,

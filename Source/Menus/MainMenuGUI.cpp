@@ -100,6 +100,15 @@ void MainMenuGUI::CreateMainScreen() {
 	m_MainMenuButtons[MenuButton::QuitButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonQuit"));
 	m_MainMenuButtons[MenuButton::ResumeButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonResume"));
 
+#ifdef __ANDROID__
+	// Game editors are desktop tools; hide them on touch devices and close the gap in the main menu.
+	m_MainMenuButtons[MenuButton::EditorsButton]->SetVisible(false);
+	m_MainMenuButtons[MenuButton::EditorsButton]->SetEnabled(false);
+	m_MainMenuButtons[MenuButton::CreditsButton]->MoveRelative(0, -20);
+	m_MainMenuButtons[MenuButton::QuitButton]->MoveRelative(0, -20);
+	m_MainMenuButtons[MenuButton::ResumeButton]->MoveRelative(0, -20);
+#endif
+
 	for (int mainScreenButton = MenuButton::MetaGameButton; mainScreenButton <= MenuButton::ResumeButton; ++mainScreenButton) {
 		m_MainMenuButtons.at(mainScreenButton)->CenterInParent(true, false);
 		std::string buttonText = m_MainMenuButtons.at(mainScreenButton)->GetText();

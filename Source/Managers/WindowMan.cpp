@@ -29,6 +29,9 @@
 #include "GUI/imgui/imgui.h"
 #include "GUI/imgui/backends/imgui_impl_sdl3.h"
 #include "GUI/imgui/backends/imgui_impl_opengl3.h"
+#ifdef __ANDROID__
+#include "AndroidSettingsUI.h"
+#endif
 
 #ifdef __linux__
 #include "Resources/cccp.xpm"
@@ -143,6 +146,19 @@ void WindowMan::Initialize() {
 #ifdef __ANDROID__
 	// Android apps are always fullscreen; SDL toggles the immersive sticky system UI mode for fullscreen windows.
 	m_Fullscreen = true;
+
+	// Match the default logical resolution to the device's aspect ratio at 2x scale so the frame fills the screen and renders at native resolution.
+	if (m_ResX == c_DefaultResX && m_ResY == c_DefaultResY) {
+		const int halfWidth = m_PrimaryWindowDisplayWidth / 2;
+		const int halfHeight = m_PrimaryWindowDisplayHeight / 2;
+		if (halfWidth >= c_MinResX && halfHeight >= c_MinResY && (halfWidth != m_ResX || halfHeight != m_ResY)) {
+			m_ResX = halfWidth;
+			m_ResY = halfHeight;
+			m_ResMultiplier = 2.0F;
+			g_SettingsMan.SetSettingsNeedOverwrite();
+			g_ConsoleMan.PrintString("SYSTEM: Adjusted Android resolution to " + std::to_string(m_ResX) + "x" + std::to_string(m_ResY) + " (2x).");
+		}
+	}
 #endif
 
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -161,10 +177,15 @@ void WindowMan::Initialize() {
 	IMGUI_CHECKVERSION();
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
+#ifndef __ANDROID__
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+#endif
 	io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
 	ImGui::StyleColorsDark();
+#ifdef __ANDROID__
+	AndroidSettingsUI::Instance().InitializeFonts();
+#endif
 	ImGui_ImplSDL3_InitForOpenGL(m_PrimaryWindow.get(), m_GLContext.get());
 #ifdef __ANDROID__
 	ImGui_ImplOpenGL3_Init("#version 300 es");
@@ -923,7 +944,7 @@ void WindowMan::UploadFrame() {
 		rlMatrixMode(RL_MODELVIEW);
 		rlLoadIdentity();
 		GL_CHECK(glViewport(m_PrimaryWindowViewport->x, m_PrimaryWindowViewport->y, m_PrimaryWindowViewport->w, m_PrimaryWindowViewport->h));
-		const Texture2D& screenTexture = highResMenu ? m_ScreenBuffer->GetColorTexture() : m_CompositeBuffer->GetColorTexture();
+		const Texture2D& screenTexture = highResMenu ? (m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture()) : m_CompositeBuffer->GetColorTexture();
 		if (highResMenu || highResHud) {
 			m_ScreenBlitShader->Begin();
 			// With a high resolution menu the low resolution back buffer UI layer (title screen text, overlays, site markers) still has to be composited.
@@ -982,6 +1003,7 @@ void WindowMan::UploadFrame() {
 	}
 #ifdef __ANDROID__
 	g_UInputMan.DrawTouchControls();
+	AndroidSettingsUI::Instance().DrawImGui();
 #endif
 	ImGui::Render();
 	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

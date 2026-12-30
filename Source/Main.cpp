@@ -67,6 +67,7 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
 #include "AndroidStorage.h"
+#include "AndroidSettingsUI.h"
 #endif
 
 #ifndef __ANDROID__
@@ -347,7 +348,11 @@ void PollSDLEvents() {
 			case SDL_EVENT_FINGER_MOTION :
 			case SDL_EVENT_FINGER_UP :
 			case SDL_EVENT_FINGER_CANCELED :
-				g_UInputMan.HandleTouchEvent(sdlEvent);
+				if (AndroidSettingsUI::Instance().IsOpen()) {
+					AndroidSettingsUI::Instance().HandleFingerEvent(sdlEvent);
+				} else {
+					g_UInputMan.HandleTouchEvent(sdlEvent);
+				}
 				break;
 #endif
 			default:
@@ -593,7 +598,12 @@ int main(int argc, char** argv) {
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
 
-	SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD );
+#ifdef __ANDROID__
+	// Android build uses native touch controls instead of gamepads.
+	SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
+#else
+	SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD);
+#endif
 
 #ifdef __ANDROID__
 	PrepareAndroidStorage();
@@ -603,9 +613,11 @@ int main(int argc, char** argv) {
 	SDL_SetHint("SDL_ALLOW_TOPMOST", "0");
 	SDL_HideCursor();
 
+#ifndef __ANDROID__
 	if (std::filesystem::exists("Base.rte/gamecontrollerdb.txt")) {
 		SDL_AddGamepadMappingsFromFile("Base.rte/gamecontrollerdb.txt");
 	}
+#endif
 
 #ifdef WIN32
 	// Stops framespiking from our child threads being sat on for too long

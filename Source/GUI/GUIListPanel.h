@@ -11,6 +11,8 @@ namespace RTE {
 	class GUIListPanel : public GUIPanel {
 
 	public:
+		bool IsTouchInteractive() const override { return true; }
+
 		// Signals
 		enum {
 			Click, // Mouse click. Not just inside the panel
@@ -312,6 +314,12 @@ namespace RTE {
 		bool m_LoopSelectionScroll; //!< Whether the list panel scrolls in a loop or not, while scrolling the selection list (as opposed to the scrollbar).
 		bool m_MouseScroll; //!< Whether the list panel enables scrolling with the mouse scroll wheel.
 
+		bool m_TouchScrollTracking; //!< Whether a touch drag started on the list content is being tracked.
+		bool m_TouchScrollDragging; //!< Whether the current touch drag has passed the drag threshold and is scrolling.
+		bool m_TouchScrollCaptured; //!< Whether this list panel captured the mouse for touch drag scrolling.
+		int m_TouchScrollStartY; //!< Y coordinate where the touch drag started.
+		int m_TouchScrollLastY; //!< Last Y coordinate used for touch drag scrolling.
+
 		bool m_AlternateDrawMode; // This draws items differently, not with boxes etc.
 
 		std::vector<Item*> m_Items;
@@ -332,6 +340,9 @@ namespace RTE {
 		/// Perform list scrolling through the scrollbar.
 		/// @param MouseWheelChange Amount and direction of scrolling. Positive to scroll up, negative to scroll down.
 		void ScrollBarScrolling(int mouseWheelChange);
+
+		/// Scrolls the vertical list by a pixel delta. Positive scrolls down.
+		void ScrollByPixels(int deltaPixels);
 
 		/// Perform list scrolling by changing the currently selected list item.
 		/// @param MouseWheelChange Amount and direction of scrolling. Positive to scroll up, negative to scroll down.
