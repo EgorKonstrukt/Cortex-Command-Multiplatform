@@ -150,8 +150,8 @@ namespace RTE {
 
 		/// Gets the an in-game GUI Object for a specific player.
 		/// @param which Which player to get the GUI for. (default: 0)
-		/// @return A pointer to a BuyMenuGUI. Ownership is NOT transferred!
-		BuyMenuGUI* GetBuyGUI(unsigned int which = 0) const { return m_pBuyGUI[which]; }
+		/// @return A pointer to a BuyMenuGUI. Ownership is NOT transferred! Null for out-of-range or non-local slots.
+		BuyMenuGUI* GetBuyGUI(unsigned int which = 0) const { return which < Players::MaxPlayerCount ? m_pBuyGUI[which] : nullptr; }
 
 		/// Checks if the in-game GUI Object is visible for a specific player.
 		/// @param which Which player to check the GUI for. -1 will check all players.
@@ -172,8 +172,8 @@ namespace RTE {
 
 		/// Gets the an in-game editor GUI Object for a specific player.
 		/// @param which Which player to get the GUI for. (default: 0)
-		/// @return A pointer to a SceneEditorGUI. Ownership is NOT transferred!
-		SceneEditorGUI* GetEditorGUI(unsigned int which = 0) const { return m_pEditorGUI[which]; }
+		/// @return A pointer to a SceneEditorGUI. Ownership is NOT transferred! Null for out-of-range or non-local slots.
+		SceneEditorGUI* GetEditorGUI(unsigned int which = 0) const { return which < Players::MaxPlayerCount ? m_pEditorGUI[which] : nullptr; }
 
 		/// Locks a player controlled actor to a specific controller mode.
 		/// Locking the actor will disable player input, including switching actors.
@@ -218,12 +218,20 @@ namespace RTE {
 		/// @param whichColor Which color banner to get - see the GameActivity::BannerColor enum. (default: YELLOW)
 		/// @param player Which player's banner to get. (default: Players::PlayerOne)
 		/// @return A pointer to the GUIBanner object that we can
-		GUIBanner* GetBanner(int whichColor = YELLOW, int player = Players::PlayerOne) { return whichColor == YELLOW ? m_pBannerYellow[player] : m_pBannerRed[player]; }
+		GUIBanner* GetBanner(int whichColor = YELLOW, int player = Players::PlayerOne) {
+			if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
+				return nullptr;
+			}
+			return whichColor == YELLOW ? m_pBannerYellow[player] : m_pBannerRed[player];
+		}
 
 		/// Sets the Area within which a team can land things.
 		/// @param team The number of the team we're setting for.
 		/// @param newArea The Area we're setting to limit their landings within.
 		void SetLZArea(int team, const Scene::Area& newArea) {
+			if (team < Teams::TeamOne || team >= Teams::MaxTeamCount) {
+				return;
+			}
 			m_LandingZoneArea[team].Reset();
 			m_LandingZoneArea[team].Create(newArea);
 		}
@@ -231,19 +239,23 @@ namespace RTE {
 		/// Gets the Area within which a team can land things. OWNERSHIP IS NOT TRANSFERRED!
 		/// @param team The number of the team we're setting for.
 		/// @return The Area we're using to limit their landings within. OWNERSHIP IS NOT TRANSFERRED!
-		const Scene::Area& GetLZArea(int team) const { return m_LandingZoneArea[team]; }
+		const Scene::Area& GetLZArea(int team) const { return (team >= Teams::TeamOne && team < Teams::MaxTeamCount) ? m_LandingZoneArea[team] : m_EmptyLandingZoneArea; }
 
 		/// Sets the width of the landing zone box that follows around a player's
 		/// brain.
 		/// @param player The number of the in-game player we're setting for.
 		/// @param width The width of the box, in pixels. 0 means disabled.
-		void SetBrainLZWidth(int player, int width) { m_BrainLZWidth[player] = width; }
+		void SetBrainLZWidth(int player, int width) {
+			if (player >= Players::PlayerOne && player < Players::MaxPlayerCount) {
+				m_BrainLZWidth[player] = width;
+			}
+		}
 
 		/// Gets the width of the landing zone box that follows around a player's
 		/// brain.
 		/// @param player The number of the player we're getting for.
 		/// @return The width in pixels of the landing zone.
-		int GetBrainLZWidth(int player) const { return m_BrainLZWidth[player]; }
+		int GetBrainLZWidth(int player) const { return (player >= Players::PlayerOne && player < Players::MaxPlayerCount) ? m_BrainLZWidth[player] : 0; }
 
 		/// Created an objective point for one of the teams to show until cleared.
 		/// @param description The team number of the team to give objective. 0 is team #1.
@@ -281,7 +293,11 @@ namespace RTE {
 
 		/// Clears all items from a specific player's override purchase list.
 		/// @param m_PurchaseOverride[player].clear( Which player's override purchase list to clear.
-		void ClearOverridePurchase(int player) { m_PurchaseOverride[player].clear(); }
+		void ClearOverridePurchase(int player) {
+			if (player >= Players::PlayerOne && player < Players::MaxPlayerCount) {
+				m_PurchaseOverride[player].clear();
+			}
+		}
 
 		/// Takes the current order out of a player's buy GUI, creates a Delivery
 		/// based off it, and stuffs it into that player's delivery queue.
@@ -319,7 +335,7 @@ namespace RTE {
 		/// Shows how many deliveries this team has pending.
 		/// @param m_Deliveries[team].size( Which team to check the delivery count for.
 		/// @return The number of deliveries this team has coming.
-		int GetDeliveryCount(int team) { return m_Deliveries[team].size(); }
+		int GetDeliveryCount(int team) { return (team >= Teams::TeamOne && team < Teams::MaxTeamCount) ? static_cast<int>(m_Deliveries[team].size()) : 0; }
 
 		/// Precalculates the player-to-screen index map, counts the number of
 		/// active players etc.
@@ -435,7 +451,7 @@ namespace RTE {
 
 		bool GetRequireClearPathToOrbitSwitchEnabled() const { return m_RequireClearPathToOrbitSwitchEnabled; }
 
-		bool GetTeamTechSwitchEnabled(int team) const { return m_TeamTechSwitchEnabled[team]; }
+		bool GetTeamTechSwitchEnabled(int team) const { return (team >= Teams::TeamOne && team < Teams::MaxTeamCount) ? m_TeamTechSwitchEnabled[team] : false; }
 
 		/// Returns CrabToHumanSpawnRatio for specified module
 		/// @return Crab-To-Human spawn ratio value set for specified module, 0.25 is default.
@@ -484,11 +500,10 @@ namespace RTE {
 			}
 
 			ObjectivePoint(std::string desc, const Vector& pos, int team = -1, ObjectiveArrowDir arrowDir = ARROWDOWN) :
-				m_Description(std::move(desc)),
-				m_ScenePos(pos),
-				m_Team((Teams)team),
-				m_ArrowDir(arrowDir)
-			{}
+			    m_Description(std::move(desc)),
+			    m_ScenePos(pos),
+			    m_Team((Teams)team),
+			    m_ArrowDir(arrowDir) {}
 
 			/// Simply draws this' arrow relative to a point on a bitmap.
 			/// @param pTargetBitmap A pointer to the BITMAP to draw on.
@@ -591,6 +606,8 @@ namespace RTE {
 		std::deque<Delivery> m_Deliveries[Teams::MaxTeamCount];
 		// The box within where landing zones can be put
 		Scene::Area m_LandingZoneArea[Teams::MaxTeamCount];
+		// Empty fallback returned by GetLZArea for invalid team indices
+		Scene::Area m_EmptyLandingZoneArea;
 		// How wide around the brain the automatic LZ is following
 		int m_BrainLZWidth[Players::MaxPlayerCount];
 		// The objective points for each team
@@ -627,7 +644,7 @@ namespace RTE {
 		bool m_RequireClearPathToOrbitSwitchEnabled;
 		bool m_BuyMenuEnabled;
 
-		// The cursor animations for the LZ indicators
+		// The cursor animations for the LZ indicators. Indexed by palette-safe marker index (0-3), never raw team.
 		std::vector<BITMAP*> m_aLZCursor[4];
 		std::array<int, Players::MaxPlayerCount> m_LZCursorWidth; //!< The width of each players' LZ cursor.
 		// The cursor animations for the objective indications

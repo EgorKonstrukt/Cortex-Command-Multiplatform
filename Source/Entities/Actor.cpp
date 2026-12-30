@@ -960,8 +960,8 @@ void Actor::GibThis(const Vector& impactImpulse, MovableObject* movableObjectToI
 	// If this is the actual brain of any player, flash that player's screen when he's now dead
 	if (g_SettingsMan.FlashOnBrainDamage() && g_ActivityMan.IsInActivity()) {
 		int brainOfPlayer = g_ActivityMan.GetActivity()->IsBrainOfWhichPlayer(this);
-		// Only flash if player is human (AI players don't have screens!)
-		if (brainOfPlayer != Players::NoPlayer && g_ActivityMan.GetActivity()->PlayerHuman(brainOfPlayer)) {
+		// Only flash if player is human with a local screen (AI and remote humans don't have local screens)
+		if (brainOfPlayer != Players::NoPlayer && g_ActivityMan.GetActivity()->PlayerHuman(brainOfPlayer) && g_ActivityMan.GetActivity()->ScreenOfPlayer(brainOfPlayer) >= 0) {
 			// Croaked.. flash for a longer period
 			if (m_ToDelete || m_Status == DEAD)
 				g_FrameMan.FlashScreen(g_ActivityMan.GetActivity()->ScreenOfPlayer(brainOfPlayer), g_WhiteColor, 500);
@@ -1133,7 +1133,9 @@ void Actor::PreControllerUpdate() {
 				std::fprintf(f, "RAW id=%d status=%d len=%.0f pos=%.1f,%.1f charH=%.1f", GetUniqueID(), req.status, req.pathLength, m_Pos.m_X, m_Pos.m_Y, m_CharHeight);
 				int ri = 0;
 				for (const Vector& p: req.path) {
-					if (ri++ >= 12) { break; }
+					if (ri++ >= 12) {
+						break;
+					}
 					std::fprintf(f, " rp%d=%.0f,%.0f", ri, p.m_X, p.m_Y);
 				}
 				std::fprintf(f, "\n");
@@ -1364,7 +1366,7 @@ void Actor::Update() {
 	}
 
 	int brainOfPlayer = g_ActivityMan.GetActivity()->IsBrainOfWhichPlayer(this);
-	if (brainOfPlayer != Players::NoPlayer && g_ActivityMan.GetActivity()->PlayerHuman(brainOfPlayer)) {
+	if (brainOfPlayer != Players::NoPlayer && g_ActivityMan.GetActivity()->PlayerHuman(brainOfPlayer) && g_ActivityMan.GetActivity()->ScreenOfPlayer(brainOfPlayer) >= 0) {
 		if (m_PrevHealth - m_Health > 1.5F) {
 			// If this is a brain that's under attack, broadcast an alarm event so that the enemy AI won't dawdle in trying to kill it.
 			g_MovableMan.RegisterAlarmEvent(AlarmEvent(m_Pos, m_Team, 0.5F));
@@ -1408,7 +1410,7 @@ void Actor::FullUpdate() {
 
 void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScreen, bool playerControlled) {
 	// This should indeed be a local var and not alter a member one in a draw func! Can cause nasty jittering etc if multiple sim updates are done without a drawing in between etc
-	m_HUDStack = -m_CharHeight / 2;
+	int hudStack = -m_CharHeight / 2;
 
 	// Only do HUD if on a team
 	if (m_Team < 0) {
@@ -1478,13 +1480,14 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 	}
 
 	// Draw the selection arrow, if controlled and under the arrow's time limit
-	if (m_Controller.IsPlayerControlled() && m_NewControlTmr.GetElapsedSimTimeMS() < ARROWTIME) {
-		draw_sprite(pTargetBitmap, m_apSelectArrow[m_Team], cpuPos.m_X, EaseOut(drawPos.m_Y + m_HUDStack - 60, drawPos.m_Y + m_HUDStack - 20, m_NewControlTmr.GetElapsedSimTimeMS() / (float)ARROWTIME));
+	if (m_Controller.IsPlayerControlled() && m_NewControlTmr.GetElapsedSimTimeMS() < ARROWTIME && !m_apSelectArrow.empty()) {
+		const int arrowIndex = ((m_Team % static_cast<int>(m_apSelectArrow.size())) + static_cast<int>(m_apSelectArrow.size())) % static_cast<int>(m_apSelectArrow.size());
+		draw_sprite(pTargetBitmap, m_apSelectArrow[arrowIndex], cpuPos.m_X, EaseOut(drawPos.m_Y + hudStack - 60, drawPos.m_Y + hudStack - 20, m_NewControlTmr.GetElapsedSimTimeMS() / (float)ARROWTIME));
 	}
 
 	// Draw the alarm exclamation mark if we are alarmed!
 	if (m_AlarmTimer.GetSimTimeLimitProgress() < 0.25) {
-		draw_sprite(pTargetBitmap, m_apAlarmExclamation[m_AgeTimer.AlternateSim(100)], cpuPos.m_X - 3, EaseOut(drawPos.m_Y + m_HUDStack - 10, drawPos.m_Y + m_HUDStack - 25, m_AlarmTimer.GetSimTimeLimitProgress() / 0.25f));
+		draw_sprite(pTargetBitmap, m_apAlarmExclamation[m_AgeTimer.AlternateSim(100)], cpuPos.m_X - 3, EaseOut(drawPos.m_Y + hudStack - 10, drawPos.m_Y + hudStack - 25, m_AlarmTimer.GetSimTimeLimitProgress() / 0.25f));
 	}
 
 	if (pSmallFont && pSymbolFont) {
@@ -1510,29 +1513,29 @@ void Actor::DrawHUD(BITMAP* pTargetBitmap, const Vector& targetPos, int whichScr
 					// Make team icon blink faster as the health goes down
 					int f = m_HeartBeat.AlternateReal(200 + 800 * (MAX(m_Health, 0) / 100)) ? 0 : 1;
 					f = MIN(f, m_pTeamIcon ? m_pTeamIcon->GetFrameCount() - 1 : 1);
-					masked_blit(apIconBitmaps.at(f), pTargetBitmap, 0, 0, drawPos.m_X - apIconBitmaps.at(f)->w - 2, drawPos.m_Y + m_HUDStack - (apIconBitmaps.at(f)->h / 2) + 8, apIconBitmaps.at(f)->w, apIconBitmaps.at(f)->h);
+					masked_blit(apIconBitmaps.at(f), pTargetBitmap, 0, 0, drawPos.m_X - apIconBitmaps.at(f)->w - 2, drawPos.m_Y + hudStack - (apIconBitmaps.at(f)->h / 2) + 8, apIconBitmaps.at(f)->w, apIconBitmaps.at(f)->h);
 				}
 			} else {
 				// Draw death icon
 				str[0] = -39;
 				str[1] = 0;
-				pSymbolFont->DrawAligned(&bitmapInt, drawPos.m_X - 10, drawPos.m_Y + m_HUDStack, str, GUIFont::Left);
+				pSymbolFont->DrawAligned(&bitmapInt, drawPos.m_X - 10, drawPos.m_Y + hudStack, str, GUIFont::Left);
 			}
 
 			std::snprintf(str, sizeof(str), "%.0f", std::ceil(m_Health));
-			pSymbolFont->DrawAligned(&bitmapInt, drawPos.m_X - 0, drawPos.m_Y + m_HUDStack, str, GUIFont::Left);
+			pSymbolFont->DrawAligned(&bitmapInt, drawPos.m_X - 0, drawPos.m_Y + hudStack, str, GUIFont::Left);
 
-			m_HUDStack += -12;
+			hudStack += -12;
 
 			if (IsPlayerControlled()) {
 				if (GetGoldCarried() > 0) {
 					str[0] = m_GoldPicked ? -57 : -58;
 					str[1] = 0;
-					pSymbolFont->DrawAligned(&bitmapInt, drawPos.GetFloorIntX() - 11, drawPos.GetFloorIntY() + m_HUDStack, str, GUIFont::Left);
+					pSymbolFont->DrawAligned(&bitmapInt, drawPos.GetFloorIntX() - 11, drawPos.GetFloorIntY() + hudStack, str, GUIFont::Left);
 					std::snprintf(str, sizeof(str), "%.0f oz", GetGoldCarried());
-					pSmallFont->DrawAligned(&bitmapInt, drawPos.GetFloorIntX() - 0, drawPos.GetFloorIntY() + m_HUDStack + 2, str, GUIFont::Left);
+					pSmallFont->DrawAligned(&bitmapInt, drawPos.GetFloorIntX() - 0, drawPos.GetFloorIntY() + hudStack + 2, str, GUIFont::Left);
 
-					m_HUDStack -= 11;
+					hudStack -= 11;
 				}
 			}
 		}

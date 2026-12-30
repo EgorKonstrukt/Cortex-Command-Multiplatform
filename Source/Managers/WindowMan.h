@@ -253,6 +253,11 @@ namespace RTE {
 		GLuint m_ScreenVBO; //!< Vertex Buffer Object for the screen quad.
 
 		std::unique_ptr<Shader> m_ScreenBlitShader; //!< Blit shader to combine the menu layer and post process layers and show them on screen.
+		std::unique_ptr<Shader> m_GlassBlurShader; //!< Separable Gaussian blur shader used to build the frosted glass backdrop texture.
+		std::shared_ptr<RenderTarget> m_GlassBlurBufferA; //!< Quarter-resolution ping-pong buffer A for the frosted glass blur.
+		std::shared_ptr<RenderTarget> m_GlassBlurBufferB; //!< Quarter-resolution ping-pong buffer B for the frosted glass blur.
+		int m_GlassBlurWidth{0}; //!< Width of the current frosted glass blur buffers.
+		int m_GlassBlurHeight{0}; //!< Height of the current frosted glass blur buffers.
 		std::unique_ptr<Shader> m_ScreenUpscaleShader; //!< Shader used for the sharp-bilinear upscale of the screen buffer to the window.
 
 		bool m_AnyWindowHasFocus; //!< Whether any game window has focus.
@@ -299,6 +304,12 @@ namespace RTE {
 
 		/// Creates the main game window renderer's drawing surface.
 		void CreateBackBufferTexture();
+
+		/// Renders the quarter-resolution separable Gaussian blur used by frosted glass touch menus.
+		/// @param sourceTextureId OpenGL texture id of the scene texture to blur.
+		/// @param sourceWidth Width of the source texture in pixels.
+		/// @param sourceHeight Height of the source texture in pixels.
+		void RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight);
 #pragma endregion
 
 #pragma region Resolution Handling

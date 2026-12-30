@@ -42,6 +42,7 @@ void Activity::Clear() {
 	m_Difficulty = 50;
 	m_CraftOrbitAtTheEdge = false;
 	m_InCampaignStage = -1;
+	m_NetworkCompatible = false;
 	m_PlayerCount = 1;
 	m_TeamCount = 1;
 
@@ -49,6 +50,7 @@ void Activity::Clear() {
 		// Player 1 is active by default, for the editor etc
 		m_IsActive[player] = player == Players::PlayerOne;
 		m_IsHuman[player] = player == Players::PlayerOne;
+		m_IsRemote[player] = false;
 		m_PlayerScreen[player] = (player == Players::PlayerOne) ? Players::PlayerOne : Players::NoPlayer;
 		m_ViewState[player] = ViewState::Normal;
 		m_DeathTimer[player].Reset();
@@ -83,7 +85,14 @@ int Activity::Create() {
 	}
 	for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; ++team) {
 		std::string teamNum = std::to_string(team + 1);
-		m_TeamIcons[team] = *dynamic_cast<const Icon*>(g_PresetMan.GetEntityPreset("Icon", "Team " + teamNum + " Default"));
+		const Icon* defaultTeamIcon = dynamic_cast<const Icon*>(g_PresetMan.GetEntityPreset("Icon", "Team " + teamNum + " Default"));
+		if (!defaultTeamIcon) {
+			// Old data only defines Team 1-4 defaults; reuse them for the remaining slots instead of dereferencing a missing preset.
+			defaultTeamIcon = dynamic_cast<const Icon*>(g_PresetMan.GetEntityPreset("Icon", "Team " + std::to_string((team % 4) + 1) + " Default"));
+		}
+		if (defaultTeamIcon) {
+			m_TeamIcons[team] = *defaultTeamIcon;
+		}
 	}
 	return 0;
 }
@@ -102,6 +111,7 @@ int Activity::Create(const Activity& reference) {
 	m_Difficulty = reference.m_Difficulty;
 	m_CraftOrbitAtTheEdge = reference.m_CraftOrbitAtTheEdge;
 	m_InCampaignStage = reference.m_InCampaignStage;
+	m_NetworkCompatible = reference.m_NetworkCompatible;
 	m_PlayerCount = reference.m_PlayerCount;
 	m_TeamCount = reference.m_TeamCount;
 
@@ -111,6 +121,7 @@ int Activity::Create(const Activity& reference) {
 		m_TeamFundsShare[player] = reference.m_TeamFundsShare[player];
 		m_IsActive[player] = reference.m_IsActive[player];
 		m_IsHuman[player] = reference.m_IsHuman[player];
+		m_IsRemote[player] = reference.m_IsRemote[player];
 		m_PlayerScreen[player] = reference.m_PlayerScreen[player];
 		m_Brain[player] = reference.m_Brain[player];
 		m_HadBrain[player] = reference.m_HadBrain[player];
@@ -151,84 +162,102 @@ int Activity::ReadProperty(const std::string_view& propName, Reader& reader) {
 	MatchProperty("InCampaignStage", { reader >> m_InCampaignStage; });
 	MatchProperty("ActivityState", { m_ActivityState = static_cast<ActivityState>(std::stoi(reader.ReadPropValue())); });
 	MatchProperty("AllowsUserSaving", { reader >> m_AllowsUserSaving; });
-	MatchForwards("TeamOfPlayer1") MatchForwards("TeamOfPlayer2") MatchForwards("TeamOfPlayer3") MatchProperty("TeamOfPlayer4", {
-		for (int playerTeam = Teams::TeamOne; playerTeam < Teams::MaxTeamCount; playerTeam++) {
-			std::string playerTeamNum = std::to_string(playerTeam + 1);
-			if (propName == "TeamOfPlayer" + playerTeamNum) {
-				int team;
-				reader >> team;
-				if (team >= Teams::TeamOne && team < Teams::MaxTeamCount) {
-					m_Team[playerTeam] = team;
-					m_IsActive[playerTeam] = true;
-					if (!m_TeamActive[team]) {
-						m_TeamCount++;
-					}
-					m_TeamActive[team] = true;
-				} else {
-					m_IsActive[playerTeam] = false;
-				}
-				break;
-			}
-		}
-	});
-	MatchForwards("Player1IsHuman") MatchForwards("Player2IsHuman") MatchForwards("Player3IsHuman") MatchProperty("Player4IsHuman", {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
-			std::string playerNum = std::to_string(player + 1);
-			if (propName == "Player" + playerNum + "IsHuman") {
-				reader >> m_IsHuman[player];
-				break;
-			}
-		}
-	});
-	MatchForwards("Team1Name") MatchForwards("Team2Name") MatchForwards("Team3Name") MatchProperty("Team4Name", {
-		for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
-			std::string teamNum = std::to_string(team + 1);
-			if (propName == "Team" + teamNum + "Name") {
-				reader >> m_TeamNames[team];
-				if (!m_TeamActive[team]) {
-					m_TeamCount++;
-				}
-				m_TeamActive[team] = true;
-				break;
-			}
-		}
-	});
-	MatchForwards("Team1Icon") MatchForwards("Team2Icon") MatchForwards("Team3Icon") MatchProperty("Team4Icon", {
-		for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
-			std::string teamNum = std::to_string(team + 1);
-			if (propName == "Team" + teamNum + "Icon") {
-				reader >> m_TeamIcons[team];
-				break;
-			}
-		}
-	});
-	MatchForwards("Team1Funds") MatchForwards("Team2Funds") MatchForwards("Team3Funds") MatchProperty("Team4Funds", {
-		for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
-			std::string teamNum = std::to_string(team + 1);
-			if (propName == "Team" + teamNum + "Funds") {
-				reader >> m_TeamFunds[team];
-				break;
-			}
-		}
-	});
-	MatchForwards("TeamFundsShareOfPlayer1") MatchForwards("TeamFundsShareOfPlayer2") MatchForwards("TeamFundsShareOfPlayer3") MatchProperty("TeamFundsShareOfPlayer4", {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
-			std::string playerNum = std::to_string(player + 1);
-			if (propName == "TeamFundsShareOfPlayer" + playerNum) {
-				reader >> m_TeamFundsShare[player];
-				break;
-			}
-		}
-	});
-	MatchForwards("FundsContributionOfPlayer1") MatchForwards("FundsContributionOfPlayer2") MatchForwards("FundsContributionOfPlayer3") MatchProperty("FundsContributionOfPlayer4", {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
-			std::string playerNum = std::to_string(player + 1);
-			if (propName == "FundsContributionOfPlayer" + playerNum) {
-				reader >> m_FundsContribution[player];
-				break;
-			}
-		}
-	});
+	MatchProperty("NetworkCompatible", { reader >> m_NetworkCompatible; });
+	MatchForwards("TeamOfPlayer1") MatchForwards("TeamOfPlayer2") MatchForwards("TeamOfPlayer3") MatchForwards("TeamOfPlayer4") MatchForwards("TeamOfPlayer5") MatchForwards("TeamOfPlayer6") MatchForwards("TeamOfPlayer7") MatchForwards("TeamOfPlayer8")
+	    MatchForwards("TeamOfPlayer9") MatchForwards("TeamOfPlayer10") MatchForwards("TeamOfPlayer11") MatchForwards("TeamOfPlayer12") MatchForwards("TeamOfPlayer13") MatchForwards("TeamOfPlayer14") MatchForwards("TeamOfPlayer15") MatchProperty("TeamOfPlayer16", {
+		    for (int playerTeam = Teams::TeamOne; playerTeam < Teams::MaxTeamCount; playerTeam++) {
+			    std::string playerTeamNum = std::to_string(playerTeam + 1);
+			    if (propName == "TeamOfPlayer" + playerTeamNum) {
+				    int team;
+				    reader >> team;
+				    if (team >= Teams::TeamOne && team < Teams::MaxTeamCount) {
+					    m_Team[playerTeam] = team;
+					    m_IsActive[playerTeam] = true;
+					    if (!m_TeamActive[team]) {
+						    m_TeamCount++;
+					    }
+					    m_TeamActive[team] = true;
+				    } else {
+					    m_IsActive[playerTeam] = false;
+				    }
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("Player1IsHuman") MatchForwards("Player2IsHuman") MatchForwards("Player3IsHuman") MatchForwards("Player4IsHuman") MatchForwards("Player5IsHuman") MatchForwards("Player6IsHuman") MatchForwards("Player7IsHuman") MatchForwards("Player8IsHuman")
+	    MatchForwards("Player9IsHuman") MatchForwards("Player10IsHuman") MatchForwards("Player11IsHuman") MatchForwards("Player12IsHuman") MatchForwards("Player13IsHuman") MatchForwards("Player14IsHuman") MatchForwards("Player15IsHuman") MatchProperty("Player16IsHuman", {
+		    for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			    std::string playerNum = std::to_string(player + 1);
+			    if (propName == "Player" + playerNum + "IsHuman") {
+				    reader >> m_IsHuman[player];
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("Player1IsRemote") MatchForwards("Player2IsRemote") MatchForwards("Player3IsRemote") MatchForwards("Player4IsRemote") MatchForwards("Player5IsRemote") MatchForwards("Player6IsRemote") MatchForwards("Player7IsRemote") MatchForwards("Player8IsRemote")
+	    MatchForwards("Player9IsRemote") MatchForwards("Player10IsRemote") MatchForwards("Player11IsRemote") MatchForwards("Player12IsRemote") MatchForwards("Player13IsRemote") MatchForwards("Player14IsRemote") MatchForwards("Player15IsRemote") MatchProperty("Player16IsRemote", {
+		    for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			    std::string playerNum = std::to_string(player + 1);
+			    if (propName == "Player" + playerNum + "IsRemote") {
+				    reader >> m_IsRemote[player];
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("Team1Name") MatchForwards("Team2Name") MatchForwards("Team3Name") MatchForwards("Team4Name") MatchForwards("Team5Name") MatchForwards("Team6Name") MatchForwards("Team7Name") MatchForwards("Team8Name")
+	    MatchForwards("Team9Name") MatchForwards("Team10Name") MatchForwards("Team11Name") MatchForwards("Team12Name") MatchForwards("Team13Name") MatchForwards("Team14Name") MatchForwards("Team15Name") MatchProperty("Team16Name", {
+		    for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
+			    std::string teamNum = std::to_string(team + 1);
+			    if (propName == "Team" + teamNum + "Name") {
+				    reader >> m_TeamNames[team];
+				    if (!m_TeamActive[team]) {
+					    m_TeamCount++;
+				    }
+				    m_TeamActive[team] = true;
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("Team1Icon") MatchForwards("Team2Icon") MatchForwards("Team3Icon") MatchForwards("Team4Icon") MatchForwards("Team5Icon") MatchForwards("Team6Icon") MatchForwards("Team7Icon") MatchForwards("Team8Icon")
+	    MatchForwards("Team9Icon") MatchForwards("Team10Icon") MatchForwards("Team11Icon") MatchForwards("Team12Icon") MatchForwards("Team13Icon") MatchForwards("Team14Icon") MatchForwards("Team15Icon") MatchProperty("Team16Icon", {
+		    for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
+			    std::string teamNum = std::to_string(team + 1);
+			    if (propName == "Team" + teamNum + "Icon") {
+				    reader >> m_TeamIcons[team];
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("Team1Funds") MatchForwards("Team2Funds") MatchForwards("Team3Funds") MatchForwards("Team4Funds") MatchForwards("Team5Funds") MatchForwards("Team6Funds") MatchForwards("Team7Funds") MatchForwards("Team8Funds")
+	    MatchForwards("Team9Funds") MatchForwards("Team10Funds") MatchForwards("Team11Funds") MatchForwards("Team12Funds") MatchForwards("Team13Funds") MatchForwards("Team14Funds") MatchForwards("Team15Funds") MatchProperty("Team16Funds", {
+		    for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
+			    std::string teamNum = std::to_string(team + 1);
+			    if (propName == "Team" + teamNum + "Funds") {
+				    reader >> m_TeamFunds[team];
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("TeamFundsShareOfPlayer1") MatchForwards("TeamFundsShareOfPlayer2") MatchForwards("TeamFundsShareOfPlayer3") MatchForwards("TeamFundsShareOfPlayer4") MatchForwards("TeamFundsShareOfPlayer5") MatchForwards("TeamFundsShareOfPlayer6") MatchForwards("TeamFundsShareOfPlayer7") MatchForwards("TeamFundsShareOfPlayer8")
+	    MatchForwards("TeamFundsShareOfPlayer9") MatchForwards("TeamFundsShareOfPlayer10") MatchForwards("TeamFundsShareOfPlayer11") MatchForwards("TeamFundsShareOfPlayer12") MatchForwards("TeamFundsShareOfPlayer13") MatchForwards("TeamFundsShareOfPlayer14") MatchForwards("TeamFundsShareOfPlayer15") MatchProperty("TeamFundsShareOfPlayer16", {
+		    for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			    std::string playerNum = std::to_string(player + 1);
+			    if (propName == "TeamFundsShareOfPlayer" + playerNum) {
+				    reader >> m_TeamFundsShare[player];
+				    break;
+			    }
+		    }
+	    });
+	MatchForwards("FundsContributionOfPlayer1") MatchForwards("FundsContributionOfPlayer2") MatchForwards("FundsContributionOfPlayer3") MatchForwards("FundsContributionOfPlayer4") MatchForwards("FundsContributionOfPlayer5") MatchForwards("FundsContributionOfPlayer6") MatchForwards("FundsContributionOfPlayer7") MatchForwards("FundsContributionOfPlayer8")
+	    MatchForwards("FundsContributionOfPlayer9") MatchForwards("FundsContributionOfPlayer10") MatchForwards("FundsContributionOfPlayer11") MatchForwards("FundsContributionOfPlayer12") MatchForwards("FundsContributionOfPlayer13") MatchForwards("FundsContributionOfPlayer14") MatchForwards("FundsContributionOfPlayer15") MatchProperty("FundsContributionOfPlayer16", {
+		    for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			    std::string playerNum = std::to_string(player + 1);
+			    if (propName == "FundsContributionOfPlayer" + playerNum) {
+				    reader >> m_FundsContribution[player];
+				    break;
+			    }
+		    }
+	    });
 	MatchProperty("GenericSavedValues", { reader >> m_SavedValues; });
 
 	EndPropertyList;
@@ -255,6 +284,8 @@ int Activity::Save(Writer& writer) const {
 	writer << m_ActivityState;
 	writer.NewProperty("AllowsUserSaving");
 	writer << m_AllowsUserSaving;
+	writer.NewProperty("NetworkCompatible");
+	writer << m_NetworkCompatible;
 
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
 		std::string playerNum = std::to_string(player + 1);
@@ -267,6 +298,10 @@ int Activity::Save(Writer& writer) const {
 			writer << m_TeamFundsShare[player];
 			writer.NewProperty("Player" + playerNum + "IsHuman");
 			writer << m_IsHuman[player];
+			if (m_IsRemote[player]) {
+				writer.NewProperty("Player" + playerNum + "IsRemote");
+				writer << m_IsRemote[player];
+			}
 		} else {
 			writer.NewProperty("TeamOfPlayer" + playerNum);
 			writer << Teams::NoTeam;
@@ -327,12 +362,12 @@ int Activity::Start() {
 		m_PlayerController[player].Create(Controller::CIM_PLAYER, player);
 		m_PlayerController[player].SetTeam(m_Team[player]);
 
-		if (m_IsHuman[player]) {
+		if (m_IsHuman[player] && !m_IsRemote[player] && ScreenOfPlayer(player) >= 0) {
 			playerControlled.push_back(player);
 		}
 		m_MessageTimer[player].Reset();
 
-		if (int screenId = ScreenOfPlayer(player); screenId != -1) {
+		if (int screenId = ScreenOfPlayer(player); screenId >= 0 && screenId < c_MaxScreenCount) {
 			g_FrameMan.ClearScreenText(screenId);
 			g_CameraMan.SetScreenOcclusion(Vector(), screenId);
 		}
@@ -368,30 +403,37 @@ void Activity::SetupPlayers() {
 		m_TeamActive[team] = false;
 	}
 
+	int nextLocalScreen = 0;
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 		if (m_IsActive[player]) {
-			m_PlayerCount++;
-			if (!m_TeamActive[m_Team[player]]) {
-				m_TeamCount++;
+			const int team = m_Team[player];
+			if (team < Teams::TeamOne || team >= Teams::MaxTeamCount) {
+				m_IsActive[player] = false;
+			} else {
+				m_PlayerCount++;
+				if (!m_TeamActive[team]) {
+					m_TeamCount++;
+				}
+				m_TeamActive[team] = true;
 			}
-			m_TeamActive[m_Team[player]] = true;
 		}
 
-		// Calculate which screen each human player is using, based on how many non-human players there are before him
+		// Only active local humans get a screen, and local screens are hard-capped at c_MaxScreenCount (4).
+		// Remote humans keep m_IsHuman=true and simulation logic but get screen -1 and no local GUI.
 		int screenIndex = -1;
-		if (m_IsActive[player] && m_IsHuman[player]) {
-			for (int playerToCheck = Players::PlayerOne; playerToCheck < Players::MaxPlayerCount && playerToCheck <= player; ++playerToCheck) {
-				if (m_IsActive[playerToCheck] && m_IsHuman[playerToCheck]) {
-					screenIndex++;
-				}
-			}
+		if (m_IsActive[player] && m_IsHuman[player] && !m_IsRemote[player] && nextLocalScreen < static_cast<int>(c_MaxScreenCount)) {
+			screenIndex = nextLocalScreen++;
 		}
 		m_PlayerScreen[player] = screenIndex;
 	}
 }
 
 bool Activity::DeactivatePlayer(int playerToDeactivate) {
-	if (playerToDeactivate < Players::PlayerOne || playerToDeactivate >= Players::MaxPlayerCount || !m_IsActive[playerToDeactivate] || !m_TeamActive[m_Team[playerToDeactivate]]) {
+	if (playerToDeactivate < Players::PlayerOne || playerToDeactivate >= Players::MaxPlayerCount || !m_IsActive[playerToDeactivate]) {
+		return false;
+	}
+	const int playerTeam = m_Team[playerToDeactivate];
+	if (playerTeam < Teams::TeamOne || playerTeam >= Teams::MaxTeamCount || !m_TeamActive[playerTeam]) {
 		return false;
 	}
 
@@ -409,6 +451,8 @@ bool Activity::DeactivatePlayer(int playerToDeactivate) {
 		m_TeamCount--;
 	}
 	m_IsActive[playerToDeactivate] = false;
+	m_IsRemote[playerToDeactivate] = false;
+	m_PlayerScreen[playerToDeactivate] = Players::NoPlayer;
 	m_PlayerCount--;
 
 	return true;
@@ -445,6 +489,7 @@ int Activity::AddPlayer(int playerToAdd, bool isHuman, int team, float funds, co
 	m_IsActive[playerToAdd] = true;
 
 	m_IsHuman[playerToAdd] = isHuman;
+	m_IsRemote[playerToAdd] = false;
 	m_Team[playerToAdd] = team;
 	m_TeamFunds[team] += funds;
 	m_FundsContribution[playerToAdd] = funds;
@@ -456,6 +501,8 @@ void Activity::ClearPlayers(bool resetFunds) {
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 		m_IsActive[player] = false;
 		m_IsHuman[player] = false;
+		m_IsRemote[player] = false;
+		m_PlayerScreen[player] = Players::NoPlayer;
 
 		if (resetFunds) {
 			m_FundsContribution[player] = 0;
@@ -494,8 +541,11 @@ void Activity::SetTeamOfPlayer(int player, int team) {
 }
 
 int Activity::PlayerOfScreen(int screen) const {
+	if (screen < 0 || screen >= static_cast<int>(c_MaxScreenCount)) {
+		return Players::NoPlayer;
+	}
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		if (m_PlayerScreen[player] == screen) {
+		if (m_IsActive[player] && m_IsHuman[player] && !m_IsRemote[player] && m_PlayerScreen[player] == screen) {
 			return player;
 		}
 	}
@@ -589,7 +639,10 @@ float Activity::GetPlayerFundsShare(int player) const {
 }
 
 void Activity::SetPlayerBrain(Actor* newBrain, int player) {
-	if ((player >= Players::PlayerOne && player < Players::MaxPlayerCount) && newBrain) {
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
+		return;
+	}
+	if (newBrain) {
 		if (newBrain->GetTeam() != m_Team[player]) {
 			newBrain->SetTeam(m_Team[player]);
 		}
@@ -809,11 +862,15 @@ void Activity::HandleCraftEnteringOrbit(ACraft* orbitedCraft) {
 		if (m_IsActive[player]) {
 			if (brainOnBoard && orbitedCraft == GetPlayerBrain(static_cast<Players>(player))) {
 				m_BrainEvacuated[player] = true;
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(static_cast<Players>(player)));
-				g_FrameMan.SetScreenText("YOUR BRAIN HAS BEEN EVACUATED BACK INTO ORBIT!", ScreenOfPlayer(static_cast<Players>(player)), 0, 3500);
+				if (const int screenId = ScreenOfPlayer(static_cast<Players>(player)); screenId >= 0 && screenId < c_MaxScreenCount) {
+					g_FrameMan.ClearScreenText(screenId);
+					g_FrameMan.SetScreenText("YOUR BRAIN HAS BEEN EVACUATED BACK INTO ORBIT!", screenId, 0, 3500);
+				}
 			} else if (m_Team[player] == orbitedCraftTeam && totalValue > 0.0F) {
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(static_cast<Players>(player)));
-				g_FrameMan.SetScreenText(messageString, ScreenOfPlayer(static_cast<Players>(player)), 0, 3500);
+				if (const int screenId = ScreenOfPlayer(static_cast<Players>(player)); screenId >= 0 && screenId < c_MaxScreenCount) {
+					g_FrameMan.ClearScreenText(screenId);
+					g_FrameMan.SetScreenText(messageString, screenId, 0, 3500);
+				}
 				m_MessageTimer[player].Reset();
 			}
 		}
@@ -877,7 +934,9 @@ void Activity::SwitchToPrevOrNextActor(bool nextActor, int player, int team, con
 void Activity::Update() {
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 		if (m_MessageTimer[player].IsPastSimMS(5000)) {
-			g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+			if (const int screenId = ScreenOfPlayer(player); screenId >= 0 && screenId < c_MaxScreenCount) {
+				g_FrameMan.ClearScreenText(screenId);
+			}
 		}
 		if (m_IsActive[player]) {
 			m_PlayerController[player].Update();

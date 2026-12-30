@@ -19,30 +19,26 @@ runs:
       run: |
         zip --must-match -j CortexCommand.windows.zip \
           release/Cortex\ Command*/Cortex\ Command*.exe \
-          release/Cortex\ Command*/Cortex\ Command*.pdb \
-          external/lib/win/fmod.dll
+          release/Cortex\ Command*/Cortex\ Command*.pdb
 
     - name: Compress Linux Release
       shell: bash
       run: |
         chmod +x "release/CortexCommand (Linux)/CortexCommand.AppImage"
         zip --must-match -j CortexCommand.linux.zip \
-          "release/CortexCommand (Linux)/CortexCommand.AppImage" \
-          external/lib/linux/x86_64/libfmod.so*
+          "release/CortexCommand (Linux)/CortexCommand.AppImage"
 
     - name: Compress OSX ARM64 Release
       shell: bash
       run: |
         zip --must-match -j CortexCommand.macos-arm64.zip \
-          "release/CortexCommand (macOS ARM64)/CortexCommand-arm64.tar" \
-          external/lib/macos/libfmod.dylib
+          "release/CortexCommand (macOS ARM64)/CortexCommand-arm64.tar"
 
     - name: Compress OSX x86_64 Release
       shell: bash
       run: |
         zip --must-match -j CortexCommand.macos-x86_64.zip \
-          "release/CortexCommand (macOS x86_64)/CortexCommand-x86_64.tar" \
-          external/lib/macos/libfmod.dylib
+          "release/CortexCommand (macOS x86_64)/CortexCommand-x86_64.tar"
 
     - name: Package Data files
       shell: bash

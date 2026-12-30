@@ -70,6 +70,27 @@
     <ClInclude Include="Source\System\ContentFile.h">
       <Filter>System</Filter>
     </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioChannel.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioClip.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioDsp.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioEngine.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioTypes.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\Audio\AudioVoiceManager.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="external\sources\miniaudio-0.11.26\miniaudio.h">
+      <Filter>System</Filter>
+    </ClInclude>
     <ClInclude Include="Source\System\DataModule.h">
       <Filter>System</Filter>
     </ClInclude>
@@ -89,6 +110,21 @@
       <Filter>System</Filter>
     </ClInclude>
     <ClInclude Include="Source\System\DeterminismChecker.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\PlayerInputFrame.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\PlayerColorTable.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\SelfTest.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\InputScript.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\SimConfig.h">
       <Filter>System</Filter>
     </ClInclude>
     <ClInclude Include="Source\System\System.h">
@@ -241,6 +277,18 @@
     <ClInclude Include="Source\GUI\GUIUtil.h">
       <Filter>GUI</Filter>
     </ClInclude>
+    <ClInclude Include="Source\GUI\TouchUI.h">
+      <Filter>GUI</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\GUI\UIFramework.h">
+      <Filter>GUI</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\GUI\UIAnimation.h">
+      <Filter>GUI</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\GUI\UIGroupAnimation.h">
+      <Filter>GUI</Filter>
+    </ClInclude>
     <ClInclude Include="Source\GUI\imgui\imgui.h">
       <Filter>GUI\imgui</Filter>
     </ClInclude>
@@ -389,6 +437,9 @@
       <Filter>Activities</Filter>
     </ClInclude>
     <ClInclude Include="Source\Activities\GibEditor.h">
+      <Filter>Activities</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\Activities\NetGameActivity.h">
       <Filter>Activities</Filter>
     </ClInclude>
     <ClInclude Include="Source\Activities\SceneEditor.h">
@@ -673,6 +724,27 @@
     <ClCompile Include="Source\System\ContentFile.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="Source\System\Audio\AudioChannel.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\AudioClip.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\AudioDsp.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\AudioEngine.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\AudioVoiceManager.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\miniaudio_impl.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\Audio\stb_vorbis_impl.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="Source\System\DataModule.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -686,6 +758,21 @@
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\DeterminismChecker.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\PlayerInputFrame.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\PlayerColorTable.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\SelfTest.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\InputScript.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\SimConfig.cpp">
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\System.cpp">
@@ -983,6 +1070,9 @@
       <Filter>Activities</Filter>
     </ClCompile>
     <ClCompile Include="Source\Activities\GibEditor.cpp">
+      <Filter>Activities</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\Activities\NetGameActivity.cpp">
       <Filter>Activities</Filter>
     </ClCompile>
     <ClCompile Include="Source\Activities\SceneEditor.cpp">

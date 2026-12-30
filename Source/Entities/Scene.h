@@ -368,12 +368,12 @@ namespace RTE {
 		/// @param team Which team to get the unseen layer for. (default: Activity::TeamOne)
 		/// @return A pointer to the SceneLayer representing what hasn't been seen by a
 		/// specific team yet. Ownership is NOT transferred!
-		SceneLayer* GetUnseenLayer(int team = Activity::TeamOne) const { return team != Activity::NoTeam ? m_apUnseenLayer[team] : 0; }
+		SceneLayer* GetUnseenLayer(int team = Activity::TeamOne) const { return (team >= Activity::TeamOne && team < Activity::MaxTeamCount) ? m_apUnseenLayer[team] : nullptr; }
 
 		/// Gets the list of pixels that have been seen on a team's unseen layer.
 		/// @param team Which team to get the unseen layer for. (default: Activity::TeamOne)
 		/// @return The list of pixel coordinates in the unseen layer's scale.
-		std::list<Vector>& GetSeenPixels(int team = Activity::TeamOne) { return m_SeenPixels[team]; }
+		std::list<Vector>& GetSeenPixels(int team = Activity::TeamOne) { return (team >= Activity::TeamOne && team < Activity::MaxTeamCount) ? m_SeenPixels[team] : m_EmptySeenPixels; }
 
 		/// Clears the pixels that have been seen on a team's unseen layer.
 		/// @param team Which team to get the unseen layer for. (default: Activity::TeamOne)
@@ -621,12 +621,16 @@ namespace RTE {
 		/// Tells whether a specific team has scheduled an orbital Scan of this.
 		/// @param team The team to check for.
 		/// @return Whether the scan has been scheduled and paid for.
-		bool IsScanScheduled(int team) const { return m_ScanScheduled[team]; }
+		bool IsScanScheduled(int team) const { return (team >= Activity::TeamOne && team < Activity::MaxTeamCount) ? m_ScanScheduled[team] : false; }
 
 		/// Sets this to be orbitally scanned by a specific team on next load.
 		/// @param team The team to schedule the scan for.
 		/// @param scan Whether to actually schedule the scan or clear it. (default: true)
-		void SetScheduledScan(int team, bool scan = true) { m_ScanScheduled[team] = scan; }
+		void SetScheduledScan(int team, bool scan = true) {
+			if (team >= Activity::TeamOne && team < Activity::MaxTeamCount) {
+				m_ScanScheduled[team] = scan;
+			}
+		}
 
 		/// Recalculates all of the pathfinding data. This is very expensive, so
 		/// do very rarely!
@@ -759,6 +763,8 @@ namespace RTE {
 		SceneLayer* m_apUnseenLayer[Activity::MaxTeamCount];
 		// Which pixels of the unseen map have just been revealed this frame, in the coordinates of the unseen map
 		std::list<Vector> m_SeenPixels[Activity::MaxTeamCount];
+		// Empty fallback returned by GetSeenPixels for invalid team indices
+		std::list<Vector> m_EmptySeenPixels;
 		// Pixels on the unseen map deemed to be orphans and cleaned up, will be moved to seen pixels next update
 		std::list<Vector> m_CleanedPixels[Activity::MaxTeamCount];
 		// Whether this Scene is scheduled to be orbitally scanned by any team

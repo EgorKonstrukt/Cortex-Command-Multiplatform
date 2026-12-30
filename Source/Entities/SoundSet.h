@@ -9,7 +9,7 @@ namespace RTE {
 	/// Self-contained struct defining an individual sound in a SoundSet.
 	struct SoundData {
 		ContentFile SoundFile;
-		FMOD::Sound* SoundObject;
+		AudioClip* SoundObject;
 		Vector Offset = Vector();
 		float MinimumAudibleDistance = 0.0F;
 		float AttenuationStartDistance = -1.0F;
@@ -48,7 +48,7 @@ namespace RTE {
 #pragma endregion
 
 #pragma region INI Handling
-		/// Handles reading a SoundData from INI, loading it in as a ContentFile and into FMOD, and reading any of its subproperties.
+		/// Handles reading a SoundData from INI, loading it in as a ContentFile and into the audio clip cache, and reading any of its subproperties.
 		/// Does not add the created SoundData to a this SoundSet.
 		/// @param reader A Reader lined up to the value of the property to be read.
 		/// @return SoundData for the newly read sound.
@@ -138,10 +138,10 @@ namespace RTE {
 		/// @param onlyGetSelectedSoundData Whether to only get SoundData that is currently selected, or to get all SoundData in this SoundSet.
 		void GetFlattenedSoundData(std::vector<const SoundData*>& flattenedSoundData, bool onlyGetSelectedSoundData) const;
 
-		/// Gets the first SoundData in this SoundSet or its SubSoundSets that has the given FMOD sound, in the same order as GetFlattenedSoundData gives them, without flattening them all.
-		/// @param sound The FMOD sound to find the SoundData of.
+		/// Gets the first SoundData in this SoundSet or its SubSoundSets that has the given audio clip, in the same order as GetFlattenedSoundData gives them, without flattening them all.
+		/// @param sound The audio clip to find the SoundData of.
 		/// @return The SoundData that has the sound, or nullptr if none does.
-		const SoundData* FindSoundData(const FMOD::Sound* sound) const;
+		const SoundData* FindSoundData(const AudioClip* sound) const;
 
 		/// Gets the vector of SubSoundSets for this SoundSet.
 		/// @return The vector of SubSoundSets for this SoundSet.

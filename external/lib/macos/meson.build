@@ -1,2 +1,1 @@
-fmod = compiler.find_library('fmod', dirs:meson.current_source_dir())
-deps += fmod
+# No bundled macOS runtime libraries are required anymore; audio uses vendored miniaudio/stb_vorbis.

@@ -150,7 +150,11 @@ void InputScheme::ResetToPlayerDefaults(Players player) {
 			SetPreset(InputPreset::PresetGenericDualAnalog);
 			break;
 		default:
-			RTEAbort("Invalid Player passed into InputScheme::ResetToDefault!");
+			// Logical slots beyond the 4 local slots have no local hardware default; keep them deterministic and inert
+			// instead of aborting. Remote/lockstep input comes from injected frames, not local devices.
+			m_ActiveDevice = InputDevice::DEVICE_KEYB_ONLY;
+			m_DeviceID.keyboard = {0};
+			SetPreset(InputPreset::PresetArrowKeys);
 			break;
 	}
 	m_JoystickDeadzoneType = DeadZoneType::CIRCLE;
@@ -170,7 +174,7 @@ void InputScheme::SetDevice(InputDevice activeDevice) {
 }
 
 void InputScheme::ResetDeviceID() {
-	switch(m_ActiveDevice) {
+	switch (m_ActiveDevice) {
 		case DEVICE_KEYB_ONLY:
 			m_DeviceID.keyboard = 0;
 			break;

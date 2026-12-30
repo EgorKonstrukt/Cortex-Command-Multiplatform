@@ -20,8 +20,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  clang-format:
+    uses: ./.github/workflows/clang-format.yml
+
   meson:
     uses: ./.github/workflows/meson.yml
 
   msbuild:
     uses: ./.github/workflows/msbuild.yml
+
+  determinism:
+    name: Determinism suite (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Build and run determinism suite
+        shell: pwsh
+        run: ./scripts/build.ps1 -Target Windows -Configuration Final -RunTests
+
+      - name: Run extended scripted + windowed determinism suite
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path Userdata | Out-Null
+          if (-not (Test-Path -LiteralPath 'Userdata/Settings.ini')) {
+            [System.IO.File]::WriteAllText((Join-Path $PWD 'Userdata/Settings.ini'), "SettingsMan`n")
+          }
+          python Tools/determinism_test.py --exe "Cortex Command.exe" --seeds 0 1 2 --updates 1500 --verify-windowed --jobs 2 --scripted-inputs
+
+  determinism-linux:
+    name: Determinism suite (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -yq
+          sudo apt-get install --no-install-recommends -y wget liballegro4-dev libloadpng4-dev libflac++-dev luajit-5.1-dev liblua5.2-dev libminizip-dev liblz4-dev libpng++-dev libx11-dev libtbb-dev libsdl2-dev libsdl2-image-dev libopengl-dev libfuse2 ninja-build ccache xvfb
+          python -m pip install meson
+
+      - name: Build Linux
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          meson setup build --buildtype=release -Ddebug_type=release -Db_lto=false -Db_pch=false
+          meson compile -C build
+
+      - name: Run scripted determinism suite (headless + windowed via Xvfb)
+        run: |
+          mkdir -p Userdata
+          printf 'SettingsMan\n' > Userdata/Settings.ini
+          xvfb-run -a python Tools/determinism_test.py --exe build/CortexCommand --seeds 0 1 2 --updates 1500 --verify-windowed --jobs 2 --scripted-inputs

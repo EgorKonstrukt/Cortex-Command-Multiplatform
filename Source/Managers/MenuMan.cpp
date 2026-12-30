@@ -46,14 +46,14 @@ void MenuMan::Initialize(bool firstTimeInit) {
 		m_MenuRenderScale = std::max(1.0F, g_WindowMan.GetRenderScale());
 	}
 
-	if (m_MenuRenderScale > 1.01F) {
+	// The unified UI always renders menus into the dedicated high-resolution frame buffer on both desktop and Android.
+	// This keeps frosted glass, alpha fades and crisp animations identical on every platform.
+	{
 		const int highResWidth = std::max(1, g_WindowMan.GetRenderResX());
 		const int highResHeight = std::max(1, g_WindowMan.GetRenderResY());
 		m_HighResMenuBitmap = create_bitmap_ex(32, highResWidth, highResHeight);
 		clear_to_color(m_HighResMenuBitmap, 0);
 		m_GUIScreen = std::make_unique<AllegroScreen>(m_HighResMenuBitmap, m_MenuRenderScale);
-	} else {
-		m_GUIScreen = std::make_unique<AllegroScreen>(g_FrameMan.GetBackBuffer32());
 	}
 
 	if (firstTimeInit) {
@@ -109,8 +109,10 @@ void MenuMan::SetActiveMenu() {
 		switch (m_ActiveMenu) {
 			case ActiveMenu::ScenarioMenuActive:
 				m_ScenarioMenu->SetEnabled(m_TitleScreen->GetPlanetPos(), m_TitleScreen->GetPlanetRadius());
+				m_TitleScreen->SetPlanetViewTransform(m_ScenarioMenu->GetPlanetViewOffset(), m_ScenarioMenu->GetPlanetViewZoom());
 				break;
 			case ActiveMenu::MetaGameMenuActive:
+				m_TitleScreen->SetPlanetViewTransform(Vector(), 1.0F);
 				g_MetaMan.GetGUI()->SetPlanetInfo(m_TitleScreen->GetPlanetPos(), m_TitleScreen->GetPlanetRadius());
 				g_MetaMan.GetGUI()->SetEnabled();
 				break;
@@ -127,6 +129,7 @@ void MenuMan::SetActiveMenu() {
 				}
 				break;
 			default:
+				m_TitleScreen->SetPlanetViewTransform(Vector(), 1.0F);
 				break;
 		}
 	}
@@ -242,6 +245,7 @@ void MenuMan::UpdateScenarioMenu() const {
 		default:
 			break;
 	}
+	m_TitleScreen->SetPlanetViewTransform(m_ScenarioMenu->GetPlanetViewOffset(), m_ScenarioMenu->GetPlanetViewZoom());
 }
 
 bool MenuMan::UpdateMetaGameMenu() const {
@@ -328,8 +332,8 @@ void MenuMan::Draw() const {
 				draw_sprite(g_FrameMan.GetBackBuffer32(), deviceIcon, mouseX + (deviceIcon->w / 2), mouseY - (deviceIcon->h / 5));
 			}
 		}
-		// Show which joysticks are detected by the game.
-		for (int playerIndex = Players::PlayerOne; playerIndex < Players::MaxPlayerCount; playerIndex++) {
+		// Show which joysticks are detected by the game (local slots only, max 4).
+		for (int playerIndex = Players::PlayerOne; playerIndex < c_MaxLocalPlayerCount; playerIndex++) {
 			if (g_UInputMan.JoystickActive(playerIndex)) {
 				int matchedDevice = InputDevice::DEVICE_GAMEPAD_1 + playerIndex;
 				if (matchedDevice != device) {

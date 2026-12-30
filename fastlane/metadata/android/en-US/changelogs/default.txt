@@ -1,0 +1,1 @@
+Cortex Command Multiplatform update. See the GitHub release notes for the full changelog: https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform/releases

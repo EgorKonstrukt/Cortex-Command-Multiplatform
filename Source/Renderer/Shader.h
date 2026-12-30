@@ -47,6 +47,16 @@ namespace RTE {
 
 		/// Disables this shader and sets up the default raylib shader. Flushes the active batch and clears bound textures.
 		void End() const;
+
+		/// Rewrites a desktop GLSL 330 core shader source into OpenGL ES 3 GLSL source.
+		/// Removes the desktop #version line and all #extension directives, hoists `#version 300 es`, and for fragment shaders adds a conditional GL_KHR_blend_equation_advanced enable followed by precision declarations.
+		/// @param source
+		/// The shader source string. Inputs without a `#version 330 core` line are returned unchanged.
+		/// @param isFragment
+		/// Whether the source is a fragment shader.
+		/// @return
+		/// The transformed shader source.
+		static std::string PreprocessSourceForOpenGLES(const std::string& source, bool isFragment);
 #pragma region Uniform handling
 		/// Returns the location of a uniform given by name.
 		/// @param name

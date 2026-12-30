@@ -2,6 +2,7 @@
 #include "GUIButton.h"
 #include "AllegroBitmap.h"
 #include "GUILabel.h"
+#include "UIAnimation.h"
 
 using namespace RTE;
 
@@ -238,7 +239,51 @@ void GUIButton::Draw(GUIScreen* Screen) {
 		BuildBitmap();
 	}
 
-	m_DrawBitmap->DrawTrans(Screen->GetBitmap(), m_X, m_Y, &Rect);
+	// Procedural spring animations: staggered slide-up entrance, smooth hover growth and tactile press squash.
+	// Procedural entrance: smooth alpha fade-in paired with an eased spring slide from alternating screen sides.
+	// Hover growth and tactile press squash are layered on top once the button is visible.
+	const double now = UIAnimation::NowSeconds();
+	if (m_AnimLastSeen < 0.0 || now - m_AnimLastSeen > 0.18) {
+		m_AnimLastTime = static_cast<float>(now);
+		m_AnimHover = 0.0F;
+		m_AnimPress = 0.0F;
+		// Top-to-bottom cascade delay (grayscale capped so long panels do not stall their lowest controls).
+		const float stagger = std::clamp(static_cast<float>(std::max(0, m_Y)) / 600.0F * 0.20F, 0.0F, 0.22F);
+		m_AnimAppearStart = now + static_cast<double>(stagger);
+	}
+	m_AnimLastSeen = now;
+	const float deltaTime = UIAnimation::FrameDelta(m_AnimLastTime);
+	m_AnimHover = UIAnimation::ExpSmooth(m_AnimHover, (m_Over || m_GotFocus) && m_Enabled ? 1.0F : 0.0F, 16.0F, deltaTime);
+	m_AnimPress = UIAnimation::ExpSmooth(m_AnimPress, (m_Pushed && m_Enabled) ? 1.0F : 0.0F, 28.0F, deltaTime);
+
+	constexpr float entranceDuration = 0.44F;
+	const float rawElapsed = static_cast<float>((now - m_AnimAppearStart) / entranceDuration);
+	const float slideT = UIAnimation::EaseOutBack(UIAnimation::Clamp01(rawElapsed));
+	const float fadeT = UIAnimation::EaseOutCubic(UIAnimation::Clamp01(static_cast<float>((now - m_AnimAppearStart) / (entranceDuration * 0.70F))));
+	const float opacity = fadeT;
+
+	if (opacity <= 0.004F) {
+		return;
+	}
+
+	// Buttons enter from the left and right sides, alternating down the screen so groups fan in from both edges.
+	const bool fromRight = ((((m_Y / 54) + (m_X / 180)) & 1) != 0);
+	const float slideDistance = fromRight ? 58.0F : -58.0F;
+	const float remaining = 1.0F - slideT;
+	const int slideX = static_cast<int>(std::lround(slideDistance * remaining));
+	const int slideY = 0;
+	const float appearScale = 0.93F + 0.07F * UIAnimation::Clamp01(slideT);
+	const float scale = (1.0F + 0.018F * m_AnimHover - 0.055F * m_AnimPress) * appearScale;
+
+	const int destWidth = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_Width) * scale)));
+	const int destHeight = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_Height) * scale)));
+	const int destX = m_X + (m_Width - destWidth) / 2 + slideX;
+	const int destY = m_Y + (m_Height - destHeight) / 2 + slideY;
+	if (opacity < 0.995F || destWidth != m_Width || destHeight != m_Height || slideX != 0 || slideY != 0) {
+		m_DrawBitmap->DrawTransScaledRectFaded(Screen->GetBitmap(), destX, destY, destWidth, destHeight, &Rect, opacity);
+	} else {
+		m_DrawBitmap->DrawTrans(Screen->GetBitmap(), m_X, m_Y, &Rect);
+	}
 
 	GUIPanel::Draw(Screen);
 }

@@ -7,6 +7,7 @@
 
 namespace RTE {
 	class Vector;
+	class AudioClip;
 	struct SoundData;
 	class SoundSet;
 
@@ -18,7 +19,7 @@ namespace RTE {
 		SerializableOverrideMethods;
 		ClassInfoGetters;
 
-		/// The FMOD channelgroup/bus this sound routes through.
+		/// The audio bus this sound routes through.
 		enum BusRouting {
 			SFX = 0, // Default diegetic bus for general game SFX.
 			UI = 1, // Menu sounds and other things that shouldn't be affected by diegetic sound processing.
@@ -105,10 +106,10 @@ namespace RTE {
 		/// @return The currently playing sounds hashes.
 		std::vector<std::size_t> GetSelectedSoundHashes() const;
 
-		/// Gets the SoundData object that corresponds to the given FMOD::Sound. If the sound can't be found, it returns a null pointer.
-		/// @param sound The FMOD::Sound to search for.
+		/// Gets the SoundData object that corresponds to the given AudioClip. If the sound can't be found, it returns a null pointer.
+		/// @param sound The AudioClip to search for.
 		/// @return A pointer to the corresponding SoundData or a null pointer.
-		const SoundData* GetSoundDataForSound(const FMOD::Sound* sound) const;
+		const SoundData* GetSoundDataForSound(const AudioClip* sound) const;
 
 		/// Gets the channels playing sounds from this SoundContainer.
 		/// @return The channels currently being used.
@@ -227,8 +228,8 @@ namespace RTE {
 		/// @return Whether this SoundContainer's attenuation setting was successful.
 		void SetPosition(const Vector& newPosition);
 
-		/// Gets the real audible volume sounds in this SoundContainer are currently playing at, if any. Accounts for literally everything, including game volume.
-		/// @return The real audible volume the sounds in this SoundContainer are played at.
+		/// Gets the channel-level audible volume this SoundContainer's sounds are currently playing at, if any. Accounts for channel volume, fade and mute, but not master/bus volume or mute (so muted master or music bus does not make the container appear finished).
+		/// @return The audible volume the sounds in this SoundContainer are played at.
 		float GetAudibleVolume() const;
 
 		/// Gets the volume the sounds in this SoundContainer are played at. Note that this does not factor volume changes due to the SoundContainer's position.
@@ -330,8 +331,8 @@ namespace RTE {
 #pragma region Miscellaneous
 		/// Updates all sound properties to match this SoundContainer's settings.
 		/// Necessary because sounds loaded from ini seem to be used directly instead of loaded from PresetMan, so their correctness can't be guaranteed when they're played.
-		/// @return The FMOD_RESULT for updating all of the SoundContainer's sounds' properties. If it's not FMOD_OK, something went wrong.
-		FMOD_RESULT UpdateSoundProperties();
+		/// @return Whether all of the SoundContainer's sounds' properties were valid and updated successfully.
+		bool UpdateSoundProperties();
 #pragma endregion
 
 	private:
@@ -347,7 +348,7 @@ namespace RTE {
 		BusRouting m_BusRouting; //!< What bus this sound routes to.
 
 		bool m_Immobile; //!< Whether this SoundContainer's sounds should be treated as immobile, i.e. not affected by 3D sound effects.
-		float m_AttenuationStartDistance; //!< The distance away from the AudioSystem listener to start attenuating this sound. Attenuation follows FMOD 3D Inverse roll-off model.
+		float m_AttenuationStartDistance; //!< The distance away from the AudioSystem listener to start attenuating this sound. Attenuation follows the 3D inverse roll-off model.
 		float m_CustomPanValue; //!< Custom stereo pan value using a Pan DSP on top of the basic spatialization.
 		float m_PanningStrengthMultiplier; //!< Multiplier for panning strength.
 		int m_Loops; //!< Number of loops (repeats) the SoundContainer's sounds should play when played. 0 means it plays once, -1 means it plays until stopped.

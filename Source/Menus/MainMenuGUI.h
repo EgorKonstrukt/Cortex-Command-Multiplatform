@@ -6,6 +6,8 @@
 #include "SettingsGUI.h"
 #include "ModManagerGUI.h"
 
+#include "UIGroupAnimation.h"
+
 #include <array>
 
 namespace RTE {
@@ -129,9 +131,22 @@ namespace RTE {
 		std::array<GUICollectionBox*, MenuScreen::ScreenCount> m_MainMenuScreens;
 		std::array<GUIButton*, MenuButton::ButtonCount> m_MainMenuButtons;
 
+		// Procedural group transition for the active menu screen.
+		RTE::UIAnimation::GroupTransition m_ScreenTransition;
+		float m_AnimLastTime{0.0F};
+
+		/// Starts the eased horizontal slide-in entrance for a menu screen group.
+		/// @param box The screen container box to animate.
+		/// @param offsetX Horizontal offset at the start of the animation.
+		/// @param duration Duration in seconds.
+		void PlayGroupEntrance(GUICollectionBox* box, float offsetX = 30.0F, float duration = 0.32F);
+
 #pragma region Create Breakdown
 		/// Creates all the elements that compose the main menu screen.
 		void CreateMainScreen();
+
+		/// Applies the touch-first layout to the main menu screen on Android.
+		void LayoutTouchMainScreen();
 
 		/// Creates all the elements that compose the MetaGame notice menu screen.
 		void CreateMetaGameNoticeScreen();

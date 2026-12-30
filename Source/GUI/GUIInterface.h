@@ -109,6 +109,9 @@ namespace RTE {
 		/// @param width Target width of the bitmap.
 		/// @param height Target height of the bitmap.
 		virtual void DrawTransScaled(GUIBitmap* destBitmap, int destX, int destY, int width, int height) = 0;
+
+		/// Draw a scaled section of this bitmap onto another bitmap ignoring color-keyed pixels.
+		virtual void DrawTransScaledRect(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect) = 0;
 #pragma endregion
 
 #pragma region Primitive Drawing
@@ -128,6 +131,32 @@ namespace RTE {
 		/// @param color Color to draw this rectangle with.
 		/// @param filled Whether to fill the rectangle with the set color or not.
 		virtual void DrawRectangle(int posX, int posY, int width, int height, unsigned long color, bool filled) = 0;
+
+		/// Marks every pixel matching the given RGB color with a glass alpha marker (alpha bytes 1..254 are reserved for frosted-glass surfaces).
+		/// @param color RGB tint color to match.
+		/// @param alpha Glass marker alpha (1..254).
+		virtual void MarkColorAsGlass(unsigned long color, unsigned char alpha) {}
+
+		/// Fills a rectangle with a frosted-glass marker pixel (RGB tint with an intermediate alpha marker).
+		/// @param posX Position on X axis.
+		/// @param posY Position on Y axis.
+		/// @param width Width of rectangle.
+		/// @param height Height of rectangle.
+		/// @param color RGB tint color.
+		/// @param alpha Glass marker alpha (1..254).
+		virtual void DrawGlassRectangle(int posX, int posY, int width, int height, unsigned long color, unsigned char alpha) {}
+
+		/// Draws a source rectangle scaled into a destination rectangle with an extra opacity multiplier (for alpha fade animations).
+		/// @param destBitmap Destination bitmap to draw onto.
+		/// @param destX Destination X position.
+		/// @param destY Destination Y position.
+		/// @param width Destination width.
+		/// @param height Destination height.
+		/// @param srcPosAndSizeRect Source rectangle, or nullptr for the whole bitmap.
+		/// @param opacity Opacity multiplier in 0..1.
+		virtual void DrawTransScaledRectFaded(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect, float opacity) {
+			DrawTransScaledRect(destBitmap, destX, destY, width, height, srcPosAndSizeRect);
+		}
 #pragma endregion
 
 		// Disallow the use of some implicit methods.

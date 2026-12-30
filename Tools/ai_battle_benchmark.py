@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the AI Battle activity repeatedly for two AI variants and compares the results.
 
-The game directory must contain the executable, fmod.dll and a Data folder. Each variant is a
+The game directory must contain the executable and a Data folder. Each variant is a
 directory tree that mirrors Data-relative paths, for example:
 
     variants/classic/Data/Base.rte/AI/NativeHumanAI.lua

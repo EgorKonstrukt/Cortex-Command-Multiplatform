@@ -14,6 +14,7 @@
 /// <summary>
 /// Main driver implementation of the Retro Terrain Engine.
 /// Data Realms, LLC - http://www.datarealms.com
+/// Cortex Command Multiplatform - created and maintained by Zarrakun (EgorKonstrukt) - https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform
 /// Cortex Command Community Project - https://github.com/cortex-command-community
 /// Cortex Command Community Project Discord - https://discord.gg/TSU6StNQUG
 /// </summary>
@@ -53,6 +54,9 @@
 #include "MusicMan.h"
 #include "System.h"
 #include "DeterminismChecker.h"
+#include "InputScript.h"
+#include "SelfTest.h"
+#include "SimConfig.h"
 
 #include "RenderTarget.h"
 #include "Profiler.h"
@@ -67,7 +71,6 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
 #include "AndroidStorage.h"
-#include "AndroidSettingsUI.h"
 #endif
 
 #ifndef __ANDROID__
@@ -75,6 +78,12 @@ extern "C" {
 FILE __iob_func[3] = {*stdin, *stdout, *stderr};
 }
 #endif
+
+#include <array>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <string>
 
 using namespace RTE;
 
@@ -89,72 +98,101 @@ static long long s_SimUpdatesToQuitAfter = -1;
 static bool s_QuitWhenActivityOver = false;
 
 /// <summary>
+/// Scripted per-tick input driver, loaded from the -input-script command-line argument.
+/// </summary>
+static InputScript s_InputScript;
+
+/// <summary>
+/// Whether the -seed command-line argument was supplied.
+/// </summary>
+static bool s_SeedSpecified = false;
+
+/// <summary>
+/// Whether the headless -selftest command-line hook was requested.
+/// </summary>
+static bool s_SelfTest = false;
+
+/// <summary>
+/// Optional file path written when this process reaches the end of main (used by the Android determinism harness).
+/// </summary>
+static std::string s_CompletionMarkerPath;
+
+/// <summary>
 /// Initializes all the essential managers.
 /// </summary>
 void InitializeManagers() {
 	{
 		PROFILE_SCOPE("Managers Construct");
 		ThreadMan::Construct();
-	TimerMan::Construct();
-	PresetMan::Construct();
-	SettingsMan::Construct();
-	WindowMan::Construct();
-	GLResourceMan::Construct();
-	LuaMan::Construct();
-	FrameMan::Construct();
-	PerformanceMan::Construct();
-	PostProcessMan::Construct();
-	PrimitiveMan::Construct();
-	AudioMan::Construct();
-	GUISound::Construct();
-	MusicMan::Construct();
-	UInputMan::Construct();
-	ConsoleMan::Construct();
-	SceneMan::Construct();
-	MovableMan::Construct();
-	MetaMan::Construct();
-	MenuMan::Construct();
-	CameraMan::Construct();
-	ActivityMan::Construct();
+		TimerMan::Construct();
+		PresetMan::Construct();
+		SettingsMan::Construct();
+		WindowMan::Construct();
+		GLResourceMan::Construct();
+		LuaMan::Construct();
+		FrameMan::Construct();
+		PerformanceMan::Construct();
+		PostProcessMan::Construct();
+		PrimitiveMan::Construct();
+		AudioMan::Construct();
+		GUISound::Construct();
+		MusicMan::Construct();
+		UInputMan::Construct();
+		ConsoleMan::Construct();
+		SceneMan::Construct();
+		MovableMan::Construct();
+		MetaMan::Construct();
+		MenuMan::Construct();
+		CameraMan::Construct();
+		ActivityMan::Construct();
 		LoadingScreen::Construct();
+	}
+
+	if (s_InputScript.IsLoaded()) {
+		// Enter injected mode before UInputMan::Initialize so it does not even snapshot boot keyboard/gamepad hardware.
+		g_UInputMan.SetInputFrameSource(UInputMan::InputFrameSource::InjectedFrames);
 	}
 
 	{
 		PROFILE_SCOPE("g_ThreadMan Initialize");
-	g_ThreadMan.Initialize();
+		g_ThreadMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_SettingsMan Initialize");
-	g_SettingsMan.Initialize();
+		g_SettingsMan.Initialize();
+	}
+	{
+		PROFILE_SCOPE("Prepare SimConfig for Launch");
+		SimConfig::PrepareForLaunch(DeterminismChecker::IsActive() || s_InputScript.IsLoaded() || s_SeedSpecified);
 	}
 	{
 		PROFILE_SCOPE("g_WindowMan Initialize");
-	g_WindowMan.Initialize();
+		g_WindowMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_GLResourceMan Initialize");
-	g_GLResourceMan.Initialize();
+		g_GLResourceMan.Initialize();
 	}
 
 	{
 		PROFILE_SCOPE("g_LuaMan Initialize");
-	g_LuaMan.Initialize();
+		g_LuaMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_TimerMan Initialize");
-	g_TimerMan.Initialize();
+		g_TimerMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_FrameMan Initialize");
-	g_FrameMan.Initialize();
+		g_FrameMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_PostProcessMan Initialize");
-	g_PostProcessMan.Initialize();
+		g_PostProcessMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_PerformanceMan Initialize");
-	g_PerformanceMan.Initialize();
+		g_PerformanceMan.Initialize();
 	}
 
 	if (g_AudioMan.Initialize()) {
@@ -164,27 +202,27 @@ void InitializeManagers() {
 
 	{
 		PROFILE_SCOPE("g_UInputMan Initialize");
-	g_UInputMan.Initialize();
+		g_UInputMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_ConsoleMan Initialize");
-	g_ConsoleMan.Initialize();
+		g_ConsoleMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_SceneMan Initialize");
-	g_SceneMan.Initialize();
+		g_SceneMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_MovableMan Initialize");
-	g_MovableMan.Initialize();
+		g_MovableMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_MetaMan Initialize");
-	g_MetaMan.Initialize();
+		g_MetaMan.Initialize();
 	}
 	{
 		PROFILE_SCOPE("g_MenuMan Initialize");
-	g_MenuMan.Initialize();
+		g_MenuMan.Initialize();
 	}
 
 	// Overwrite Settings.ini after all the managers are created to fully populate the file. Up until this moment Settings.ini is populated only with minimal required properties to run.
@@ -228,27 +266,49 @@ void DestroyManagers() {
 /// <param name="argCount">Argument count.</param>
 /// <param name="argValue">Argument values.</param>
 void HandleEarlyMainArgs(int argCount, char** argValue) {
+	auto missingValue = [](const std::string& arg) {
+		std::cerr << "Missing value for command-line argument '" << arg << "'" << std::endl;
+		std::exit(EXIT_FAILURE);
+	};
+
 	// Skip the first argument because it's always the executable path/name
 	for (int i = 1; i < argCount; ++i) {
-		std::string currentArg = argValue[i];
-		bool lastArg = i + 1 == argCount;
+		const std::string currentArg = argValue[i];
+		const bool lastArg = i + 1 == argCount;
 
 		if (currentArg == "-headless") {
 			System::EnableHeadlessMode();
+		} else if (currentArg == "-selftest") {
+			s_SelfTest = true;
 		} else if (currentArg == "-profile") {
 			Profiler::Instance().SetEnabled(true);
-		} else if (!lastArg && currentArg == "-profile-report") {
-			Profiler::Instance().SetReportPath(argValue[++i]);
-			Profiler::Instance().SetEnabled(true);
-		} else if (!lastArg && currentArg == "-profile-csv") {
-			Profiler::Instance().SetCsvPath(argValue[++i]);
-			Profiler::Instance().SetEnabled(true);
-		} else if (!lastArg && currentArg == "-determinism-record") {
-			DeterminismChecker::StartRecording(argValue[++i]);
-		} else if (!lastArg && currentArg == "-determinism-verify") {
-			DeterminismChecker::StartVerifying(argValue[++i]);
-		} else if (!lastArg && currentArg == "-seed") {
-			SetRNGSeedOffset(static_cast<uint32_t>(std::atoll(argValue[++i])));
+		} else if (currentArg == "-profile-report" || currentArg == "-profile-csv" || currentArg == "-determinism-record" || currentArg == "-determinism-verify" || currentArg == "-seed" || currentArg == "-input-script" || currentArg == "-completion-marker") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			const std::string value = argValue[++i];
+			if (currentArg == "-profile-report") {
+				Profiler::Instance().SetReportPath(value);
+				Profiler::Instance().SetEnabled(true);
+			} else if (currentArg == "-profile-csv") {
+				Profiler::Instance().SetCsvPath(value);
+				Profiler::Instance().SetEnabled(true);
+			} else if (currentArg == "-determinism-record") {
+				DeterminismChecker::StartRecording(value);
+			} else if (currentArg == "-determinism-verify") {
+				DeterminismChecker::StartVerifying(value);
+			} else if (currentArg == "-seed") {
+				SetRNGSeedOffset(static_cast<uint32_t>(std::atoll(value.c_str())));
+				s_SeedSpecified = true;
+			} else if (currentArg == "-input-script") {
+				std::string error;
+				if (!s_InputScript.LoadFromFile(value, &error)) {
+					std::cerr << "Failed to load input script \"" << value << "\": " << error << std::endl;
+					std::exit(EXIT_FAILURE);
+				}
+			} else if (currentArg == "-completion-marker") {
+				s_CompletionMarkerPath = value;
+			}
 		}
 	}
 }
@@ -320,39 +380,35 @@ void PollSDLEvents() {
 	SDL_Event sdlEvent;
 	while (SDL_PollEvent(&sdlEvent)) {
 		switch (sdlEvent.type) {
-			case SDL_EVENT_QUIT :
+			case SDL_EVENT_QUIT:
 				System::SetQuit(true);
 				return;
 			case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 				System::SetQuit(true);
 				return;
-			case SDL_EVENT_KEY_UP :
-			case SDL_EVENT_KEY_DOWN :
-			case SDL_EVENT_TEXT_INPUT :
-			case SDL_EVENT_MOUSE_MOTION :
-			case SDL_EVENT_MOUSE_BUTTON_UP :
-			case SDL_EVENT_MOUSE_BUTTON_DOWN :
-			case SDL_EVENT_MOUSE_WHEEL :
-			case SDL_EVENT_GAMEPAD_AXIS_MOTION :
-			case SDL_EVENT_GAMEPAD_BUTTON_DOWN :
-			case SDL_EVENT_GAMEPAD_BUTTON_UP :
-			case SDL_EVENT_JOYSTICK_AXIS_MOTION :
-			case SDL_EVENT_JOYSTICK_BUTTON_DOWN :
-			case SDL_EVENT_JOYSTICK_BUTTON_UP :
-			case SDL_EVENT_JOYSTICK_ADDED :
-			case SDL_EVENT_JOYSTICK_REMOVED :
+			case SDL_EVENT_KEY_UP:
+			case SDL_EVENT_KEY_DOWN:
+			case SDL_EVENT_TEXT_INPUT:
+			case SDL_EVENT_MOUSE_MOTION:
+			case SDL_EVENT_MOUSE_BUTTON_UP:
+			case SDL_EVENT_MOUSE_BUTTON_DOWN:
+			case SDL_EVENT_MOUSE_WHEEL:
+			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			case SDL_EVENT_GAMEPAD_BUTTON_UP:
+			case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+			case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+			case SDL_EVENT_JOYSTICK_BUTTON_UP:
+			case SDL_EVENT_JOYSTICK_ADDED:
+			case SDL_EVENT_JOYSTICK_REMOVED:
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
 #ifdef __ANDROID__
-			case SDL_EVENT_FINGER_DOWN :
-			case SDL_EVENT_FINGER_MOTION :
-			case SDL_EVENT_FINGER_UP :
-			case SDL_EVENT_FINGER_CANCELED :
-				if (AndroidSettingsUI::Instance().IsOpen()) {
-					AndroidSettingsUI::Instance().HandleFingerEvent(sdlEvent);
-				} else {
-					g_UInputMan.HandleTouchEvent(sdlEvent);
-				}
+			case SDL_EVENT_FINGER_DOWN:
+			case SDL_EVENT_FINGER_MOTION:
+			case SDL_EVENT_FINGER_UP:
+			case SDL_EVENT_FINGER_CANCELED:
+				g_UInputMan.HandleTouchEvent(sdlEvent);
 				break;
 #endif
 			default:
@@ -391,7 +447,11 @@ void RunMenuLoop() {
 		g_AudioMan.Update();
 		g_MusicMan.Update();
 
-		if (g_WindowMan.ResolutionChanged()) {
+		const bool uiScaleChanged = g_SettingsMan.ConsumeUIMenuScaleChanged();
+		if (uiScaleChanged) {
+			g_SettingsMan.SetReopenSettingsAfterUIReload(true);
+		}
+		if (g_WindowMan.ResolutionChanged() || uiScaleChanged) {
 			g_MenuMan.Reinitialize();
 			g_ConsoleMan.Destroy();
 			g_ConsoleMan.Initialize();
@@ -443,6 +503,10 @@ void RunGameLoop() {
 	long long drawStartTime = 0;
 	long long drawTotalTime = 0;
 
+	if (s_InputScript.IsLoaded()) {
+		g_UInputMan.SetInputFrameSource(UInputMan::InputFrameSource::InjectedFrames);
+	}
+
 	while (!System::IsSetToQuit()) {
 		PROFILE_SCOPE("Game Loop");
 
@@ -471,6 +535,12 @@ void RunGameLoop() {
 				g_PerformanceMan.UpdateMSPSU();
 			}
 			g_TimerMan.UpdateSim();
+
+			if (s_InputScript.IsLoaded()) {
+				std::array<PlayerInputFrame, Players::MaxPlayerCount> scriptedFrames;
+				s_InputScript.GetFramesForTick(g_TimerMan.GetSimUpdateCount(), scriptedFrames);
+				g_UInputMan.SetInjectedInputFrames(scriptedFrames);
+			}
 
 			g_PerformanceMan.StartPerformanceMeasurement(PerformanceMan::SimTotal);
 
@@ -643,6 +713,11 @@ int main(int argc, char** argv) {
 		InitializeManagers();
 	}
 
+	if (s_InputScript.IsLoaded()) {
+		// Enter injected mode before any activity can launch so hardware input state is cleared up front.
+		g_UInputMan.SetInputFrameSource(UInputMan::InputFrameSource::InjectedFrames);
+	}
+
 	{
 		PROFILE_SCOPE("Handle Main Args");
 		HandleMainArgs(argc, argv);
@@ -651,6 +726,14 @@ int main(int argc, char** argv) {
 	{
 		PROFILE_SCOPE("Load Data Modules");
 		g_PresetMan.LoadAllDataModules();
+	}
+
+	if (s_SelfTest) {
+		const bool selfTestPassed = SelfTest::Run();
+		DestroyManagers();
+		allegro_exit();
+		SDL_Quit();
+		return selfTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 	}
 
 	if (!System::IsInExternalModuleValidationMode()) {
@@ -695,7 +778,21 @@ int main(int argc, char** argv) {
 	allegro_exit();
 	SDL_Quit();
 
-	return DeterminismChecker::HasDiverged() ? EXIT_FAILURE : EXIT_SUCCESS;
+	int exitCode = DeterminismChecker::HasDiverged() ? EXIT_FAILURE : EXIT_SUCCESS;
+	if (!s_CompletionMarkerPath.empty()) {
+		std::ofstream marker(s_CompletionMarkerPath, std::ios::out | std::ios::trunc);
+		if (marker) {
+			marker << (exitCode == EXIT_SUCCESS ? "ok\n" : "diverged\n");
+			marker.flush();
+		} else {
+			std::cerr << "Failed to write completion marker \"" << s_CompletionMarkerPath << "\"" << std::endl;
+			if (exitCode == EXIT_SUCCESS) {
+				exitCode = EXIT_FAILURE;
+			}
+		}
+	}
+
+	return exitCode;
 }
 
 #ifdef _WIN32

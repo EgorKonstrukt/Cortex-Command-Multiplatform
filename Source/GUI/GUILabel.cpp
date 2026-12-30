@@ -1,5 +1,6 @@
 #include "GUI.h"
 #include "GUILabel.h"
+#include "UIAnimation.h"
 
 using namespace RTE;
 
@@ -113,7 +114,20 @@ void GUILabel::ChangeSkin(GUISkin* Skin) {
 }
 
 void GUILabel::Draw(GUIScreen* Screen) {
+	// Procedural staggered slide-in when a label first becomes visible (or reappears with its panel group).
+	const double now = UIAnimation::NowSeconds();
+	if (m_AnimLastSeen < 0.0 || now - m_AnimLastSeen > 0.18) {
+		const float stagger = static_cast<float>(((m_Y % 180) + 180) % 180) * 0.0004F;
+		m_AnimAppearStart = now + static_cast<double>(stagger);
+	}
+	m_AnimLastSeen = now;
+	const float progress = UIAnimation::EaseOutCubic(static_cast<float>((now - m_AnimAppearStart) / 0.28));
+	const bool fromRight = ((((m_Y / 54) + (m_X / 180)) & 1) != 0);
+	m_AnimOffsetX = static_cast<int>(std::lround((1.0F - progress) * (fromRight ? 7.0F : -7.0F)));
+	m_AnimApplyOffset = m_AnimOffsetX != 0;
 	Draw(Screen->GetBitmap());
+	m_AnimApplyOffset = false;
+	m_AnimOffsetX = 0;
 	GUIPanel::Draw(Screen);
 }
 
@@ -195,6 +209,9 @@ void GUILabel::Draw(GUIBitmap* Bitmap, bool overwiteFontColorAndKerning) {
 					GUIAbort("Invalid GUILabel overflow scroll state " + static_cast<int>(m_OverflowScrollState));
 					break;
 			}
+		}
+		if (m_AnimApplyOffset) {
+			xPos += m_AnimOffsetX;
 		}
 		m_Font->DrawAligned(Bitmap, xPos, yPos, m_Text, m_HorizontalOverflowScroll && textFullWidth > m_Width ? GUIFont::Left : m_HAlignment, m_VerticalOverflowScroll && textFullHeight > m_Height ? GUIFont::Top : m_VAlignment, m_HorizontalOverflowScroll ? textFullWidth : m_Width, m_FontShadow);
 	}

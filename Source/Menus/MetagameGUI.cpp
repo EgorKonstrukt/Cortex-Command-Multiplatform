@@ -194,7 +194,7 @@ void MetagameGUI::Clear() {
 	for (int button = 0; button < METABUTTONCOUNT; ++button)
 		m_apMetaButton[button] = 0;
 
-	for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+	for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 		m_apPlayerBox[metaPlayer] = 0;
 		m_apPlayerTeamBox[metaPlayer] = 0;
 		m_apPlayerTeamActionBox[metaPlayer] = 0;
@@ -295,7 +295,7 @@ void MetagameGUI::SetToStartNewGame() {
 }
 
 int MetagameGUI::Create() {
-	for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+	for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 		m_ActionSiteLines[metaPlayer].clear();
 		// The relevant onces will be enabled again in update
 		m_apPlayerBox[metaPlayer]->SetVisible(false);
@@ -433,7 +433,7 @@ int MetagameGUI::Create(Controller* pController) {
 	m_apPlayerBrainTravelLabel[Players::PlayerThree] = dynamic_cast<GUILabel*>(m_pGUIController->GetControl("P3BrainTravelLabel"));
 	m_apPlayerBrainTravelLabel[Players::PlayerFour] = dynamic_cast<GUILabel*>(m_pGUIController->GetControl("P4BrainTravelLabel"));
 
-	for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+	for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 		m_apBrainPoolLabel[metaPlayer]->SetVisible(false);
 		m_apBrainPoolLabel[metaPlayer]->SetPositionAbs(m_apScreenBox[ROOTBOX]->GetWidth(), 0);
 		// Tuck these away so they don't interfere with dragging etc
@@ -533,7 +533,7 @@ int MetagameGUI::Create(Controller* pController) {
 	// Add the handicap options to the dropdowns
 	// Prepare the brain icon
 	std::snprintf(str, sizeof(str), "%c", -48);
-	for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+	for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 		m_apPlayerHandicap[metaPlayer]->GetListPanel()->AddItem(std::string(str) + " +5", "", 0, 0, -1);
 		m_apPlayerHandicap[metaPlayer]->GetListPanel()->AddItem(std::string(str) + " +3", "", 0, 0, -1);
 		m_apPlayerHandicap[metaPlayer]->GetListPanel()->AddItem(std::string(str) + " +1", "", 0, 0, -1);
@@ -555,7 +555,7 @@ int MetagameGUI::Create(Controller* pController) {
 	m_pSaveInfoLabel = dynamic_cast<GUILabel*>(m_pGUIController->GetControl("SavedGameStats"));
 	m_pLoadInfoLabel = dynamic_cast<GUILabel*>(m_pGUIController->GetControl("LoadStats"));
 
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		m_apPlayerTeamSelect[player]->ClearList();
 		m_apPlayerTeamSelect[player]->SetDropHeight(70);
 		m_apPlayerTechSelect[player]->SetDropHeight(70);
@@ -721,28 +721,28 @@ void MetagameGUI::SetEnabled(bool enable) {
 	if (!m_TechAndFlagListFetched) {
 		m_TechAndFlagListFetched = true;
 		// Populate the tech comboboxes with the available tech modules
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			m_apPlayerTechSelect[player]->GetListPanel()->AddItem("-Random-", "", nullptr, nullptr, -1);
 			m_apPlayerTechSelect[player]->SetSelectedIndex(0);
 		}
 		for (int moduleID = 0; moduleID < g_PresetMan.GetTotalModuleCount(); ++moduleID) {
 			if (const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID)) {
 				if (dataModule->IsFaction()) {
-					for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+					for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 						m_apPlayerTechSelect[player]->GetListPanel()->AddItem(dataModule->GetFriendlyName(), "", nullptr, nullptr, moduleID);
 					}
 				}
 			}
 		}
 		// Start scrolled to the top.
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			m_apPlayerTechSelect[player]->GetListPanel()->ScrollToTop();
 		}
 
 		// Populate team selection flags.
 		std::list<Entity*> flagList;
 		g_PresetMan.GetAllOfGroup(flagList, "Flags", "Icon");
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			for (std::list<Entity*>::iterator itr = flagList.begin(); itr != flagList.end(); ++itr) {
 				if (const Icon* pIcon = dynamic_cast<Icon*>(*itr)) {
 					m_apPlayerTeamSelect[player]->AddItem("", "", new AllegroBitmap(pIcon->GetBitmaps32()[0]), pIcon);
@@ -751,7 +751,7 @@ void MetagameGUI::SetEnabled(bool enable) {
 		}
 	}
 	// If a player has no team selected, default to the same team as their player index.
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (m_apPlayerTeamSelect[player]->GetSelectedIndex() < 0) {
 			m_apPlayerTeamSelect[player]->SetSelectedIndex(player);
 		}
@@ -865,7 +865,7 @@ bool MetagameGUI::StartNewGame() {
 	m_NewSiteIndicators.clear();
 	m_SiteSwitchIndicators.clear();
 
-	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team)
+	for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team)
 		g_MetaMan.m_TeamIcons[team].Reset();
 
 	// Create the MetaPlayer:s based on the settings in the dialog box
@@ -877,13 +877,13 @@ bool MetagameGUI::StartNewGame() {
 	const Icon* pTeamIcon = 0;
 
 	// Clear metaman's AI skill to defaults
-	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; team++)
+	for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; team++)
 		g_MetaMan.m_TeamAISkill[team] = Activity::DefaultSkill;
 
 	// Starting gold amount is common to all
 	int startGold = STARTGOLDMIN + ((STARTGOLDMAX - STARTGOLDMIN) * (float)m_pGoldSlider->GetValue() / 100.0);
 
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		m_ActionSiteLines[player].clear();
 		// clear the flag icons on the floating player bars; they will be set on next update in UpdatePlayerBars()
 		m_apPlayerTeamBox[player]->SetDrawType(GUICollectionBox::Image);
@@ -1355,7 +1355,7 @@ void MetagameGUI::Update() {
 		// Go through all lines and make them fully visible
 		for (std::vector<SiteLine>::iterator slItr = m_IncomeSiteLines.begin(); slItr != m_IncomeSiteLines.end(); ++slItr)
 			(*slItr).m_OnlyFirstSegments = (*slItr).m_OnlyLastSegments = -1;
-		for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+		for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 			for (std::vector<SiteLine>::iterator slItr = m_ActionSiteLines[metaPlayer].begin(); slItr != m_ActionSiteLines[metaPlayer].end(); ++slItr)
 				(*slItr).m_OnlyFirstSegments = (*slItr).m_OnlyLastSegments = -1;
 		}
@@ -1556,7 +1556,7 @@ void MetagameGUI::Update() {
 		if (g_MetaMan.m_GameState >= MetaMan::PLAYER1TURN && g_MetaMan.m_GameState <= MetaMan::PLAYER4TURN) {
 			GUICollectionBox* pBox = dynamic_cast<GUICollectionBox*>(m_pGUIController->GetControlUnderPoint(mouseX, mouseY, m_apScreenBox[ROOTBOX], 1));
 			bool found = false;
-			for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+			for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 				// Find hovered box
 				if (pBox == m_apPlayerBox[metaPlayer]) {
 					m_ActivePlayerIncomeLines = metaPlayer;
@@ -1774,7 +1774,7 @@ void MetagameGUI::Draw(BITMAP* drawBitmap) {
 			m_SiteAttackTarget.Draw(drawBitmap);
 
 			// Draw the attack lines that are currently being revealed by possibly multiple attackers
-			for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+			for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 				for (size_t slI = 0; slI < m_ActionSiteLines[metaPlayer].size(); ++slI) {
 					DrawPlayerLineToSitePoint(drawBitmap, m_ActionSiteLines[metaPlayer][slI], m_ActionMeterDrawOverride);
 				}
@@ -1827,7 +1827,7 @@ void MetagameGUI::UpdateInput() {
 		GUICollectionBox* pBox = dynamic_cast<GUICollectionBox*>(m_pGUIController->GetControlUnderPoint(mouseX, mouseY, m_apScreenBox[ROOTBOX], 1));
 
 		// Player bars
-		for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer) {
+		for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer) {
 			if (pBox == m_apPlayerBox[metaPlayer])
 				m_pDraggedBox = pBox;
 		}
@@ -2026,7 +2026,7 @@ void MetagameGUI::UpdateInput() {
 
 			// NEW GAME SETUP DIALOG
 			// Player Control Setup toggle buttons
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				if (anEvent.GetControl() == m_apPlayerControlButton[player]) {
 					// Cycle through the different modes
 					if (m_apPlayerControlButton[player]->GetText() == "None")
@@ -2299,20 +2299,20 @@ void MetagameGUI::UpdateInput() {
 
 			/* Dun work so well, only if hovering naked box
 			            // If hovering over any player bar, show the site lines going out from it
-			            for (int metaPlayer = Players::PlayerOne; metaPlayer < Players::MaxPlayerCount; ++metaPlayer)
+			            for (int metaPlayer = Players::PlayerOne; metaPlayer < c_MaxLocalPlayerCount; ++metaPlayer)
 			            {
 			                if (anEvent.GetControl() == m_apPlayerBox[metaPlayer])
 			                    m_ActivePlayerIncomeLines = metaPlayer;
 			            }
 			*/
 			// Player flag selection changed
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				if (anEvent.GetControl() == m_apPlayerTeamSelect[player] && anEvent.GetMsg() == GUIComboBox::Closed) {
 					/* Not relevant anymore, more than one Player can be of the same Team
 					                    // If some flag has been selected, make sure all other lists don't show the currently selected icon
 					                    if (m_apPlayerTeamSelect[player]->GetSelectedItem() && m_apPlayerTeamSelect[player]->GetSelectedItem()->m_pEntity)
 					                    {
-					                        for (int otherPlayer = Players::PlayerOne; otherPlayer < Players::MaxPlayerCount; ++otherPlayer)
+					                        for (int otherPlayer = Players::PlayerOne; otherPlayer < c_MaxLocalPlayerCount; ++otherPlayer)
 					                        {
 					                            if (player != otherPlayer && m_apPlayerTeamSelect[otherPlayer]->GetSelectedItem() && m_apPlayerTeamSelect[otherPlayer]->GetSelectedItem()->m_pEntity)
 					                            {
@@ -2440,7 +2440,7 @@ void MetagameGUI::HideAllScreens() {
 	}
 
 	// Also hide the player bars
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		m_apPlayerBox[player]->SetVisible(false);
 		m_apBrainPoolLabel[player]->SetVisible(false);
 		m_apFundsChangeLabel[player]->SetVisible(false);
@@ -2592,7 +2592,7 @@ void MetagameGUI::CompletedActivity() {
 			pAlteredScene->ClearData();
 
 			// Clear waypoints on resident brains, otherwise when they're cloned they try to update their move paths, which requires a material bitmap (which we destroyed when we cleared data above).
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				if (Actor* residentBrain = dynamic_cast<Actor*>(pAlteredScene->GetResidentBrain(player))) {
 					residentBrain->ClearAIWaypoints();
 				}
@@ -2641,7 +2641,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 
 	// Check all players for active brains, and deactivate them if they don't have them
 	if (brainCheck) {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			// Deactivate any players which had brains but don't anymore - ie they died and are not in the game anymore
 			if (pOffensive->PlayerActive(player) && pOffensive->PlayerHadBrain(player) && !pOffensive->GetPlayerBrain(player))
 				pOffensive->DeactivatePlayer(player);
@@ -2650,7 +2650,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 	// If we're not making this check, we should assume all active players had a brain at some point
 	// This is effectively a simluation for pure offensive activities where no human player was ever involved
 	else {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			// Simulate that all active players had a brain at some point
 			if (pOffensive->PlayerActive(player))
 				pOffensive->SetPlayerHadBrain(player, true);
@@ -2661,7 +2661,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 	if (pOffensive->GetPlayerCount() == 1) {
 		// Find out which single player is visiting this place, and grant him victory
 		int activePlayer = Players::NoPlayer;
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 			if (pOffensive->PlayerActive(player)) {
 				activePlayer = player;
 				break;
@@ -2708,31 +2708,31 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 			pScene->SetTeamOwnership(Activity::NoTeam);
 
 			// Each player's brain gets wiped out
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				if (pOffensive->PlayerActive(player))
 					pScene->SetResidentBrain(player, 0);
 			}
 		}
 		// Okay, someone got this place - now figure out who
 		else {
-			MetaPlayer* aMetaPlayers[Players::MaxPlayerCount];
+			MetaPlayer* aMetaPlayers[c_MaxLocalPlayerCount];
 			// The normalized scalar chances of each team to win
-			float aTeamChance[Activity::MaxTeamCount];
-			for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team)
+			float aTeamChance[c_MaxLocalTeamCount];
+			for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team)
 				aTeamChance[team] = 0;
 
 			// The total number of 'chance' points that all teams have in aggregate
 			float totalPoints = 0;
 
 			// Add the points representing the defense investment for the defenders
-			for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+			for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team) {
 				// Invested defenses counts for half the points.. some may have been destroyed, defense is harder etc
 				if (pOffensive->TeamActive(team) && pScene->GetTeamOwnership() == team)
 					aTeamChance[team] += pScene->GetTotalInvestment() / 2;
 			}
 
 			// Now add the funds contributed by each player to each team's chance pool
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				if (pOffensive->PlayerActive(player)) {
 					aMetaPlayers[player] = g_MetaMan.GetMetaPlayerOfInGamePlayer(player);
 					// Add the funds contributed to this activity's attack or defense
@@ -2742,12 +2742,12 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 			}
 
 			// Now tally up the total chance points
-			for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+			for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team) {
 				if (pOffensive->TeamActive(team))
 					totalPoints += aTeamChance[team];
 			}
 			// Normalize all the teams' chances
-			for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+			for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team) {
 				if (pOffensive->TeamActive(team))
 					aTeamChance[team] = aTeamChance[team] / totalPoints;
 			}
@@ -2757,7 +2757,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 			float teamChanceTally = 0;
 			int winnerTeam = Activity::NoTeam;
 			// See who actually won, based on the respective chances
-			for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+			for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team) {
 				if (pOffensive->TeamActive(team)) {
 					// Move the threshold forward
 					teamChanceTally += aTeamChance[team];
@@ -2778,7 +2778,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 
 			// Now change brain residencies if the ownership actually changed
 			if (changedOwnership) {
-				for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+				for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 					pLoadout = 0;
 					pBrain = 0;
 					if (pOffensive->PlayerActive(player) && aMetaPlayers[player]) {
@@ -2820,7 +2820,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 			}
 
 			// Figure out who of the losers actually evacuated instead of dying
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 				// LOSER.. but evacuated successfully?
 				if (pOffensive->PlayerActive(player) && pOffensive->PlayerHadBrain(player) && aMetaPlayers[player] && aMetaPlayers[player]->GetTeam() != winnerTeam)
 					pOffensive->SetBrainEvacuated(player, RandomNum() < 0.25F);
@@ -2828,7 +2828,7 @@ bool MetagameGUI::AutoResolveOffensive(GAScripted* pOffensive, Scene* pScene, bo
 		}
 
 		// Now make the party cost for all the teams
-		for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		for (int team = Activity::TeamOne; team < c_MaxLocalTeamCount; ++team) {
 			// Only mess with active teams
 			if (pOffensive->TeamActive(team)) {
 				// Just mess with the funds; the metaplayers' funds will be affected afterward, according to their shares
@@ -2979,7 +2979,7 @@ void MetagameGUI::UpdateIncomeCounting(bool initOverride) {
 			// Only charge rent if there's any brains left in pool
 			// Make this rent variable somehow??
 			totalRent = initOverride ? 0 : g_MetaMan.m_Players[m_AnimMetaPlayer]->GetBrainPoolCount() > 0 ? TRADESTARRENT
-			                                                                                             : 0;
+			                                                                                              : 0;
 			totalIncome = initOverride ? 0 : g_MetaMan.GetSceneIncomeOfPlayer(m_AnimMetaPlayer);
 			totalEndFunds = g_MetaMan.m_Players[m_AnimMetaPlayer]->m_PhaseStartFunds + totalIncome - totalRent;
 			channelHeight = 60;
@@ -3342,7 +3342,7 @@ void MetagameGUI::UpdateIncomeCounting(bool initOverride) {
 			(*slItr).m_OnlyLastSegments = -1;
 
 			// Also, if there are any brain liquidation lines, then adjust the brain counter for that poor player
-			if ((*slItr).m_Player >= Players::PlayerOne && (*slItr).m_Player < Players::MaxPlayerCount &&
+			if ((*slItr).m_Player >= Players::PlayerOne && (*slItr).m_Player < c_MaxLocalPlayerCount &&
 			    m_aBrainSaleIncomeLineIndices[(*slItr).m_Player] == lineIndex) {
 				// Remove the display adjustment and APPLY the actual change to brains when one is liquidated
 				g_MetaMan.m_Players[(*slItr).m_Player]->SetBrainsInTransit(0);
@@ -3693,7 +3693,7 @@ void MetagameGUI::SetupOffensives() {
 						// Set difficulty
 						pOffensive->SetDifficulty(g_MetaMan.m_Difficulty);
 						// Set AI skill levels
-						for (int t = Activity::TeamOne; t < Activity::MaxTeamCount; t++)
+						for (int t = Activity::TeamOne; t < c_MaxLocalTeamCount; t++)
 							pOffensive->SetTeamAISkill(t, g_MetaMan.m_TeamAISkill[t]);
 
 						// Attacker
@@ -4489,7 +4489,7 @@ void MetagameGUI::ResetBattleInfo() {
 
 void MetagameGUI::UpdateBattleQuads(Vector targetPos) {
 	// Start with a clean slate
-	for (int q = Players::PlayerOne; q < Players::MaxPlayerCount; ++q)
+	for (int q = Players::PlayerOne; q < c_MaxLocalPlayerCount; ++q)
 		m_aQuadTakenBy[q] = Players::NoPlayer;
 
 	// Go through all players, assigning the quads depending on how the player bars are positioned in relation to each other
@@ -4559,7 +4559,7 @@ void MetagameGUI::UpdatePreBattleAttackers(float progress) {
 			m_apPlayerBrainTravelLabel[mp]->SetVisible(progress > 0);
 
 			// Figure out which quad this player is assigned to
-			for (int q = Players::PlayerOne; q < Players::MaxPlayerCount; ++q) {
+			for (int q = Players::PlayerOne; q < c_MaxLocalPlayerCount; ++q) {
 				if (m_aQuadTakenBy[q] == mp) {
 					quadIndex = q;
 					break;
@@ -4694,7 +4694,7 @@ void MetagameGUI::UpdatePreBattleDefenders(float progress) {
 			m_apPlayerBrainTravelLabel[mp]->SetVisible(progress > 0);
 
 			// Figure out which quad this player is assigned to
-			for (int q = Players::PlayerOne; q < Players::MaxPlayerCount; ++q) {
+			for (int q = Players::PlayerOne; q < c_MaxLocalPlayerCount; ++q) {
 				if (m_aQuadTakenBy[q] == mp) {
 					quadIndex = q;
 					break;
@@ -4817,7 +4817,7 @@ void MetagameGUI::UpdatePostBattleRetreaters(float progress) {
 			m_apPlayerBrainTravelLabel[mp]->SetVisible(progress < 1.0);
 
 			// Figure out which quad this player is assigned to
-			for (int q = Players::PlayerOne; q < Players::MaxPlayerCount; ++q) {
+			for (int q = Players::PlayerOne; q < c_MaxLocalPlayerCount; ++q) {
 				if (m_aQuadTakenBy[q] == mp) {
 					quadIndex = q;
 					break;
@@ -4949,7 +4949,7 @@ void MetagameGUI::UpdatePostBattleResidents(float progress) {
 		if (g_MetaMan.m_RoundOffensives[g_MetaMan.m_CurrentOffensive]->PlayerHadBrain((*mpItr)->GetInGamePlayer()) &&
 		    !g_MetaMan.m_RoundOffensives[g_MetaMan.m_CurrentOffensive]->BrainWasEvacuated((*mpItr)->GetInGamePlayer())) {
 			// Figure out which quad this player is assigned to
-			for (int q = Players::PlayerOne; q < Players::MaxPlayerCount; ++q) {
+			for (int q = Players::PlayerOne; q < c_MaxLocalPlayerCount; ++q) {
 				if (m_aQuadTakenBy[q] == mp) {
 					quadIndex = q;
 					break;
@@ -5174,7 +5174,7 @@ void MetagameGUI::UpdateScenesBox(bool sceneChanged) {
 		m_pSceneNameLabel->SetText(m_pSelectedScene->GetPresetName());
 
 		// Show which team owns this place, and how many resident brains there are here of that team
-		if (m_pSelectedScene->GetTeamOwnership() > Activity::NoTeam && m_pSelectedScene->GetTeamOwnership() < Activity::MaxTeamCount) {
+		if (m_pSelectedScene->GetTeamOwnership() > Activity::NoTeam && m_pSelectedScene->GetTeamOwnership() < c_MaxLocalTeamCount) {
 			// Set the team flag icon
 			m_pSceneOwnerTeam->SetVisible(true);
 			m_pSceneOwnerTeam->SetDrawType(GUICollectionBox::Image);
@@ -5343,10 +5343,10 @@ void MetagameGUI::UpdateScenesBox(bool sceneChanged) {
 }
 
 void MetagameGUI::UpdateAISkillSliders(int player) {
-	if (player >= Players::PlayerOne && player < Players::MaxPlayerCount) {
+	if (player >= Players::PlayerOne && player < c_MaxLocalPlayerCount) {
 		m_apPlayerAISkillLabel[player]->SetText(Activity::GetAISkillString(m_apPlayerAISkillSlider[player]->GetValue()));
 
-		for (int otherPlayer = Players::PlayerOne; otherPlayer < Players::MaxPlayerCount; otherPlayer++) {
+		for (int otherPlayer = Players::PlayerOne; otherPlayer < c_MaxLocalPlayerCount; otherPlayer++) {
 			if (otherPlayer != player && m_apPlayerTeamSelect[player]->GetSelectedIndex() == m_apPlayerTeamSelect[otherPlayer]->GetSelectedIndex()) {
 				m_apPlayerAISkillSlider[otherPlayer]->SetValue(m_apPlayerAISkillSlider[player]->GetValue());
 				m_apPlayerAISkillLabel[otherPlayer]->SetText(Activity::GetAISkillString(m_apPlayerAISkillSlider[otherPlayer]->GetValue()));
@@ -5358,7 +5358,7 @@ void MetagameGUI::UpdateAISkillSliders(int player) {
 void MetagameGUI::UpdateGameSizeLabels() {
 	// How many players do we have set to go
 	int playerCount = 0;
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player)
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player)
 		if (m_apPlayerControlButton[player]->GetText() != "None")
 			++playerCount;
 
@@ -5408,7 +5408,7 @@ void MetagameGUI::UpdatePlayerSetup() {
 	int totalPlayers = 0;
 	const Icon* pTeamIcon = 0;
 	std::list<const Icon*> teamList;
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (m_apPlayerControlButton[player]->GetText() == "None") {
 			m_apPlayerTeamSelect[player]->SetVisible(false);
 			m_apPlayerTechSelect[player]->SetVisible(false);
@@ -5585,7 +5585,7 @@ void MetagameGUI::UpdatePlayerBars() {
 		}
 
 		// Always hide any remaining player labels
-		while (metaPlayer < Players::MaxPlayerCount) {
+		while (metaPlayer < c_MaxLocalPlayerCount) {
 			m_apFundsChangeLabel[metaPlayer]->SetVisible(false);
 			m_apBrainChangeLabel[metaPlayer]->SetVisible(false);
 			metaPlayer++;
@@ -5863,7 +5863,7 @@ bool MetagameGUI::DrawPlayerLineToSitePoint(BITMAP* drawBitmap,
                                             float circleSize,
                                             bool squareSite,
                                             bool drawMeterOverride) const {
-	RTEAssert(metaPlayer >= Players::PlayerOne && metaPlayer < Players::MaxPlayerCount, "Player out of bounds");
+	RTEAssert(metaPlayer >= Players::PlayerOne && metaPlayer < c_MaxLocalPlayerCount, "Player out of bounds");
 	// No part of the line is visible with these params, so just quit
 	if ((onlyFirstSegments == 0 || onlyLastSegments == 0) && !drawMeterOverride)
 		return false;

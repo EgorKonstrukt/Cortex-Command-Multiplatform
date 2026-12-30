@@ -30,7 +30,32 @@
 #include "GUI/imgui/backends/imgui_impl_sdl3.h"
 #include "GUI/imgui/backends/imgui_impl_opengl3.h"
 #ifdef __ANDROID__
-#include "AndroidSettingsUI.h"
+#include <filesystem>
+namespace {
+	// ImGui is only used as a lightweight 2D draw list for the gameplay touch overlay; menus and settings are native CCCP GUI.
+	void InitializeTouchOverlayFont() {
+		ImGuiIO& io = ImGui::GetIO();
+		int windowWidth = RTE::WindowMan::Instance().GetWindowResX();
+		int windowHeight = RTE::WindowMan::Instance().GetWindowResY();
+		if (windowWidth <= 0 || windowHeight <= 0) {
+			windowWidth = 1920;
+			windowHeight = 1080;
+		}
+		const float fontScale = std::clamp(std::min(static_cast<float>(windowWidth) / 1920.0F, static_cast<float>(windowHeight) / 1080.0F), 0.4F, 2.5F);
+		const std::string regularPath = "Data/Base.rte/GUIs/Fonts/Inter-Regular.ttf";
+		ImFont* font = nullptr;
+		if (std::filesystem::exists(regularPath)) {
+			ImFontConfig config;
+			config.OversampleH = 2;
+			config.OversampleV = 2;
+			font = io.Fonts->AddFontFromFileTTF(regularPath.c_str(), 30.0F * fontScale, &config);
+		}
+		if (!font) {
+			font = io.Fonts->AddFontDefault();
+		}
+		io.FontDefault = font;
+	}
+} // namespace
 #endif
 
 #ifdef __linux__
@@ -195,7 +220,7 @@ void WindowMan::Initialize() {
 
 	ImGui::StyleColorsDark();
 #ifdef __ANDROID__
-	AndroidSettingsUI::Instance().InitializeFonts();
+	InitializeTouchOverlayFont();
 #endif
 	ImGui_ImplSDL3_InitForOpenGL(m_PrimaryWindow.get(), m_GLContext.get());
 #ifdef __ANDROID__
@@ -210,6 +235,7 @@ void WindowMan::Initialize() {
 	CreateBackBufferTexture();
 	m_ScreenBlitShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenBlit.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenBlit.frag"));
 	m_ScreenUpscaleShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenUpscale.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenUpscale.frag"));
+	m_GlassBlurShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/ScreenBlit.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/GlassBlur.frag"));
 
 	// SDL is kinda dumb about the taskbar icon so we need to poll after creating the window for it to show up, otherwise there's no icon till it starts polling in the main menu loop.
 	SDL_PollEvent(nullptr);
@@ -226,7 +252,7 @@ void WindowMan::Initialize() {
 }
 
 void WindowMan::CreatePrimaryWindow() {
-	std::string windowTitle = "Cortex Command Community Project";
+	std::string windowTitle = "Cortex Command Multiplatform";
 
 #ifdef DEBUG_BUILD
 	windowTitle += " (Full Debug)";
@@ -340,7 +366,7 @@ void WindowMan::CreateBackBufferTexture() {
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
 	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
 	m_CompositeBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
-	                                                  32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
+	                                                   32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
 
 	// The screen buffer is displayed at 1:1 (or gently downscaled), so bilinear is the right filter here.
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
@@ -837,7 +863,7 @@ void WindowMan::DisplaySwitchOut() const {
 	SDL_SetCursor(nullptr);
 }
 
-bool WindowMan::HandleWindowExposedEvent(void *userdata, SDL_Event *event) {
+bool WindowMan::HandleWindowExposedEvent(void* userdata, SDL_Event* event) {
 	if (event->type == SDL_EVENT_WINDOW_EXPOSED) {
 		g_WindowMan.SetViewportLetterboxed();
 		g_WindowMan.ClearBackbuffer(false);
@@ -917,6 +943,58 @@ void WindowMan::ClearBackbuffer(bool clearFrameMan) {
 	m_DrawPostProcessBuffer = false;
 }
 
+void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight) {
+	if (!m_GlassBlurShader || sourceTextureId == 0 || sourceWidth <= 0 || sourceHeight <= 0) {
+		return;
+	}
+	const int blurWidth = std::max(1, sourceWidth / 4);
+	const int blurHeight = std::max(1, sourceHeight / 4);
+	if (!m_GlassBlurBufferA || !m_GlassBlurBufferB || m_GlassBlurWidth != blurWidth || m_GlassBlurHeight != blurHeight) {
+		const FloatRect blurRect(0.0F, 0.0F, static_cast<float>(blurWidth), static_cast<float>(blurHeight));
+		m_GlassBlurBufferA = std::make_shared<RenderTarget>(blurRect, blurRect);
+		m_GlassBlurBufferB = std::make_shared<RenderTarget>(blurRect, blurRect);
+		m_GlassBlurWidth = blurWidth;
+		m_GlassBlurHeight = blurHeight;
+		for (const std::shared_ptr<RenderTarget>& buffer: {m_GlassBlurBufferA, m_GlassBlurBufferB}) {
+			GL_CHECK(glBindTexture(GL_TEXTURE_2D, buffer->GetColorTexture().id));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+		}
+		GL_CHECK(glBindTexture(GL_TEXTURE_2D, 0));
+	}
+
+	rlDisableDepthTest();
+	rlDisableColorBlend();
+
+	Texture2D inputTexture{};
+	inputTexture.id = sourceTextureId;
+	inputTexture.width = sourceWidth;
+	inputTexture.height = sourceHeight;
+	inputTexture.mipmaps = 1;
+	inputTexture.format = 0;
+
+	const float blurSpread = sourceWidth >= 1600 ? 1.0F : 0.5F;
+	auto runBlurPass = [&](RenderTarget& target, const Texture2D& input, const glm::vec2& step, int mode) {
+		target.Begin();
+		m_GlassBlurShader->Begin();
+		m_GlassBlurShader->SetInt("rteBlurMode", mode);
+		m_GlassBlurShader->SetFloat("rteBlurSpread", blurSpread);
+		m_GlassBlurShader->SetVector2f("rteBlurStep", step);
+		DrawTexturePro(input, {0.0F, 0.0F, static_cast<float>(input.width), -static_cast<float>(input.height)},
+		               {0.0F, 0.0F, static_cast<float>(target.GetSize().w), static_cast<float>(target.GetSize().h)}, {0.0F, 0.0F}, 0.0F, {255, 255, 255, 255});
+		rlDrawRenderBatchActive();
+		m_GlassBlurShader->End();
+		target.End();
+	};
+
+	// 1) 4x4 box downsample to quarter resolution. 2) Horizontal Gaussian. 3) Vertical Gaussian back into buffer A.
+	runBlurPass(*m_GlassBlurBufferA, inputTexture, glm::vec2(1.0F / static_cast<float>(sourceWidth), 1.0F / static_cast<float>(sourceHeight)), 0);
+	runBlurPass(*m_GlassBlurBufferB, m_GlassBlurBufferA->GetColorTexture(), glm::vec2(1.0F / static_cast<float>(blurWidth), 0.0F), 1);
+	runBlurPass(*m_GlassBlurBufferA, m_GlassBlurBufferB->GetColorTexture(), glm::vec2(0.0F, 1.0F / static_cast<float>(blurHeight)), 1);
+}
+
 void WindowMan::UploadFrame() {
 	BITMAP* highResMenu = (g_MenuMan.GetIsInMenuScreen() && g_MenuMan.IsHighResMenuActive()) ? g_MenuMan.GetHighResMenuBitmap() : nullptr;
 	BITMAP* highResHud = (!g_MenuMan.GetIsInMenuScreen() && g_ActivityMan.IsInActivity()) ? g_FrameMan.GetHighResHUDBitmap() : nullptr;
@@ -947,6 +1025,14 @@ void WindowMan::UploadFrame() {
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
 	GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h, GL_RGBA, GL_UNSIGNED_BYTE, g_FrameMan.GetBackBuffer32()->line[0]));
 
+	const bool glassActive = highResMenu != nullptr && g_SettingsMan.GetUIFrostedGlassEnabled();
+	const float uiAnimationTime = static_cast<float>(SDL_GetTicks()) * 0.001F;
+	unsigned int glassBlurTextureId = 0;
+	if (glassActive) {
+		const Texture2D& sourceTexture = m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture();
+		RenderGlassBlur(sourceTexture.id, sourceTexture.width, sourceTexture.height);
+		glassBlurTextureId = m_GlassBlurBufferA ? m_GlassBlurBufferA->GetColorTexture().id : 0;
+	}
 
 	if (!highResMenu) {
 		// Composite the base frame (post-processed world, or the menu rendered into the screen buffer) with the low-res GUI overlay
@@ -956,6 +1042,7 @@ void WindowMan::UploadFrame() {
 
 		m_ScreenBlitShader->Begin();
 		m_ScreenBlitShader->SetInt("rteUseLowGui", 0);
+		m_ScreenBlitShader->SetInt("rteGlassEnabled", 0);
 		rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
 		DrawTexturePro(baseTexture,
 		               {0.0f, 0.0f, static_cast<float>(baseTexture.width), -static_cast<float>(baseTexture.height)},
@@ -978,8 +1065,13 @@ void WindowMan::UploadFrame() {
 			m_ScreenBlitShader->Begin();
 			// With a high resolution menu the low resolution back buffer UI layer (title screen text, overlays, site markers) still has to be composited.
 			m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
+			m_ScreenBlitShader->SetInt("rteGlassEnabled", glassActive ? 1 : 0);
+			m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
 			if (highResMenu) {
 				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
+			}
+			if (glassActive && glassBlurTextureId != 0) {
+				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteBlurTexture"), glassBlurTextureId);
 			}
 			rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);
 			DrawTexturePro(screenTexture,
@@ -1011,8 +1103,13 @@ void WindowMan::UploadFrame() {
 			if (highResMenu || highResHud) {
 				m_ScreenBlitShader->Begin();
 				m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
+				m_ScreenBlitShader->SetInt("rteGlassEnabled", glassActive ? 1 : 0);
+				m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
 				if (highResMenu) {
 					rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
+				}
+				if (glassActive && glassBlurTextureId != 0) {
+					rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteBlurTexture"), glassBlurTextureId);
 				}
 				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);
 				DrawTexturePro(screenTexture,
@@ -1032,7 +1129,6 @@ void WindowMan::UploadFrame() {
 	}
 #ifdef __ANDROID__
 	g_UInputMan.DrawTouchControls();
-	AndroidSettingsUI::Instance().DrawImGui();
 #endif
 	ImGui::Render();
 	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

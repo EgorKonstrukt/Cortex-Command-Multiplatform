@@ -36,6 +36,18 @@ namespace RTE {
 			TeamTwo,
 			TeamThree,
 			TeamFour,
+			TeamFive,
+			TeamSix,
+			TeamSeven,
+			TeamEight,
+			TeamNine,
+			TeamTen,
+			TeamEleven,
+			TeamTwelve,
+			TeamThirteen,
+			TeamFourteen,
+			TeamFifteen,
+			TeamSixteen,
 			MaxTeamCount
 		};
 
@@ -209,7 +221,35 @@ namespace RTE {
 		/// Indicates whether a specific player is active in the current game.
 		/// @param player Which player index to check.
 		/// @return Whether the player is active in the current Activity.
-		bool PlayerActive(int player) const { return m_IsActive[player]; }
+		bool PlayerActive(int player) const { return (player >= Players::PlayerOne && player < Players::MaxPlayerCount) ? m_IsActive[player] : false; }
+
+		/// Sets whether a specific player slot is driven by a remote human peer rather than a local screen.
+		/// Remote humans keep human simulation/controller logic but never own a local screen, GUI or local device.
+		/// @param player Which player index to configure.
+		/// @param isRemote Whether the player is remote.
+		void SetPlayerRemote(int player, bool isRemote = true) {
+			if (player >= Players::PlayerOne && player < Players::MaxPlayerCount) {
+				m_IsRemote[player] = isRemote;
+			}
+		}
+
+		/// Indicates whether a specific player slot is a remote human.
+		/// @param player Which player index to check.
+		/// @return Whether the player is a remote human. Defaults to false.
+		bool IsPlayerRemote(int player) const { return (player >= Players::PlayerOne && player < Players::MaxPlayerCount) ? m_IsRemote[player] : false; }
+
+		/// Indicates whether a specific player is an active local human with a local screen.
+		/// @param player Which player index to check.
+		/// @return Whether the player is an active local human.
+		bool IsPlayerLocalHuman(int player) const { return PlayerActive(player) && PlayerHuman(player) && !IsPlayerRemote(player) && ScreenOfPlayer(player) >= 0; }
+
+		/// Gets whether this Activity preset can be selected for networked play.
+		/// @return Whether this Activity is marked network-compatible. Defaults to false.
+		bool GetNetworkCompatible() const { return m_NetworkCompatible; }
+
+		/// Sets whether this Activity preset can be selected for networked play.
+		/// @param networkCompatible Whether this Activity is network-compatible.
+		void SetNetworkCompatible(bool networkCompatible) { m_NetworkCompatible = networkCompatible; }
 
 		/// Turns off a player if they were active. Should only be done if brain etc are already taken care of and disposed of properly.
 		/// Will also deactivate the team this player is on, if there's no other active players still on it.
@@ -238,15 +278,15 @@ namespace RTE {
 		/// @return The total number of players in the current Activity.
 		uint8_t GetHumanCount() const;
 
-		/// Indicates whether a specific player is human in the current game, ie not an AI player and has a screen etc.
+		/// Indicates whether a specific player is human in the current game, ie not an AI player and has a screen or remote human slot.
 		/// @param player Which player index to check.
 		/// @return Whether the player is active as a Human in the current Activity.
-		bool PlayerHuman(int player) const { return m_IsHuman[player]; }
+		bool PlayerHuman(int player) const { return (player >= Players::PlayerOne && player < Players::MaxPlayerCount) ? m_IsHuman[player] : false; }
 
 		/// Gets the current team a specific player belongs to.
 		/// @param player The player to get the team info on.
 		/// @return The team number of the specified player.
-		int GetTeamOfPlayer(int player) const { return m_Team[player]; }
+		int GetTeamOfPlayer(int player) const { return (player >= Players::PlayerOne && player < Players::MaxPlayerCount) ? m_Team[player] : Teams::NoTeam; }
 
 		/// Sets the current team a specific player belongs to.
 		/// @param player The player to set the team for.
@@ -266,12 +306,16 @@ namespace RTE {
 		/// Gets the current viewing state for a specific player. See the ViewState enumeration for values.
 		/// @param whichPlayer Which player to get the view state for.
 		/// @return The current viewing state of the player.
-		ViewState GetViewState(int whichPlayer = 0) const { return m_ViewState[whichPlayer]; }
+		ViewState GetViewState(int whichPlayer = 0) const { return (whichPlayer >= Players::PlayerOne && whichPlayer < Players::MaxPlayerCount) ? m_ViewState[whichPlayer] : ViewState::Normal; }
 
 		/// Sets the current viewing state for a specific player. See the ViewState enumeration for values.
 		/// @param whichViewState The state to set to.
 		/// @param whichPlayer Which player to set the view state for.
-		void SetViewState(ViewState whichViewState, int whichPlayer = 0) { m_ViewState[whichPlayer] = whichViewState; }
+		void SetViewState(ViewState whichViewState, int whichPlayer = 0) {
+			if (whichPlayer >= Players::PlayerOne && whichPlayer < Players::MaxPlayerCount) {
+				m_ViewState[whichPlayer] = whichViewState;
+			}
+		}
 
 		/// Resets the message timer for one player.
 		/// @param player The player to reset the message timer for.
@@ -590,12 +634,14 @@ namespace RTE {
 		int m_Difficulty; //!< Current difficulty setting of this Activity.
 		bool m_CraftOrbitAtTheEdge; //!< If true then on non-wrapping maps craft beyond the edge of the map are considered orbited.
 		int m_InCampaignStage; //!< Which stage of the campaign this Activity appears in, if any (-1 means it's not in the campaign).
+		bool m_NetworkCompatible; //!< Whether this Activity preset is eligible for networked play. Defaults to false.
 
 		int m_PlayerCount; //!< The number of total players in the current Activity, AI and Human.
 		bool m_IsActive[Players::MaxPlayerCount]; //!< Whether a specific player is at all active and playing this Activity.
-		bool m_IsHuman[Players::MaxPlayerCount]; //!< Whether a specific player is Human or not, and needs a screen etc.
+		bool m_IsHuman[Players::MaxPlayerCount]; //!< Whether a specific player is Human (local or remote) or not.
+		bool m_IsRemote[Players::MaxPlayerCount]; //!< Whether a Human player is a remote peer without a local screen, GUI or local input device.
 
-		int m_PlayerScreen[Players::MaxPlayerCount]; //!< The screen index of each player - only applicable to human players. -1 if AI or other.
+		int m_PlayerScreen[Players::MaxPlayerCount]; //!< The screen index of each local human player - -1 if AI, remote or over the local screen cap.
 		ViewState m_ViewState[Players::MaxPlayerCount]; //!< What to be viewing for each player.
 		Timer m_DeathTimer[Players::MaxPlayerCount]; //!< Timers for measuring death view delays.
 

@@ -7,14 +7,13 @@
 #include <string>
 #include <vector>
 
-namespace FMOD {
-	class Sound;
-}
 struct BITMAP;
 struct SDL_Palette;
 struct SDL_Surface;
 
 namespace RTE {
+
+	class AudioClip;
 
 	/// A representation of a content file that is stored directly on disk.
 	class ContentFile : public Serializable {
@@ -62,7 +61,7 @@ namespace RTE {
 		/// Frees all loaded data used by all ContentFile instances. This should ONLY be done when quitting the app, or after everything else is completely destroyed.
 		static void FreeAllLoaded();
 
-		/// Releases all the sounds loaded by all ContentFile instances, waiting for the ones FMOD is still loading asynchronously. This has to be done before the audio system gets released.
+		/// Releases all the audio clips loaded by all ContentFile instances. This is done after the audio engine has been shut down.
 		static void FreeAllLoadedSounds();
 #pragma endregion
 
@@ -152,11 +151,11 @@ namespace RTE {
 			return returnBitmaps;
 		}
 
-		/// Gets the data represented by this ContentFile object as an FMOD FSOUND_SAMPLE, loading it into the static maps if it's not already loaded. Ownership of the FSOUND_SAMPLE is NOT transferred!
+		/// Gets the data represented by this ContentFile object as an AudioClip, loading it into the static maps if it's not already loaded. Ownership of the AudioClip is NOT transferred!
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Whether to enable FMOD asynchronous loading or not. Should be disabled for loading audio files with Lua AddSound.
-		/// @return Pointer to the FSOUND_SAMPLE loaded from disk.
-		FMOD::Sound* GetAsSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
+		/// @param asyncLoading Accepted for API compatibility; the first-pass backend decodes synchronously. Should be disabled for loading audio files with Lua AddSound.
+		/// @return Pointer to the AudioClip loaded from disk.
+		AudioClip* GetAsSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 #pragma endregion
 
 		/// Copies the default palette to an sdl palette.
@@ -184,7 +183,7 @@ namespace RTE {
 		static std::unordered_map<size_t, std::string> s_PathHashes; //!< Static map containing the hash values of paths of all loaded data files.
 		static std::array<std::unordered_map<std::string, BITMAP*>, BitDepths::BitDepthCount> s_LoadedBitmaps; //!< Static map containing all the already loaded BITMAPs and their paths for each bit depth.
 		static std::unordered_map<std::string, SDL_Surface*> s_MemoryPNGs; //!< Static map containing in-memory PNG files for save/load
-		static std::unordered_map<std::string, FMOD::Sound*> s_LoadedSamples; //!< Static map containing all the already loaded FSOUND_SAMPLEs and their paths.
+		static std::unordered_map<std::string, AudioClip*> s_LoadedSamples; //!< Static map containing all the already loaded AudioClips and their paths.
 
 		std::string m_DataPath; //!< The path to this ContentFile's data file. In the case of an animation, this filename/name will be appended with 000, 001, 002 etc.
 		std::string m_DataPathExtension; //!< The extension of the data file of this ContentFile's path.
@@ -232,11 +231,11 @@ namespace RTE {
 		/// @return Pointer to the BITMAP loaded from disk.
 		BITMAP* LoadAndReleaseBitmap(int conversionMode = 0, const std::string& dataPathToSpecificFrame = "");
 
-		/// Loads and transfers the data represented by this ContentFile object as an FMOD FSOUND_SAMPLE. Ownership of the FSOUND_SAMPLE is NOT transferred!
+		/// Loads the data represented by this ContentFile object as an AudioClip. Ownership of the AudioClip is NOT transferred!
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Whether to enable FMOD asynchronous loading or not. Should be disabled for loading audio files with Lua AddSound.
-		/// @return Pointer to the FSOUND_SAMPLE loaded from disk.
-		FMOD::Sound* LoadAndReleaseSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
+		/// @param asyncLoading Accepted for API compatibility; the first-pass backend decodes synchronously. Should be disabled for loading audio files with Lua AddSound.
+		/// @return Pointer to the AudioClip loaded from disk.
+		AudioClip* LoadAndReleaseSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 
 		/// Reloads a specific BITMAP in the cache from disk, allowing any changes to be reflected at runtime.
 		/// @param filePath The filepath to the bitmap we want to reload.

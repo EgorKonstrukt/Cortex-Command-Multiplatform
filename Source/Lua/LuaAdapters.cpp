@@ -281,7 +281,7 @@ std::vector<Vector>* LuaAdaptersActor::GetSceneWaypoints(Actor* luaSelfObject) {
 
 int LuaAdaptersScene::CalculatePath(Scene* luaSelfObject, const Vector& start, const Vector& end, float jumpHeight, float digStrength, Activity::Teams team) {
 	std::list<Vector>& threadScenePath = luaSelfObject->GetScenePath();
-	team = std::clamp(team, Activity::Teams::NoTeam, Activity::Teams::TeamFour);
+	team = std::clamp(team, Activity::Teams::NoTeam, Activity::Teams::TeamSixteen);
 	luaSelfObject->CalculatePath(start, end, threadScenePath, jumpHeight, digStrength, team);
 	if (!threadScenePath.empty()) {
 		return static_cast<int>(threadScenePath.size());
@@ -313,7 +313,7 @@ static void CallAsyncPathCallbackFunction(lua_State* luaState, const char* funct
 }
 
 void LuaAdaptersScene::CalculatePathAsync(Scene* luaSelfObject, const luabridge::LuaRef& callback, const Vector& start, const Vector& end, float jumpHeight, float digStrength, Activity::Teams team) {
-	team = std::clamp(team, Activity::Teams::NoTeam, Activity::Teams::TeamFour);
+	team = std::clamp(team, Activity::Teams::NoTeam, Activity::Teams::TeamSixteen);
 
 	// We can't keep the reference to the callback around on the C++ side, since it might belong to a temporary Lua thread that's gone by the time the path is done.
 	// As such, we need to store this function somewhere safely within our Lua state for us to access later when we need it

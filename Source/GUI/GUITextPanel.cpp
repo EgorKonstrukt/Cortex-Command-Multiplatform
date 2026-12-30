@@ -95,6 +95,11 @@ void GUITextPanel::Draw(GUIScreen* Screen) {
 	int FontHeight = m_Font->GetFontHeight();
 	int wSpacer = m_WidthMargin;
 	int hSpacer = m_HeightMargin;
+	// Tall touch panels center their single line of text vertically and get a comfortable horizontal inset.
+	if (m_Height >= FontHeight + 8) {
+		hSpacer = (m_Height - FontHeight) / 2;
+		wSpacer = std::max(wSpacer, 12);
+	}
 
 	// Clamp the cursor
 	m_CursorX = std::max(m_CursorX, 0);

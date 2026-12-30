@@ -1,6 +1,7 @@
 #include "AudioMan.h"
 
 #include "CameraMan.h"
+#include "Constants.h"
 #include "ConsoleMan.h"
 #include "FrameMan.h"
 #include "SceneMan.h"
@@ -11,8 +12,15 @@
 #include "System.h"
 #include "Profiler.h"
 
+#include "Audio/AudioChannel.h"
+#include "Audio/AudioClip.h"
+#include "Audio/AudioDsp.h"
+
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+#include <utility>
 
 using namespace RTE;
 
@@ -56,66 +64,34 @@ void AudioMan::Clear() {
 }
 
 bool AudioMan::Initialize() {
-	FMOD_RESULT audioSystemSetupResult = FMOD::System_Create(&m_AudioSystem);
-
-	FMOD_ADVANCEDSETTINGS audioSystemAdvancedSettings;
-	memset(&audioSystemAdvancedSettings, 0, sizeof(audioSystemAdvancedSettings));
-	audioSystemAdvancedSettings.cbSize = sizeof(FMOD_ADVANCEDSETTINGS);
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->getAdvancedSettings(&audioSystemAdvancedSettings) : audioSystemSetupResult;
-	audioSystemAdvancedSettings.vol0virtualvol = 0.001F;
-	audioSystemAdvancedSettings.randomSeed = g_DrawRandomGenerator.RandomNum(0, INT_MAX);
-
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->setAdvancedSettings(&audioSystemAdvancedSettings) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->set3DSettings(1, c_PPM, 1) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->setSoftwareChannels(c_MaxSoftwareChannels) : audioSystemSetupResult;
-	if (System::IsInHeadlessMode()) {
-		// Everything to do with audio still goes on as it otherwise would, it just doesn't get played to anyone.
-		audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->setOutput(FMOD_OUTPUTTYPE_NOSOUND) : audioSystemSetupResult;
-	}
-	FMOD_INITFLAGS flags = FMOD_INIT_VOL0_BECOMES_VIRTUAL;
-
-#if !RELEASE_BUILD
-	flags |= FMOD_INIT_PROFILE_ENABLE;
-#endif
-
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->init(c_MaxVirtualChannels, flags, 0) : audioSystemSetupResult;
-
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->getMasterChannelGroup(&m_MasterChannelGroup) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createChannelGroup("SFX", &m_SFXChannelGroup) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createChannelGroup("UI", &m_UIChannelGroup) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createChannelGroup("Music", &m_MusicChannelGroup) : audioSystemSetupResult;
-
-	// Add a lowpass filter to the music channel group for pause menu usage
-	FMOD::DSP* dsp_multibandeq;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createDSPByType(FMOD_DSP_TYPE_MULTIBAND_EQ, &dsp_multibandeq) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_multibandeq->setParameterFloat(1, 22000.0f) : audioSystemSetupResult; // Functionally inactive lowpass filter
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_MusicChannelGroup->addDSP(0, dsp_multibandeq) : audioSystemSetupResult;
-
-	// Add a safety limiter to the master channel group, after fader
-	FMOD::DSP* dsp_limiter;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createDSPByType(FMOD_DSP_TYPE_LIMITER, &dsp_limiter) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_MasterChannelGroup->addDSP(0, dsp_limiter) : audioSystemSetupResult;
-
-	// Add a compressor to the SFX channel group, pre fader
-	// This is pretty heavy-handed, but it sounds great. Might need to be changed once we have sidechaining and fancier things going on.
-	FMOD::DSP* dsp_compressor;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_AudioSystem->createDSPByType(FMOD_DSP_TYPE_COMPRESSOR, &dsp_compressor) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_compressor->setParameterFloat(0, -10.0f) : audioSystemSetupResult; // Threshold
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_compressor->setParameterFloat(1, 3.0f) : audioSystemSetupResult; // Ratio
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_compressor->setParameterFloat(2, 180.0f) : audioSystemSetupResult; // Attack time
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_compressor->setParameterFloat(3, 250.0f) : audioSystemSetupResult; // Release time
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? dsp_compressor->setParameterFloat(4, 5.0f) : audioSystemSetupResult; // Make-up gain
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_SFXChannelGroup->addDSP(1, dsp_compressor) : audioSystemSetupResult;
-
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_MasterChannelGroup->addGroup(m_SFXChannelGroup) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_MasterChannelGroup->addGroup(m_UIChannelGroup) : audioSystemSetupResult;
-	audioSystemSetupResult = (audioSystemSetupResult == FMOD_OK) ? m_MasterChannelGroup->addGroup(m_MusicChannelGroup) : audioSystemSetupResult;
-
-	m_AudioEnabled = audioSystemSetupResult == FMOD_OK;
-
-	if (!m_AudioEnabled) {
+	m_AudioEngine = std::make_unique<AudioEngine>();
+	const bool headless = System::IsInHeadlessMode();
+	// Headless uses noDevice without offline PCM rendering: channels advance with deterministic
+	// software timing (miniaudio's node-graph offline render can busy-hang on long runs).
+	if (!m_AudioEngine->Initialize(headless, !headless)) {
+		m_AudioEngine.reset();
+		m_AudioEnabled = false;
 		return false;
 	}
+
+	// Set up the DSP parameter objects matching the previous backend configuration.
+	if (AudioDsp* dsp_compressor = m_AudioEngine->GetSfxCompressorDsp()) {
+		dsp_compressor->SetParameterFloat(0, -10.0F); // Threshold
+		dsp_compressor->SetParameterFloat(1, 3.0F); // Ratio
+		dsp_compressor->SetParameterFloat(2, 180.0F); // Attack time
+		dsp_compressor->SetParameterFloat(3, 250.0F); // Release time
+		dsp_compressor->SetParameterFloat(4, 5.0F); // Make-up gain
+	}
+	if (AudioDsp* dsp_limiter = m_AudioEngine->GetMasterLimiterDsp()) {
+		dsp_limiter->SetActive(true);
+	}
+	if (AudioDsp* dsp_multibandeq = m_AudioEngine->GetMusicMuffleDsp()) {
+		dsp_multibandeq->SetParameterFloat(1, 22000.0F); // Functionally inactive lowpass filter
+	}
+	m_AudioEngine->SetMusicMuffled(false);
+	m_MusicMuffled = false;
+
+	m_AudioEnabled = true;
 
 	if (m_MuteSounds) {
 		SetSoundsMuted();
@@ -138,62 +114,79 @@ bool AudioMan::Initialize() {
 void AudioMan::Destroy() {
 	if (m_AudioEnabled) {
 		StopAll();
-		// FMOD loads sounds on a thread of its own, which crashes if the audio system gets released while it's still at it. That's the case when quitting shortly after launching.
-		// Releasing a sound waits for it to be done loading, and FMOD wants them all released before the audio system anyway.
+		if (m_AudioEngine) {
+			m_AudioEngine->Shutdown();
+			m_AudioEngine.reset();
+		}
+		// Clips may be referenced by still-allocated channels, so the engine is shut down before
+		// the clip cache is released.
 		ContentFile::FreeAllLoadedSounds();
-		m_AudioSystem->release();
 		Clear();
+	} else if (m_AudioEngine) {
+		m_AudioEngine->Shutdown();
+		m_AudioEngine.reset();
 	}
 }
 
 void AudioMan::Update() {
-	if (System::IsInHeadlessMode()) {
-		return; // No audio device is opened when headless, so there is nothing to mix or position.
-	}
-	if (m_AudioEnabled) {
-		FMOD_RESULT status = FMOD_OK;
-
-		if (m_MuteAudioOnFocusLoss && !g_WindowMan.AnyWindowHasFocus()) {
-			m_MasterChannelGroup->setMute(true);
+	if (m_AudioEnabled && m_AudioEngine) {
+		// In headless mode the engine uses miniaudio's noDevice mode with deterministic software-timed
+		// channel advancement (no offline PCM rendering); window focus does not exist, so focus-loss
+		// muting is skipped there.
+		if (m_MuteAudioOnFocusLoss && !System::IsInHeadlessMode() && !g_WindowMan.AnyWindowHasFocus()) {
+			m_AudioEngine->SetMasterMuted(true);
 		} else {
-			m_MasterChannelGroup->setMute(m_MuteMaster);
+			m_AudioEngine->SetMasterMuted(m_MuteMaster);
 		}
-
-		float globalPitch = 1.0F;
 
 		float timeScale = g_TimerMan.GetTimeScale();
 		// Soften the ratio of the pitch adjustment so it's not such an extreme effect on the audio.
 		// TODO: This coefficient should probably move to SettingsMan and be loaded from ini. That way this effect can be lessened or even turned off entirely by users. 0.35 is a good default value though.
-		globalPitch = timeScale + (1.0F - timeScale) * 0.35F;
+		float globalPitch = timeScale + (1.0F - timeScale) * 0.35F;
 
 		SetGlobalPitch(globalPitch);
 
 		if (!g_ActivityMan.ActivityPaused()) {
 			const Activity* currentActivity = g_ActivityMan.GetActivity();
-			uint8_t currentActivityHumanCount = m_IsInMultiplayerMode ? 1 : currentActivity->GetHumanCount();
+			uint8_t currentActivityHumanCount = 0;
+			if (m_IsInMultiplayerMode) {
+				currentActivityHumanCount = 1;
+			} else if (currentActivity) {
+				for (int player = Players::PlayerOne; player < Players::MaxPlayerCount && currentActivityHumanCount < c_MaxScreenCount; player++) {
+					const int screen = currentActivity->ScreenOfPlayer(player);
+					if (currentActivity->PlayerActive(player) && currentActivity->PlayerHuman(player) && !currentActivity->IsPlayerRemote(player) && screen >= 0 && screen < static_cast<int>(c_MaxScreenCount)) {
+						currentActivityHumanCount++;
+					}
+				}
+			}
 
 			if (m_CurrentActivityHumanPlayerPositions.size() != currentActivityHumanCount) {
-				status = status == FMOD_OK ? m_AudioSystem->set3DNumListeners(currentActivityHumanCount) : status;
+				m_AudioEngine->SetNumListeners(currentActivityHumanCount);
 			}
 
 			m_CurrentActivityHumanPlayerPositions.clear();
-			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount && m_CurrentActivityHumanPlayerPositions.size() < currentActivityHumanCount; player++) {
-				if (currentActivity->PlayerActive(player) && currentActivity->PlayerHuman(player)) {
-					int screen = currentActivity->ScreenOfPlayer(player);
-					Vector humanPlayerPosition = g_CameraMan.GetScrollTarget(screen);
-					if (IsInMultiplayerMode()) {
-						humanPlayerPosition += (Vector(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screen)), static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screen))) / 2);
+			if (currentActivity) {
+				for (int player = Players::PlayerOne; player < Players::MaxPlayerCount && m_CurrentActivityHumanPlayerPositions.size() < currentActivityHumanCount; player++) {
+					if (currentActivity->PlayerActive(player) && currentActivity->PlayerHuman(player) && !currentActivity->IsPlayerRemote(player)) {
+						int screen = currentActivity->ScreenOfPlayer(player);
+						if (screen < 0 || screen >= static_cast<int>(c_MaxScreenCount)) {
+							continue;
+						}
+						Vector humanPlayerPosition = g_CameraMan.GetScrollTarget(screen);
+						if (IsInMultiplayerMode()) {
+							humanPlayerPosition += (Vector(static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screen)), static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screen))) / 2);
+						}
+						m_CurrentActivityHumanPlayerPositions.push_back(std::make_unique<const Vector>(humanPlayerPosition));
 					}
-					m_CurrentActivityHumanPlayerPositions.push_back(std::make_unique<const Vector>(humanPlayerPosition));
 				}
 			}
 
 			int listenerNumber = 0;
 			for (const std::unique_ptr<const Vector>& humanPlayerPosition: m_CurrentActivityHumanPlayerPositions) {
-				if (status == FMOD_OK) {
-					FMOD_VECTOR playerPosition = GetAsFMODVector(*(humanPlayerPosition.get()), m_ListenerZOffset);
-					status = m_AudioSystem->set3DListenerAttributes(listenerNumber, &playerPosition, nullptr, &c_FMODForward, &c_FMODUp);
-				}
+				AudioVector3 playerPosition = GetAsAudioVector(*(humanPlayerPosition.get()), m_ListenerZOffset);
+				m_AudioEngine->SetListenerPosition(listenerNumber, playerPosition.x, playerPosition.y, playerPosition.z);
+				m_AudioEngine->SetListenerDirection(listenerNumber, c_AudioForward.x, c_AudioForward.y, c_AudioForward.z);
+				m_AudioEngine->SetListenerUp(listenerNumber, c_AudioUp.x, c_AudioUp.y, c_AudioUp.z);
 				listenerNumber++;
 			}
 
@@ -204,20 +197,17 @@ void AudioMan::Update() {
 		} else {
 			if (!m_CurrentActivityHumanPlayerPositions.empty()) {
 				m_CurrentActivityHumanPlayerPositions.clear();
-				status = status == FMOD_OK ? m_AudioSystem->set3DNumListeners(1) : status;
+				m_AudioEngine->SetNumListeners(1);
 			}
-			if (status == FMOD_OK) {
-				FMOD_VECTOR scrollTarget = GetAsFMODVector(g_CameraMan.GetScrollTarget(), m_ListenerZOffset);
-				status = m_AudioSystem->set3DListenerAttributes(0, &scrollTarget, nullptr, &c_FMODForward, &c_FMODUp);
-			}
+			AudioVector3 scrollTarget = GetAsAudioVector(g_CameraMan.GetScrollTarget(), m_ListenerZOffset);
+			m_AudioEngine->SetListenerPosition(0, scrollTarget.x, scrollTarget.y, scrollTarget.z);
+			m_AudioEngine->SetListenerDirection(0, c_AudioForward.x, c_AudioForward.y, c_AudioForward.z);
+			m_AudioEngine->SetListenerUp(0, c_AudioUp.x, c_AudioUp.y, c_AudioUp.z);
 		}
 
 		{
-			PROFILE_SCOPE("FMOD System Update");
-			status = status == FMOD_OK ? m_AudioSystem->update() : status;
-		}
-		if (status != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not update AudioMan due to FMOD error: " + std::string(FMOD_ErrorString(status)));
+			PROFILE_SCOPE("Audio Engine Update");
+			ProcessEndedChannels();
 		}
 	}
 }
@@ -232,51 +222,47 @@ void AudioMan::SetGlobalPitch(float pitch, bool includeImmobileSounds, bool incl
 
 	m_GlobalPitch = std::clamp(pitch, 0.125F, 8.0F);
 
-	m_SFXChannelGroup->setPitch(m_GlobalPitch);
+	if (!m_AudioEngine) {
+		return;
+	}
+
+	m_AudioEngine->SetBusPitch(AudioBus::SFX, m_GlobalPitch);
 
 	if (includeImmobileSounds) {
-		m_UIChannelGroup->setPitch(m_GlobalPitch);
+		m_AudioEngine->SetBusPitch(AudioBus::UI, m_GlobalPitch);
 	}
 
 	if (includeMusic) {
-		m_MusicChannelGroup->setPitch(m_GlobalPitch);
+		m_AudioEngine->SetBusPitch(AudioBus::Music, m_GlobalPitch);
 	}
 }
 
 bool AudioMan::SetMusicPitch(float pitch) {
-	if (!m_AudioEnabled) {
+	if (!m_AudioEnabled || !m_AudioEngine) {
 		return false;
 	}
 
 	pitch = Limit(pitch, 8, 0.125); // Limit pitch change to 8 octaves up or down
-	FMOD_RESULT result = m_MusicChannelGroup->setPitch(pitch);
-
-	if (result != FMOD_OK) {
-		g_ConsoleMan.PrintString("ERROR: Could not set music pitch: " + std::string(FMOD_ErrorString(result)));
-	}
-
+	m_AudioEngine->SetBusPitch(AudioBus::Music, pitch);
 	return true;
 }
 
 void AudioMan::FinishIngameLoopingSounds() {
-	if (m_AudioEnabled) {
-		int numberOfPlayingChannels;
-		FMOD::Channel* soundChannel;
+	if (m_AudioEnabled && m_AudioEngine) {
+		m_AudioEngine->SetBusLoopCount(AudioBus::SFX, 0);
+	}
+}
 
-		FMOD_RESULT result = m_SFXChannelGroup->getNumChannels(&numberOfPlayingChannels);
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Failed to get the number of playing SFX sound channels when finishing all looping sounds: " + std::string(FMOD_ErrorString(result)));
-			return;
+void AudioMan::StopAll() {
+	if (!m_AudioEnabled || !m_AudioEngine) {
+		return;
+	}
+	const std::vector<int> channels = m_AudioEngine->GetAllocatedChannelIndices();
+	for (int channelIndex: channels) {
+		if (AudioChannel* channel = m_AudioEngine->GetChannel(channelIndex)) {
+			channel->Stop();
 		}
-
-		for (int i = 0; i < numberOfPlayingChannels; i++) {
-			result = m_SFXChannelGroup->getChannel(i, &soundChannel);
-			if (result != FMOD_OK) {
-				g_ConsoleMan.PrintString("ERROR: Failed to get SFX sound channel when finishing all looping sounds: " + std::string(FMOD_ErrorString(result)));
-				return;
-			}
-			soundChannel->setLoopCount(0);
-		}
+		HandleChannelFinished(channelIndex);
 	}
 }
 
@@ -317,12 +303,15 @@ void AudioMan::GetSoundEvents(int player, std::list<NetworkSoundData>& list) {
 }
 
 void AudioMan::RegisterSoundEvent(int player, NetworkSoundState state, const SoundContainer* soundContainer, int fadeoutTime) {
+	// Legacy network sound events are sized by c_MaxClients (4 local screens); ignore logical slots above that.
+	if (player < Players::NoPlayer || player >= static_cast<int>(c_MaxClients)) {
+		return;
+	}
 	if (player == -1) {
 		for (int i = 0; i < c_MaxClients; i++) {
 			RegisterSoundEvent(i, state, soundContainer, fadeoutTime);
 		}
 	} else {
-		FMOD_RESULT result = FMOD_OK;
 		std::vector<NetworkSoundData> soundDataVector;
 
 		if (state == SOUND_SET_GLOBAL_PITCH) {
@@ -330,19 +319,23 @@ void AudioMan::RegisterSoundEvent(int player, NetworkSoundState state, const Sou
 			soundData.State = state;
 			soundData.Pitch = m_GlobalPitch;
 			soundDataVector.push_back(soundData);
-		} else {
+		} else if (soundContainer) {
 			for (int playingChannel: *soundContainer->GetPlayingChannels()) {
-				FMOD::Channel* soundChannel;
-				result = m_AudioSystem->getChannel(playingChannel, &soundChannel);
-				FMOD::Sound* sound;
-				result = (result == FMOD_OK) ? soundChannel->getCurrentSound(&sound) : result;
-
-				if (result != FMOD_OK) {
+				AudioChannel* soundChannel = m_AudioEngine ? m_AudioEngine->GetChannel(playingChannel) : nullptr;
+				if (!soundChannel) {
+					continue;
+				}
+				AudioClip* sound = soundChannel->GetClip();
+				if (!sound) {
+					continue;
+				}
+				const SoundData* soundDataForSound = soundContainer->GetSoundDataForSound(sound);
+				if (!soundDataForSound) {
 					continue;
 				}
 				NetworkSoundData soundData;
 				soundData.State = state;
-				soundData.SoundFileHash = soundContainer->GetSoundDataForSound(sound)->SoundFile.GetHash();
+				soundData.SoundFileHash = soundDataForSound->SoundFile.GetHash();
 				soundData.Channel = playingChannel;
 				soundData.Immobile = soundContainer->IsImmobile();
 				soundData.AttenuationStartDistance = soundContainer->GetAttenuationStartDistance();
@@ -377,92 +370,110 @@ void AudioMan::ClearSoundEvents(int player) {
 }
 
 bool AudioMan::PlaySoundContainer(SoundContainer* soundContainer, int player) {
-	if (!m_AudioEnabled || !soundContainer || soundContainer->GetPlayingChannels()->size() >= c_MaxPlayingSoundsPerContainer) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || soundContainer->GetPlayingChannels()->size() >= c_MaxPlayingSoundsPerContainer) {
 		return false;
 	}
-	FMOD_RESULT result = FMOD_OK;
 
 	if (!soundContainer->SoundPropertiesUpToDate()) {
-		result = soundContainer->UpdateSoundProperties();
+		const bool propertiesOk = soundContainer->UpdateSoundProperties();
 		soundContainer->GetTopLevelSoundSet().SelectNextSounds();
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not update sound properties for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+		if (!propertiesOk) {
+			g_ConsoleMan.PrintString("ERROR: Could not update sound properties for SoundContainer " + soundContainer->GetPresetName());
 			return false;
 		}
 	}
 
-	FMOD::ChannelGroup* channelGroupToPlayIn = m_SFXChannelGroup;
+	AudioBus busToPlayIn = AudioBus::SFX;
 
 	switch (soundContainer->GetBusRouting()) {
 		case SoundContainer::UI:
-			channelGroupToPlayIn = m_UIChannelGroup;
+			busToPlayIn = AudioBus::UI;
 			break;
 		case SoundContainer::SFX:
-			channelGroupToPlayIn = m_SFXChannelGroup;
+			busToPlayIn = AudioBus::SFX;
 			break;
 		case SoundContainer::MUSIC:
-			channelGroupToPlayIn = m_MusicChannelGroup;
+			busToPlayIn = AudioBus::Music;
 			break;
 	}
 
-	FMOD::Channel* channel;
-	int channelIndex;
 	std::vector<const SoundData*> selectedSoundData;
 	soundContainer->GetTopLevelSoundSet().GetFlattenedSoundData(selectedSoundData, true);
 	float pitchVariationFactor = 1.0F + std::abs(soundContainer->GetPitchVariation());
+	std::vector<int> startedChannels;
+	auto rollbackStartedChannels = [this, &startedChannels]() {
+		for (int startedChannelIndex: startedChannels) {
+			if (AudioChannel* startedChannel = m_AudioEngine->GetChannel(startedChannelIndex)) {
+				startedChannel->Stop();
+			}
+			HandleChannelFinished(startedChannelIndex);
+		}
+		startedChannels.clear();
+	};
 	for (const SoundData* soundData: selectedSoundData) {
-		result = (result == FMOD_OK) ? m_AudioSystem->playSound(soundData->SoundObject, channelGroupToPlayIn, true, &channel) : result;
-		result = (result == FMOD_OK) ? channel->getIndex(&channelIndex) : result;
+		if (!soundData || !soundData->SoundObject || !soundData->SoundObject->IsLoaded()) {
+			g_ConsoleMan.PrintString("ERROR: Could not play sounds from SoundContainer " + soundContainer->GetPresetName() + ": sound clip is not loaded.");
+			rollbackStartedChannels();
+			return false;
+		}
 
-		result = (result == FMOD_OK) ? channel->setUserData(soundContainer) : result;
-		result = (result == FMOD_OK) ? channel->setCallback(SoundChannelEndedCallback) : result;
-		result = (result == FMOD_OK) ? channel->setPriority(soundContainer->GetPriority()) : result;
+		AudioChannel* channel = m_AudioEngine->AllocateChannel(
+		    soundData->SoundObject,
+		    busToPlayIn,
+		    soundContainer->GetPriority(),
+		    soundContainer->GetLoopSetting(),
+		    soundContainer->IsPaused());
+		if (!channel) {
+			g_ConsoleMan.PrintString("ERROR: Could not play sounds from SoundContainer " + soundContainer->GetPresetName() + ": no audio voice available.");
+			rollbackStartedChannels();
+			return false;
+		}
+
+		const int channelIndex = channel->GetIndex();
+		channel->SetUserData(soundContainer);
+
 		float pitchVariationMultiplier = pitchVariationFactor == 1.0F ? 1.0F : g_DrawRandomGenerator.RandomNum(1.0F / pitchVariationFactor, 1.0F * pitchVariationFactor);
-		result = (result == FMOD_OK) ? channel->setPitch(soundContainer->GetPitch() * pitchVariationMultiplier) : result;
+		channel->SetPitch(soundContainer->GetPitch() * pitchVariationMultiplier);
 
 		if (soundContainer->GetCustomPanValue() != 0.0f) {
-			result = (result == FMOD_OK) ? channel->setPan(soundContainer->GetCustomPanValue()) : result;
+			channel->SetPan(soundContainer->GetCustomPanValue());
 		}
 
 		if (soundContainer->IsImmobile()) {
-			result = (result == FMOD_OK) ? channel->setVolume(soundContainer->GetVolume()) : result;
+			channel->SetSpatialized(false);
+			channel->SetVolume(soundContainer->GetVolume());
 		} else {
+			channel->SetSpatialized(true);
 
-			FMOD::DSP* dsp_multibandeq = nullptr;
-			result = (result == FMOD_OK) ? m_AudioSystem->createDSPByType(FMOD_DSP_TYPE_MULTIBAND_EQ, &dsp_multibandeq) : result;
-			result = (result == FMOD_OK) ? dsp_multibandeq->setParameterFloat(1, 22000.0f) : result; // Functionally inactive lowpass filter
-			result = (result == FMOD_OK) ? channel->addDSP(0, dsp_multibandeq) : result;
+			std::unique_ptr<AudioDsp> dsp_multibandeq = std::make_unique<AudioDsp>();
+			dsp_multibandeq->Create(AudioDsp::Type::LowPass);
+			dsp_multibandeq->SetParameterFloat(1, 22000.0F); // Functionally inactive lowpass filter
 
 			{
 				std::scoped_lock<std::mutex> lock(m_SoundChannelMinimumAudibleDistancesMutex);
 				m_SoundChannelMinimumAudibleDistances.insert({channelIndex, soundData->MinimumAudibleDistance});
-				if (dsp_multibandeq) {
-					m_SoundChannelLowpassEQs.insert({channelIndex, dsp_multibandeq});
-				}
+				m_SoundChannelLowpassEQs[channelIndex] = std::move(dsp_multibandeq);
 			}
 
-			result = (result == FMOD_OK) ? channel->set3DLevel(m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier()) : result;
+			channel->Set3DLevel(m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier());
+			channel->SetMinMaxDistance(soundData->MinimumAudibleDistance + soundContainer->GetAttenuationStartDistance(), static_cast<float>(c_SoundMaxAudibleDistance));
 
-			FMOD_VECTOR soundContainerPosition = GetAsFMODVector(soundContainer->GetPosition() + soundData->Offset);
+			AudioVector3 soundContainerPosition = GetAsAudioVector(soundContainer->GetPosition() + soundData->Offset);
+			channel->SetPosition(soundContainerPosition.x, soundContainerPosition.y, soundContainerPosition.z);
 			UpdatePositionalEffectsForSoundChannel(channel, &soundContainerPosition);
 		}
 
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not play sounds from SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+		// At this point the sound is ready to go, but if the SoundContainer is explicitly paused, it and this new channel will hopefully be unpaused
+		// at some later point in time by whatever paused it.
+		if (!channel->Start()) {
+			g_ConsoleMan.PrintString("ERROR: Failed to start playing sounds from SoundContainer " + soundContainer->GetPresetName() + " after setting it up.");
+			HandleChannelFinished(channelIndex);
+			rollbackStartedChannels();
 			return false;
 		}
 
-		// At this point the sound is ready to go, but if the SoundContainer is explicitly paused, it and this new channel will hopefully be unpaused
-		// at some later point in time by whatever paused it
-		if (!soundContainer->IsPaused()) {
-			result = channel->setPaused(false);
-			if (result != FMOD_OK) {
-				g_ConsoleMan.PrintString("ERROR: Failed to start playing sounds from SoundContainer " + soundContainer->GetPresetName() + " after setting it up: " + std::string(FMOD_ErrorString(result)));
-				return false;
-			}
-		}
-
 		soundContainer->AddPlayingChannel(channelIndex);
+		startedChannels.push_back(channelIndex);
 	}
 
 	if (m_IsInMultiplayerMode) {
@@ -477,49 +488,40 @@ bool AudioMan::PlaySoundContainer(SoundContainer* soundContainer, int player) {
 }
 
 bool AudioMan::ChangeSoundContainerPlayingChannelsPosition(const SoundContainer* soundContainer) {
-	if (!m_AudioEnabled || !soundContainer) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer) {
 		return false;
 	}
 	if (m_IsInMultiplayerMode) {
 		RegisterSoundEvent(-1, SOUND_SET_POSITION, soundContainer);
 	}
 
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
-	FMOD::Sound* sound;
-
-	const std::unordered_set<int>* playingChannels = soundContainer->GetPlayingChannels();
-	for (int channelIndex: *playingChannels) {
-		result = m_AudioSystem->getChannel(channelIndex, &soundChannel);
-		result = (result == FMOD_OK) ? soundChannel->getCurrentSound(&sound) : result;
-		const SoundData* soundData = soundContainer->GetSoundDataForSound(sound);
-
-		FMOD_VECTOR soundPosition = GetAsFMODVector(soundContainer->GetPosition() + ((soundData == nullptr) ? Vector() : soundData->Offset));
-		result = (result == FMOD_OK) ? UpdatePositionalEffectsForSoundChannel(soundChannel, &soundPosition) : result;
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not set sound position for the sound being played on channel " + std::to_string(channelIndex) + " for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+	bool result = true;
+	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			result = false;
+			continue;
+		}
+		const SoundData* soundData = soundContainer->GetSoundDataForSound(soundChannel->GetClip());
+		AudioVector3 soundPosition = GetAsAudioVector(soundContainer->GetPosition() + ((soundData == nullptr) ? Vector() : soundData->Offset));
+		if (!UpdatePositionalEffectsForSoundChannel(soundChannel, &soundPosition)) {
+			result = false;
+			g_ConsoleMan.PrintString("ERROR: Could not set sound position for the sound being played on channel " + std::to_string(channelIndex) + " for SoundContainer " + soundContainer->GetPresetName());
 		}
 	}
-	return result == FMOD_OK;
+	return result;
 }
 
 float AudioMan::GetSoundContainerAudibleVolume(const SoundContainer* soundContainer) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return 0.0F;
 	}
 
-	FMOD_RESULT result;
-	FMOD::Channel* soundChannel;
-	float audibleVolume;
-
 	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
 	for (int channel: channels) {
-		result = m_AudioSystem->getChannel(channel, &soundChannel);
-		result = (result == FMOD_OK) ? soundChannel->getAudibility(&audibleVolume) : result;
-
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not get sound audible volume in SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
-		} else {
+		float audibleVolume = 0.0F;
+		if (m_AudioEngine->GetChannelAudibility(channel, audibleVolume)) {
 			// Simply return the first one, they are all the same
 			return audibleVolume;
 		}
@@ -528,260 +530,241 @@ float AudioMan::GetSoundContainerAudibleVolume(const SoundContainer* soundContai
 }
 
 bool AudioMan::ChangeSoundContainerPlayingChannelsVolume(const SoundContainer* soundContainer, float newVolume) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return false;
 	}
 	if (m_IsInMultiplayerMode) {
 		RegisterSoundEvent(-1, SOUND_SET_VOLUME, soundContainer);
 	}
 
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
+	bool result = true;
 	float soundContainerOldVolume = soundContainer->GetVolume() == 0 ? 1.0F : soundContainer->GetVolume();
-	float soundChannelCurrentVolume;
 
-	const std::unordered_set<int>* playingChannels = soundContainer->GetPlayingChannels();
-	for (int channelIndex: *playingChannels) {
-		result = m_AudioSystem->getChannel(channelIndex, &soundChannel);
-		result = result == FMOD_OK ? soundChannel->getVolume(&soundChannelCurrentVolume) : result;
+	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			result = false;
+			continue;
+		}
+		float soundChannelCurrentVolume = soundChannel->GetVolume();
 
 		if (newVolume == 0.0F) {
-			result = result == FMOD_OK ? soundChannel->setMute(true) : result;
-			result = result == FMOD_OK ? soundChannel->setVolume(soundChannelCurrentVolume / soundContainerOldVolume) : result;
+			soundChannel->SetMuted(true);
+			soundChannel->SetVolume(soundChannelCurrentVolume / soundContainerOldVolume);
 		} else {
-			result = result == FMOD_OK ? soundChannel->setMute(false) : result;
-			result = result == FMOD_OK ? soundChannel->setVolume(newVolume / soundContainerOldVolume * soundChannelCurrentVolume) : result;
-		}
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not update sound volume for the sound being played on channel " + std::to_string(channelIndex) + " for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+			soundChannel->SetMuted(false);
+			soundChannel->SetVolume(newVolume / soundContainerOldVolume * soundChannelCurrentVolume);
 		}
 	}
-	return result == FMOD_OK;
+	if (!result) {
+		g_ConsoleMan.PrintString("ERROR: Could not update sound volume for SoundContainer " + soundContainer->GetPresetName());
+	}
+	return result;
 }
 
 bool AudioMan::ChangeSoundContainerPlayingChannelsPitch(const SoundContainer* soundContainer) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return false;
 	}
 	if (m_IsInMultiplayerMode) {
 		RegisterSoundEvent(-1, SOUND_SET_PITCH, soundContainer);
 	}
 
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
-
-	const std::unordered_set<int>* playingChannels = soundContainer->GetPlayingChannels();
-	for (int channelIndex: *playingChannels) {
-		result = m_AudioSystem->getChannel(channelIndex, &soundChannel);
-		result = result == FMOD_OK ? soundChannel->setPitch(soundContainer->GetPitch()) : result;
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not update sound pitch for the sound being played on channel " + std::to_string(channelIndex) + " for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+	bool result = true;
+	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			result = false;
+			continue;
 		}
+		soundChannel->SetPitch(soundContainer->GetPitch());
 	}
-	return result == FMOD_OK;
+	if (!result) {
+		g_ConsoleMan.PrintString("ERROR: Could not update sound pitch for SoundContainer " + soundContainer->GetPresetName());
+	}
+	return result;
 }
 
 bool AudioMan::ChangeSoundContainerPlayingChannelsCustomPanValue(const SoundContainer* soundContainer) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return false;
 	}
 	if (m_IsInMultiplayerMode) {
-		RegisterSoundEvent(-1, SOUND_SET_PITCH, soundContainer);
+		RegisterSoundEvent(-1, SOUND_SET_CUSTOMPANVALUE, soundContainer);
 	}
 
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
-
-	const std::unordered_set<int>* playingChannels = soundContainer->GetPlayingChannels();
-	for (int channelIndex: *playingChannels) {
-		result = m_AudioSystem->getChannel(channelIndex, &soundChannel);
-		result = result == FMOD_OK ? soundChannel->setPan(soundContainer->GetCustomPanValue()) : result;
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not update sound custom pan value for the sound being played on channel " + std::to_string(channelIndex) + " for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+	bool result = true;
+	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			result = false;
+			continue;
 		}
+		soundChannel->SetPan(soundContainer->GetCustomPanValue());
 	}
-	return result == FMOD_OK;
+	if (!result) {
+		g_ConsoleMan.PrintString("ERROR: Could not update sound custom pan value for SoundContainer " + soundContainer->GetPresetName());
+	}
+	return result;
 }
 
 bool AudioMan::StopSoundContainerPlayingChannels(SoundContainer* soundContainer, int player) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return false;
 	}
 	if (m_IsInMultiplayerMode) {
 		RegisterSoundEvent(player, SOUND_STOP, soundContainer);
 	}
 
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
-
-	const std::unordered_set<int>* channels = soundContainer->GetPlayingChannels();
-	for (std::unordered_set<int>::const_iterator channelIterator = channels->begin(); channelIterator != channels->end();) {
-		result = m_AudioSystem->getChannel((*channelIterator), &soundChannel);
-		++channelIterator; // NOTE - stopping the sound will remove the channel, screwing things up if we don't move to the next iterator preemptively
-		result = (result == FMOD_OK) ? soundChannel->stop() : result;
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("Error: Failed to stop playing channel in SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+	bool result = true;
+	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			soundContainer->RemovePlayingChannel(channelIndex);
+			result = false;
+			continue;
 		}
+		soundChannel->Stop();
+		HandleChannelFinished(channelIndex);
 	}
-	return result == FMOD_OK;
+	if (!result) {
+		g_ConsoleMan.PrintString("Error: Failed to stop playing channel in SoundContainer " + soundContainer->GetPresetName());
+	}
+	return result;
 }
 
 void AudioMan::DetachSoundContainerPlayingChannels(SoundContainer* soundContainer) {
-	if (!m_AudioEnabled || !soundContainer) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer) {
 		return;
 	}
 
-	FMOD::Channel* soundChannel;
-	int loopCount;
-
 	// Stopping a channel takes it out of the SoundContainer's own collection of them, so it's a copy that is gone through here.
 	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
-	for (int channel: channels) {
-		if (m_AudioSystem->getChannel(channel, &soundChannel) != FMOD_OK) {
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
 			continue;
 		}
-		if (soundChannel->getLoopCount(&loopCount) == FMOD_OK && loopCount < 0) {
-			soundChannel->stop();
+		if (soundChannel->GetLoopCount() < 0) {
+			soundChannel->Stop();
+			HandleChannelFinished(channelIndex);
 		} else {
-			soundChannel->setUserData(nullptr);
+			soundChannel->SetUserData(nullptr);
 		}
 	}
 }
 
 void AudioMan::FadeOutSoundContainerPlayingChannels(SoundContainer* soundContainer, int fadeOutTime) {
-	if (!m_AudioEnabled || !soundContainer || !soundContainer->IsBeingPlayed()) {
+	if (!m_AudioEnabled || !m_AudioEngine || !soundContainer || !soundContainer->IsBeingPlayed()) {
 		return;
 	}
 	if (m_IsInMultiplayerMode) {
 		RegisterSoundEvent(-1, SOUND_FADE_OUT, soundContainer, fadeOutTime);
 	}
 
-	int sampleRate;
-	m_AudioSystem->getSoftwareFormat(&sampleRate, nullptr, nullptr);
-	int fadeOutTimeAsSamples = fadeOutTime * sampleRate / 1000;
-
-	FMOD_RESULT result;
-	FMOD::Channel* soundChannel;
-	unsigned long long parentClock;
-	float currentVolume;
-
 	const std::unordered_set<int> channels = *soundContainer->GetPlayingChannels();
-	for (int channel: channels) {
-		result = m_AudioSystem->getChannel(channel, &soundChannel);
-		result = (result == FMOD_OK) ? soundChannel->getDSPClock(nullptr, &parentClock) : result;
-		result = (result == FMOD_OK) ? soundChannel->getVolume(&currentVolume) : result;
-		result = (result == FMOD_OK) ? soundChannel->addFadePoint(parentClock, currentVolume) : result;
-		result = (result == FMOD_OK) ? soundChannel->addFadePoint(parentClock + fadeOutTimeAsSamples, 0) : result;
-
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not fade out sounds in SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+	for (int channelIndex: channels) {
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (!soundChannel) {
+			continue;
 		}
+		soundChannel->FadeOut(fadeOutTime);
 	}
 }
 
 void AudioMan::SetPausedSoundContainerPlayingChannels(SoundContainer* soundContainer, bool paused) const {
-	FMOD_RESULT result = FMOD_OK;
-	FMOD::Channel* soundChannel;
+	if (!m_AudioEngine || !soundContainer) {
+		return;
+	}
 
 	const std::unordered_set<int>* playingChannels = soundContainer->GetPlayingChannels();
 	for (int channelIndex: *playingChannels) {
-		result = m_AudioSystem->getChannel(channelIndex, &soundChannel);
-		result = (result == FMOD_OK) ? soundChannel->setPaused(paused) : result;
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: Could not set pausedness for SoundContainer " + soundContainer->GetPresetName() + ": " + std::string(FMOD_ErrorString(result)));
+		AudioChannel* soundChannel = m_AudioEngine->GetChannel(channelIndex);
+		if (soundChannel) {
+			soundChannel->SetPaused(paused);
 		}
 	}
 }
 
 void AudioMan::Update3DEffectsForSFXChannels() {
-	int numberOfPlayingChannels;
-	FMOD::Channel* soundChannel;
-
-	FMOD_RESULT result = m_SFXChannelGroup->getNumChannels(&numberOfPlayingChannels);
-	if (result != FMOD_OK) {
-		g_ConsoleMan.PrintString("ERROR: Failed to get the number of playing channels when updating calculated sound effects for all playing channels: " + std::string(FMOD_ErrorString(result)));
+	if (!m_AudioEngine) {
 		return;
 	}
 
-	for (int i = 0; i < numberOfPlayingChannels; i++) {
-		result = m_SFXChannelGroup->getChannel(i, &soundChannel);
-		FMOD_MODE mode;
-		result = (result == FMOD_OK) ? soundChannel->getMode(&mode) : result;
-		if (result == FMOD_OK && (mode & FMOD_2D) == 0) {
-			FMOD_VECTOR channelPosition;
-			result = result == FMOD_OK ? soundChannel->get3DAttributes(&channelPosition, nullptr) : result;
-			result = result == FMOD_OK ? UpdatePositionalEffectsForSoundChannel(soundChannel, &channelPosition) : result;
-			float channel3dLevel;
-			result = (result == FMOD_OK) ? soundChannel->get3DLevel(&channel3dLevel) : result;
-			if (result == FMOD_OK && m_CurrentActivityHumanPlayerPositions.size() == 1) {
-				float sqrDistanceToPlayer = (*(m_CurrentActivityHumanPlayerPositions[0].get()) - GetAsVector(channelPosition)).GetSqrMagnitude();
-				float doubleMinimumDistanceForPanning = m_MinimumDistanceForPanning * 2.0F;
-				void* userData;
-				result = result == FMOD_OK ? soundChannel->getUserData(&userData) : result;
-				// A sound that is playing out after its SoundContainer got destroyed stays the way it was left.
-				if (result == FMOD_OK && userData) {
-					const SoundContainer* soundContainer = static_cast<SoundContainer*>(userData);
-					if (sqrDistanceToPlayer < (m_MinimumDistanceForPanning * m_MinimumDistanceForPanning) || soundContainer->GetCustomPanValue() != 0.0f) {
-						result = soundChannel->set3DLevel(0);
-					} else if (sqrDistanceToPlayer < (doubleMinimumDistanceForPanning * doubleMinimumDistanceForPanning)) {
-						result = soundChannel->set3DLevel(Lerp(0, 1, 0, m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier(), channel3dLevel));
-					} else {
-						result = soundChannel->set3DLevel(m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier());
-					}
-				}
-			}
-		}
-
-		if (result != FMOD_OK) {
-			g_ConsoleMan.PrintString("ERROR: An error occurred updating calculated sound effects for playing channel with index " + std::to_string(i) + ": " + std::string(FMOD_ErrorString(result)));
+	for (AudioChannel* soundChannel: m_AudioEngine->GetChannelsForBus(AudioBus::SFX)) {
+		if (!soundChannel || !soundChannel->IsSpatialized()) {
 			continue;
+		}
+		float channelX = 0.0F;
+		float channelY = 0.0F;
+		float channelZ = 0.0F;
+		soundChannel->GetPosition(channelX, channelY, channelZ);
+		AudioVector3 channelPosition{channelX, channelY, channelZ};
+
+		UpdatePositionalEffectsForSoundChannel(soundChannel, &channelPosition);
+
+		if (m_CurrentActivityHumanPlayerPositions.size() == 1) {
+			float channel3dLevel = soundChannel->Get3DLevel();
+			float sqrDistanceToPlayer = (*(m_CurrentActivityHumanPlayerPositions[0].get()) - GetAsVector(channelPosition)).GetSqrMagnitude();
+			float doubleMinimumDistanceForPanning = m_MinimumDistanceForPanning * 2.0F;
+			void* userData = soundChannel->GetUserData();
+			// A sound that is playing out after its SoundContainer got destroyed stays the way it was left.
+			if (userData) {
+				const SoundContainer* soundContainer = static_cast<SoundContainer*>(userData);
+				if (sqrDistanceToPlayer < (m_MinimumDistanceForPanning * m_MinimumDistanceForPanning) || soundContainer->GetCustomPanValue() != 0.0f) {
+					soundChannel->Set3DLevel(0);
+				} else if (sqrDistanceToPlayer < (doubleMinimumDistanceForPanning * doubleMinimumDistanceForPanning)) {
+					soundChannel->Set3DLevel(Lerp(0, 1, 0, m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier(), channel3dLevel));
+				} else {
+					soundChannel->Set3DLevel(m_SoundPanningEffectStrength * soundContainer->GetPanningStrengthMultiplier());
+				}
+				UpdatePositionalEffectsForSoundChannel(soundChannel, &channelPosition);
+			}
 		}
 	}
 }
 
-FMOD_RESULT AudioMan::UpdatePositionalEffectsForSoundChannel(FMOD::Channel* soundChannel, const FMOD_VECTOR* positionOverride) const {
-	void* userData;
-	FMOD_RESULT result = soundChannel->getUserData(&userData);
-
-	if (result != FMOD_OK) {
-		return result;
+bool AudioMan::UpdatePositionalEffectsForSoundChannel(AudioChannel* soundChannel, const AudioVector3* positionOverride) {
+	if (!soundChannel) {
+		return false;
 	}
 
+	void* userData = soundChannel->GetUserData();
 	const SoundContainer* channelSoundContainer = static_cast<SoundContainer*>(userData);
 	// A sound that is playing out after its SoundContainer got destroyed stays the way it was left.
 	if (!channelSoundContainer) {
-		return FMOD_OK;
+		return true;
 	}
 
 	bool sceneWraps = g_SceneMan.SceneWrapsX();
 
-	FMOD_VECTOR channelPosition;
+	AudioVector3 channelPosition{};
 	if (positionOverride) {
 		channelPosition = *positionOverride;
-	} else if (sceneWraps) {
-		// NOTE If the scene doesn't wrap and the position hasn't changed, this method doesn't set the channel position below, so there's no need to get it here.
-		result = soundChannel->get3DAttributes(&channelPosition, nullptr);
-		if (result != FMOD_OK) {
-			return result;
-		}
+	} else {
+		soundChannel->GetPosition(channelPosition.x, channelPosition.y, channelPosition.z);
 	}
 
 	float halfSceneWidth = static_cast<float>(g_SceneMan.GetSceneWidth()) / 2.0F;
-	std::array<FMOD_VECTOR, 2> wrappedChannelPositions;
+	std::array<AudioVector3, 2> wrappedChannelPositions;
 	if (!sceneWraps) {
-		wrappedChannelPositions = {channelPosition};
+		wrappedChannelPositions = {channelPosition, channelPosition};
 	} else {
 		if (channelPosition.x <= halfSceneWidth) {
-			wrappedChannelPositions = {channelPosition, {channelPosition.x + g_SceneMan.GetSceneWidth(), channelPosition.y, 0.0}};
+			wrappedChannelPositions = {channelPosition, AudioVector3{channelPosition.x + static_cast<float>(g_SceneMan.GetSceneWidth()), channelPosition.y, 0.0F}};
 		} else {
-			wrappedChannelPositions = {FMOD_VECTOR({channelPosition.x - g_SceneMan.GetSceneWidth(), channelPosition.y, 0.0}), channelPosition};
+			wrappedChannelPositions = {AudioVector3{channelPosition.x - static_cast<float>(g_SceneMan.GetSceneWidth()), channelPosition.y, 0.0F}, channelPosition};
 		}
 	}
 
-	float sqrShortestDistance = c_SoundMaxAudibleDistance * c_SoundMaxAudibleDistance;
+	float sqrShortestDistance = static_cast<float>(c_SoundMaxAudibleDistance) * static_cast<float>(c_SoundMaxAudibleDistance);
 	float sqrLongestDistance = 0.0F;
 	for (const std::unique_ptr<const Vector>& humanPlayerPosition: m_CurrentActivityHumanPlayerPositions) {
-		for (const FMOD_VECTOR& wrappedChannelPosition: wrappedChannelPositions) {
+		for (const AudioVector3& wrappedChannelPosition: wrappedChannelPositions) {
 			float sqrDistanceToChannelPosition = (*(humanPlayerPosition.get()) - GetAsVector(wrappedChannelPosition)).GetSqrMagnitude();
 			if (sqrDistanceToChannelPosition < sqrShortestDistance) {
 				sqrShortestDistance = sqrDistanceToChannelPosition;
@@ -797,115 +780,130 @@ FMOD_RESULT AudioMan::UpdatePositionalEffectsForSoundChannel(FMOD::Channel* soun
 	}
 	float shortestDistance = std::sqrt(sqrShortestDistance);
 
-	int soundChannelIndex;
-	result = result == FMOD_OK ? soundChannel->getIndex(&soundChannelIndex) : result;
-	if (result != FMOD_OK) {
-		return result;
-	}
+	const int soundChannelIndex = soundChannel->GetIndex();
 
-	float attenuationStartDistance = c_DefaultAttenuationStartDistance;
-	float soundMaxDistance = 0.0F;
-	result = result == FMOD_OK ? soundChannel->get3DMinMaxDistance(&attenuationStartDistance, &soundMaxDistance) : result;
+	const float attenuationStartDistance = soundChannel->GetMinDistance();
+	const float soundMaxDistance = soundChannel->GetMaxDistance();
 
-	float attenuatedVolume = (shortestDistance <= attenuationStartDistance) ? 1.0F : attenuationStartDistance / shortestDistance;
+	float attenuatedVolume = (shortestDistance <= attenuationStartDistance || shortestDistance <= 0.0F) ? 1.0F : attenuationStartDistance / shortestDistance;
 
 	// Lowpass as distance increases
-	FMOD::DSP* dsp_multibandeq;
-	result = (result == FMOD_OK) ? soundChannel->getDSP(0, &dsp_multibandeq) : result;
-	float factor = 1 - pow(1 - attenuatedVolume, 3);
-	float lowpassFrequency = 22000.0f * factor;
-	lowpassFrequency = std::clamp(lowpassFrequency, 350.0f, 22000.0f);
-	result = (result == FMOD_OK) ? dsp_multibandeq->setParameterFloat(1, lowpassFrequency) : result;
-
-	if (channelSoundContainer->GetCustomPanValue() != 0.0f) {
-		result = (result == FMOD_OK) ? soundChannel->setPan(channelSoundContainer->GetCustomPanValue()) : result;
+	float factor = 1.0F - std::pow(1.0F - attenuatedVolume, 3);
+	float lowpassFrequency = 22000.0F * factor;
+	lowpassFrequency = std::clamp(lowpassFrequency, 350.0F, 22000.0F);
+	soundChannel->SetLowpassFrequency(lowpassFrequency);
+	{
+		std::scoped_lock<std::mutex> lock(m_SoundChannelMinimumAudibleDistancesMutex);
+		auto lowpassIt = m_SoundChannelLowpassEQs.find(soundChannelIndex);
+		if (lowpassIt != m_SoundChannelLowpassEQs.end() && lowpassIt->second) {
+			lowpassIt->second->SetParameterFloat(1, lowpassFrequency);
+		}
 	}
 
-	float minimumAudibleDistance = m_SoundChannelMinimumAudibleDistances.at(soundChannelIndex);
+	if (channelSoundContainer->GetCustomPanValue() != 0.0f) {
+		soundChannel->SetPan(channelSoundContainer->GetCustomPanValue());
+	}
+
+	bool hasMinimumAudibleDistance = false;
+	float minimumAudibleDistance = 0.0F;
+	{
+		std::scoped_lock<std::mutex> lock(m_SoundChannelMinimumAudibleDistancesMutex);
+		auto minimumAudibleIt = m_SoundChannelMinimumAudibleDistances.find(soundChannelIndex);
+		if (minimumAudibleIt != m_SoundChannelMinimumAudibleDistances.end()) {
+			hasMinimumAudibleDistance = true;
+			minimumAudibleDistance = minimumAudibleIt->second;
+		}
+	}
 	if (shortestDistance >= soundMaxDistance) {
 		attenuatedVolume = 0.0F;
-	} else if (m_SoundChannelMinimumAudibleDistances.find(soundChannelIndex) == m_SoundChannelMinimumAudibleDistances.end()) {
+	} else if (!hasMinimumAudibleDistance) {
 		g_ConsoleMan.PrintString("ERROR: An error occurred when checking to see if the sound at channel " + std::to_string(soundChannelIndex) + " was less than its minimum audible distance away from the farthest listener.");
 	} else if (sqrLongestDistance < (minimumAudibleDistance * minimumAudibleDistance)) {
 		attenuatedVolume = 0.0F;
 	}
 
-	float panLevel;
-	result = result == FMOD_OK ? soundChannel->get3DLevel(&panLevel) : result;
-	if (result == FMOD_OK && (panLevel < 1.0F || attenuatedVolume == 0.0F)) {
-		result = soundChannel->setVolume(attenuatedVolume * channelSoundContainer->GetVolume());
+	float panLevel = soundChannel->Get3DLevel();
+	if (channelSoundContainer->GetCustomPanValue() == 0.0f && !m_CurrentActivityHumanPlayerPositions.empty()) {
+		const Vector& listenerPosition = *(m_CurrentActivityHumanPlayerPositions[0].get());
+		float deltaX = channelPosition.x - listenerPosition.m_X;
+		float panRange = std::max(m_MinimumDistanceForPanning * 2.0F, 1.0F);
+		float pan = std::clamp(deltaX / panRange, -1.0F, 1.0F) * panLevel * m_SoundPanningEffectStrength;
+		soundChannel->SetPan(pan);
 	}
 
-	result = (result == FMOD_OK && (sceneWraps || positionOverride)) ? soundChannel->set3DAttributes(&channelPosition, nullptr) : result;
+	soundChannel->SetVolume(attenuatedVolume * channelSoundContainer->GetVolume());
 
-	return result;
-}
-
-FMOD_RESULT F_CALLBACK AudioMan::SoundChannelEndedCallback(FMOD_CHANNELCONTROL* channelControl, FMOD_CHANNELCONTROL_TYPE channelControlType, FMOD_CHANNELCONTROL_CALLBACK_TYPE callbackType, void*, void*) {
-	if (channelControlType == FMOD_CHANNELCONTROL_CHANNEL && callbackType == FMOD_CHANNELCONTROL_CALLBACK_END) {
-		FMOD::Channel* channel = reinterpret_cast<FMOD::Channel*>(channelControl);
-		int channelIndex;
-		FMOD_RESULT result = channel->getIndex(&channelIndex);
-
-		// Remove this playing sound index from the SoundContainer if it has any playing sounds, i.e. it hasn't been reset before this callback happened.
-		// There is no SoundContainer to remove it from if that got destroyed while the sound was left to play out.
-		void* userData;
-		result = (result == FMOD_OK) ? channel->getUserData(&userData) : result;
-		if (result == FMOD_OK) {
-			SoundContainer* channelSoundContainer = static_cast<SoundContainer*>(userData);
-			if (channelSoundContainer && channelSoundContainer->IsBeingPlayed()) {
-				channelSoundContainer->RemovePlayingChannel(channelIndex);
-			}
-			result = (result == FMOD_OK) ? channel->setUserData(nullptr) : result;
-
-			{
-				std::scoped_lock<std::mutex> lock(g_AudioMan.m_SoundChannelMinimumAudibleDistancesMutex);
-				if (g_AudioMan.m_SoundChannelMinimumAudibleDistances.find(channelIndex) != g_AudioMan.m_SoundChannelMinimumAudibleDistances.end()) {
-					g_AudioMan.m_SoundChannelMinimumAudibleDistances.erase(channelIndex);
-				}
-
-				// FMOD takes the lowpass EQ off a positional sound's channel when it ends, but doesn't release it.
-				if (auto lowpassEQ = g_AudioMan.m_SoundChannelLowpassEQs.find(channelIndex); lowpassEQ != g_AudioMan.m_SoundChannelLowpassEQs.end()) {
-					FMOD_RESULT releaseResult = lowpassEQ->second->release();
-					result = (result == FMOD_OK) ? releaseResult : result;
-					g_AudioMan.m_SoundChannelLowpassEQs.erase(lowpassEQ);
-				}
-			}
-
-			if (result != FMOD_OK) {
-				g_ConsoleMan.PrintString("ERROR: An error occurred when Ending a sound in SoundContainer " + (channelSoundContainer ? channelSoundContainer->GetPresetName() : "None") + ": " + std::string(FMOD_ErrorString(result)));
-				return result;
-			}
-		} else {
-			g_ConsoleMan.PrintString("ERROR: An error occurred when Ending a sound: " + std::string(FMOD_ErrorString(result)));
-		}
+	if (sceneWraps || positionOverride) {
+		soundChannel->SetPosition(channelPosition.x, channelPosition.y, channelPosition.z);
 	}
-	return FMOD_OK;
+
+	return true;
 }
 
-FMOD_RESULT AudioMan::SetMusicMuffledState(bool musicMuffledState) {
-	FMOD_RESULT status = FMOD_OK;
+void AudioMan::HandleChannelFinished(int channelIndex) {
+	if (!m_AudioEngine) {
+		return;
+	}
+
+	AudioChannel* channel = m_AudioEngine->GetChannel(channelIndex);
+	if (!channel) {
+		std::scoped_lock<std::mutex> lock(m_SoundChannelMinimumAudibleDistancesMutex);
+		m_SoundChannelMinimumAudibleDistances.erase(channelIndex);
+		m_SoundChannelLowpassEQs.erase(channelIndex);
+		return;
+	}
+
+	SoundContainer* channelSoundContainer = static_cast<SoundContainer*>(channel->GetUserData());
+	// Remove this playing sound index from the SoundContainer if it has any playing sounds, i.e. it hasn't been reset before this callback happened.
+	// There is no SoundContainer to remove it from if that got destroyed while the sound was left to play out.
+	if (channelSoundContainer && channelSoundContainer->IsBeingPlayed()) {
+		channelSoundContainer->RemovePlayingChannel(channelIndex);
+	}
+	channel->SetUserData(nullptr);
+
+	{
+		std::scoped_lock<std::mutex> lock(m_SoundChannelMinimumAudibleDistancesMutex);
+		m_SoundChannelMinimumAudibleDistances.erase(channelIndex);
+		m_SoundChannelLowpassEQs.erase(channelIndex);
+	}
+
+	m_AudioEngine->ReleaseChannel(channelIndex);
+}
+
+void AudioMan::ProcessEndedChannels() {
+	if (!m_AudioEngine) {
+		return;
+	}
+	const std::vector<int> endedChannels = m_AudioEngine->Update();
+	for (int channelIndex: endedChannels) {
+		HandleChannelFinished(channelIndex);
+	}
+}
+
+bool AudioMan::SetMusicMuffledState(bool musicMuffledState) {
+	bool status = true;
 	if (musicMuffledState != m_MusicMuffled) {
-		FMOD::DSP* dsp_multibandeq;
-		status = (status == FMOD_OK) ? m_MusicChannelGroup->getDSP(0, &dsp_multibandeq) : status;
-		float frequency = 22000.0F;
-
-		if (musicMuffledState) {
-			frequency = 1000.0F;
+		if (m_AudioEnabled && m_AudioEngine) {
+			const float frequency = musicMuffledState ? 1000.0F : 22000.0F;
+			if (AudioDsp* dsp_multibandeq = m_AudioEngine->GetMusicMuffleDsp()) {
+				dsp_multibandeq->SetParameterFloat(1, frequency);
+			}
+			m_AudioEngine->SetMusicMuffled(musicMuffledState);
+			status = true;
+		} else {
+			status = false;
 		}
-
-		status = (status == FMOD_OK) ? dsp_multibandeq->setParameterFloat(1, frequency) : status;
 		m_MusicMuffled = musicMuffledState;
 	}
 	return status;
 }
 
-FMOD_VECTOR AudioMan::GetAsFMODVector(const Vector& vector, float zValue) const {
+AudioVector3 AudioMan::GetAsAudioVector(const Vector& vector, float zValue) const {
 	Vector sceneDimensions = g_SceneMan.GetScene() ? g_SceneMan.GetSceneDim() : Vector();
-	return sceneDimensions.IsZero() ? FMOD_VECTOR{0, 0, zValue} : FMOD_VECTOR{vector.m_X, sceneDimensions.m_Y - vector.m_Y, zValue};
+	return sceneDimensions.IsZero() ? AudioVector3{0.0F, 0.0F, zValue} : AudioVector3{vector.m_X, sceneDimensions.m_Y - vector.m_Y, zValue};
 }
 
-Vector AudioMan::GetAsVector(FMOD_VECTOR fmodVector) const {
+Vector AudioMan::GetAsVector(const AudioVector3& audioVector) const {
 	Vector sceneDimensions = g_SceneMan.GetScene() ? g_SceneMan.GetSceneDim() : Vector();
-	return sceneDimensions.IsZero() ? Vector() : Vector(fmodVector.x, sceneDimensions.m_Y - fmodVector.y);
+	return sceneDimensions.IsZero() ? Vector() : Vector(audioVector.x, sceneDimensions.m_Y - audioVector.y);
 }

@@ -8,7 +8,7 @@ function Update(self)
 			if self.RegenTimer:IsPastSimMS(2000) then
 				Act.Health = Act.Health + 1
 				local Cross = CreateMOSParticle("Particle Heal Effect", "Base.rte")
-				Cross.Pos = Act.AboveHUDPos + Vector(0, 4)
+				Cross.Pos = Act.Pos + Vector(0, -Act.Height * 0.5 - 2 + 4)
 				MovableMan:AddParticle(Cross)
 				self.RegenTimer:Reset()
 			end

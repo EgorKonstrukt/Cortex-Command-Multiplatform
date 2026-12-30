@@ -32,6 +32,8 @@ void TitleScreen::Clear() {
 	m_Planet.Reset();
 	m_PlanetPos.Reset();
 	m_PlanetRadius = 240;
+	m_PlanetViewPan.Reset();
+	m_PlanetViewZoom = 1.0F;
 	m_Station.Reset();
 	m_StationOffset.Reset();
 	m_StationOrbitRotation = 0;
@@ -68,7 +70,6 @@ void TitleScreen::Clear() {
 	m_IntroTextFont = nullptr;
 	m_SlideshowSlideText.clear();
 	m_DataRealmsLogo = nullptr;
-	m_FmodLogo = nullptr;
 	m_PreGameLogoText.Reset();
 	m_PreGameLogoTextGlow.Reset();
 
@@ -101,7 +102,6 @@ void TitleScreen::Create(AllegroScreen* guiScreen) {
 
 void TitleScreen::CreateTitleElements() {
 	m_DataRealmsLogo = ContentFile("Base.rte/GUIs/Title/Intro/DRLogo5x.png").GetAsBitmap();
-	m_FmodLogo = ContentFile("Base.rte/GUIs/Title/Intro/FMODLogo.png").GetAsBitmap();
 
 	m_PreGameLogoText.Create(ContentFile("Base.rte/GUIs/Title/Intro/PreTitle.png"));
 	m_PreGameLogoText.SetPos(Vector(static_cast<float>(m_TitleScreenMaxWidth / 2), static_cast<float>(g_WindowMan.GetResY() / 2)));
@@ -178,7 +178,7 @@ void TitleScreen::Update() {
 		} else {
 			float introScrollProgress = (static_cast<float>(m_IntroSongTimer.GetElapsedRealTimeS()) - m_IntroScrollStartTime) / m_IntroScrollDuration;
 
-			if (m_IntroSequenceState >= IntroSequence::DataRealmsLogoFadeIn && m_IntroSequenceState <= IntroSequence::FmodLogoFadeOut) {
+			if (m_IntroSequenceState >= IntroSequence::DataRealmsLogoFadeIn && m_IntroSequenceState <= IntroSequence::DataRealmsLogoFadeOut) {
 				UpdateIntroLogoSequence(g_UInputMan.AnyStartPress());
 			} else if (m_IntroSequenceState >= IntroSequence::SlideshowFadeIn && m_IntroSequenceState <= IntroSequence::SlideshowEnd) {
 				m_ScrollOffset.SetY(Lerp(0, 1.0F, m_IntroScrollStartOffsetY, m_GameLogoAppearScrollOffsetY, introScrollProgress));
@@ -200,15 +200,9 @@ void TitleScreen::Update() {
 }
 
 void TitleScreen::UpdateIntroLogoSequence(bool skipSection) {
-	if (skipSection && m_IntroSequenceState != IntroSequence::FmodLogoFadeOut) {
+	if (skipSection && m_IntroSequenceState < IntroSequence::DataRealmsLogoFadeOut) {
 		m_SectionSwitch = true;
-		if (m_IntroSequenceState < IntroSequence::DataRealmsLogoFadeOut) {
-			m_IntroSequenceState = IntroSequence::DataRealmsLogoFadeOut;
-		} else if (m_IntroSequenceState == IntroSequence::DataRealmsLogoFadeOut) {
-			m_IntroSequenceState = IntroSequence::FmodLogoFadeIn;
-		} else if (m_IntroSequenceState < IntroSequence::FmodLogoFadeOut) {
-			m_IntroSequenceState = IntroSequence::FmodLogoFadeOut;
-		}
+		m_IntroSequenceState = IntroSequence::DataRealmsLogoFadeOut;
 		return;
 	}
 
@@ -228,23 +222,6 @@ void TitleScreen::UpdateIntroLogoSequence(bool skipSection) {
 		case IntroSequence::DataRealmsLogoFadeOut:
 			if (m_SectionSwitch) {
 				SetSectionDurationAndResetSwitch(0.25F);
-			}
-			m_FadeAmount = static_cast<int>(Lerp(0, 1.0F, 0, 255.0F, m_SectionProgress));
-			break;
-		case IntroSequence::FmodLogoFadeIn:
-			if (m_SectionSwitch) {
-				SetSectionDurationAndResetSwitch(0.25F);
-			}
-			m_FadeAmount = static_cast<int>(Lerp(0, 1.0F, 255.0F, 0, m_SectionProgress));
-			break;
-		case IntroSequence::FmodLogoDisplay:
-			if (m_SectionSwitch) {
-				SetSectionDurationAndResetSwitch(2.0F);
-			}
-			break;
-		case IntroSequence::FmodLogoFadeOut:
-			if (m_SectionSwitch) {
-				SetSectionDurationAndResetSwitch(0.5F);
 			}
 			m_FadeAmount = static_cast<int>(Lerp(0, 1.0F, 0, 255.0F, m_SectionProgress));
 			break;
@@ -554,10 +531,6 @@ void TitleScreen::Draw() {
 			std::snprintf(copyrightNotice.data(), copyrightNotice.size(), "Cortex Command is TM and %c 2023 Data Realms, LLC", -35);
 			AllegroBitmap guiBackBuffer(g_FrameMan.GetBackBuffer32());
 			m_IntroTextFont->DrawAligned(&guiBackBuffer, m_TitleScreenMaxWidth / 2, g_WindowMan.GetResY() - m_IntroTextFont->GetFontHeight() - 5, copyrightNotice, GUIFont::Centre);
-		} else if (m_IntroSequenceState >= IntroSequence::FmodLogoFadeIn && m_IntroSequenceState <= IntroSequence::FmodLogoFadeOut) {
-			DrawTexture(m_FmodLogo, (m_TitleScreenMaxWidth - m_FmodLogo->w) / 2, (g_WindowMan.GetResY() - m_FmodLogo->h) / 2, RLColor(255, 255, 255, 255));
-			AllegroBitmap guiBackBuffer(g_FrameMan.GetBackBuffer32());
-			m_IntroTextFont->DrawAligned(&guiBackBuffer, m_TitleScreenMaxWidth / 2, g_WindowMan.GetResY() - m_IntroTextFont->GetFontHeight() - 5, "Made with FMOD Studio by Firelight Technologies Pty Ltd.", GUIFont::Centre);
 		} else if (m_IntroSequenceState >= IntroSequence::ShowSlide1 && m_IntroSequenceState <= IntroSequence::ShowSlide8) {
 			DrawSlideshowSlide();
 		} else if (m_IntroSequenceState == IntroSequence::SlideshowEnd) {
@@ -610,12 +583,18 @@ void TitleScreen::DrawTitleScreenScene() {
 	// m_Moon.Draw(g_FrameMan.GetBackBuffer32(), Vector(), DrawMode::g_DrawAlpha);
 	m_Planet.SetPos(m_PlanetPos);
 	// m_Planet.Draw(g_FrameMan.GetBackBuffer32(), Vector(), DrawMode::g_DrawAlpha);
-	DrawTextureV(g_GLResourceMan.GetStaticTextureFromBitmap(m_Moon.GetSpriteFrame(0)), m_Moon.GetPos() + m_Moon.GetSpriteOffset(), {255, 255, 255, 255});
-	DrawTextureV(g_GLResourceMan.GetStaticTextureFromBitmap(m_Planet.GetSpriteFrame(0)), m_Planet.GetPos() + m_Planet.GetSpriteOffset(), {255, 255, 255, 255});
 
-	m_StationOffset.SetXY(m_OrbitRadius, 0);
+	const Vector planetViewCenter = m_PlanetPos + m_PlanetViewPan;
+	const float planetZoom = m_PlanetViewZoom;
+
+	const Vector moonPos = planetViewCenter + (m_Moon.GetPos() - m_PlanetPos + m_Moon.GetSpriteOffset()) * planetZoom;
+	DrawTextureEx(g_GLResourceMan.GetStaticTextureFromBitmap(m_Moon.GetSpriteFrame(0)), {moonPos.GetX(), moonPos.GetY()}, 0.0F, planetZoom, {255, 255, 255, 255});
+	const Vector planetPos = planetViewCenter + m_Planet.GetSpriteOffset() * planetZoom;
+	DrawTextureEx(g_GLResourceMan.GetStaticTextureFromBitmap(m_Planet.GetSpriteFrame(0)), {planetPos.GetX(), planetPos.GetY()}, 0.0F, planetZoom, {255, 255, 255, 255});
+
+	m_StationOffset.SetXY(m_OrbitRadius * planetZoom, 0);
 	m_StationOffset.RadRotate(m_StationOrbitRotation);
-	m_Station.SetPos(m_PlanetPos + m_StationOffset);
+	m_Station.SetPos(planetViewCenter + m_StationOffset);
 	m_Station.SetRotAngle(-c_HalfPI + m_StationOrbitRotation);
 	// m_Station.Draw(g_FrameMan.GetBackBuffer32());
 	DrawTextureEx(g_GLResourceMan.GetStaticTextureFromBitmap(m_Station.GetSpriteFrame(0)), m_Station.GetPos() + m_Station.GetSpriteOffset() + Vector(m_Station.GetSpriteFrame(0)->w / 2, m_Station.GetSpriteFrame(0)->h / 2), m_StationOrbitRotation - c_HalfPI, 1.0f, {255, 255, 255, 255});
@@ -653,7 +632,7 @@ void TitleScreen::DrawSlideshowSlide() {
 	// Set a clipping rect so parts of slides that are too wide to fit the primary window's display (left-most) don't get drawn on other displays. This only has effect in multi-display fullscreen.
 	set_clip_rect(g_FrameMan.GetBackBuffer32(), 0, 0, m_TitleScreenMaxWidth - g_WindowMan.GetResMultiplier(), g_WindowMan.GetResY());
 
-	//draw_trans_sprite(g_FrameMan.GetBackBuffer32(), m_IntroSlides.at(slide), slidePos.GetFloorIntX(), slidePos.GetFloorIntY());
+	// draw_trans_sprite(g_FrameMan.GetBackBuffer32(), m_IntroSlides.at(slide), slidePos.GetFloorIntX(), slidePos.GetFloorIntY());
 	DrawTextureV(g_GLResourceMan.GetStaticTextureFromBitmap(m_IntroSlides.at(slide)), slidePos, RLColor(255, 255, 255, fadeAmount));
 
 	// Have to immediately reset the clipping rect otherwise the stars in the other displays slowly go into warp speed until the intro sequence is done.

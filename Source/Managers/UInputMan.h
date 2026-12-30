@@ -7,6 +7,7 @@
 #include "Singleton.h"
 #include "Vector.h"
 #include "InputScheme.h"
+#include "PlayerInputFrame.h"
 #include "Gamepad.h"
 #include "allegro/keyboard.h"
 #include <SDL3/SDL_keyboard.h>
@@ -16,6 +17,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <optional>
 #include <functional>
@@ -83,6 +85,12 @@ namespace RTE {
 
 		/// Whether touch input is currently acting as a mouse pointer for menus/GUIs.
 		bool IsTouchPointerInputActive() const;
+
+		/// Gets the number of fingers currently on the screen (window pixel coordinates).
+		int GetActiveTouchCount() const;
+
+		/// Gets the id and position of an active finger in window pixel coordinates. Returns false if the index is out of range.
+		bool GetActiveTouchInfo(int index, uint64_t& outID, float& outX, float& outY) const;
 #endif
 
 		/// Updates the state of this UInputMan. Supposed to be done every frame.
@@ -93,6 +101,68 @@ namespace RTE {
 		void EndFrame();
 #pragma endregion
 
+#pragma region Simulation Input Frame Seam
+		/// Where simulation input getters read their state from.
+		enum class InputFrameSource {
+			Hardware = 0, //!< Read live device input (normal single-player gameplay).
+			InjectedFrames = 1 //!< Read per-slot PlayerInputFrames only; never reads hardware.
+		};
+
+		/// Sets where simulation input getters read from. Switching to InjectedFrames clears all injected frames
+		/// and clears hardware keyboard/mouse/joystick state so no physical device state can leak into simulation.
+		/// @param source The input frame source to use.
+		void SetInputFrameSource(InputFrameSource source);
+
+		/// Gets the current simulation input frame source.
+		/// @return The active InputFrameSource.
+		InputFrameSource GetInputFrameSource() const { return m_InputFrameSource; }
+
+		/// Gets whether simulation input is currently read exclusively from injected frames.
+		/// @return Whether injected frames are active.
+		bool IsInputFrameSourceInjected() const { return m_InputFrameSource == InputFrameSource::InjectedFrames; }
+
+		/// Sets the injected input frame for one player slot.
+		/// @param whichPlayer The player slot (0-based).
+		/// @param frame The frame to inject for the next simulation getter reads.
+		void SetInjectedInputFrame(int whichPlayer, const PlayerInputFrame& frame);
+
+		/// Sets all injected input frames for a simulation tick.
+		/// @param frames The per-slot frames to inject.
+		void SetInjectedInputFrames(const std::array<PlayerInputFrame, Players::MaxPlayerCount>& frames);
+
+		/// Clears every injected input frame to an empty zero frame.
+		void ClearInjectedInputFrames();
+
+		/// Gets the injected frame for a player slot (safe for invalid/no-player indices by resolving them to slot 0).
+		/// @param whichPlayer The player slot.
+		/// @return The injected frame.
+		const PlayerInputFrame& GetInjectedInputFrame(int whichPlayer) const;
+
+		/// Gets the most recent hardware-captured local frame for a player slot.
+		/// @param whichPlayer The player slot.
+		/// @return The captured local frame.
+		const PlayerInputFrame& GetCapturedLocalInputFrame(int whichPlayer) const;
+
+		/// Captures the current hardware input into the local PlayerInputFrames once per sim tick.
+		/// Skipped while input frames are injected so simulation never reads hardware in that mode.
+		void CaptureLocalInputFrames();
+
+		/// Gets the effective input device class for a player slot, from the injected frame when active.
+		/// @param whichPlayer The player slot.
+		/// @return The InputDevice for the player slot.
+		int GetPlayerInputDevice(int whichPlayer) const;
+
+		/// Gets the effective digital aim speed for a player slot, from the injected frame when active.
+		/// @param whichPlayer The player slot.
+		/// @return The digital aim speed multiplier.
+		float GetPlayerDigitalAimSpeed(int whichPlayer) const;
+
+		/// Gets the analog cursor values, from the injected frame when active, otherwise the analog aim values.
+		/// @param whichPlayer The player slot.
+		/// @return The analog cursor vector.
+		Vector AnalogCursorValues(int whichPlayer = 0);
+#pragma endregion
+
 #pragma region Control Scheme and Input Mapping Handling
 		/// Sets whether to skip handling any special input (F1-F12, etc.) to avoid shenanigans during manual input mapping.
 		/// @param skip Whether to skip handling special input or not.
@@ -101,9 +171,11 @@ namespace RTE {
 		/// Gets the currently used input device of the specified player.
 		/// @param whichPlayer Which player to get input device for.
 		/// @return A number value representing the currently used input device of this player. See InputDevice enumeration for values.
-		int GetInputDevice(int whichPlayer) const { return m_ControlScheme.at(whichPlayer).GetDevice(); }
+		int GetInputDevice(int whichPlayer) const { return GetPlayerInputDevice(whichPlayer); }
 
-		/// Access a specific player's control scheme.
+		/// Access a specific player's control scheme. In injected mode this is still the local mapping scheme
+		/// (used to map injected element masks back to keys/joy buttons); device-dependent simulation logic
+		/// should use GetInputDevice/GetPlayerInputDevice, which is frame-derived in injected mode.
 		/// @param whichPlayer Which player to get the scheme for.
 		/// @return A pointer to the requested player's control scheme. Ownership is NOT transferred!
 		InputScheme* GetControlScheme(int whichPlayer) { return &m_ControlScheme.at(whichPlayer); }
@@ -191,39 +263,49 @@ namespace RTE {
 
 		/// Gets the state of the Left Ctrl key.
 		/// @return The state of the Left Ctrl key.
-		bool FlagLCtrlState() const { return (SDL_GetModState() & SDL_KMOD_LCTRL) > 0; }
+		bool FlagLCtrlState() const { return IsModifierActive(PlayerInputFrame::ModifierLCtrl); }
 
 		/// Gets the state of the Right Ctrl key.
 		/// @return The state of the Right Ctrl key.
-		bool FlagRCtrlState() const { return (SDL_GetModState() & SDL_KMOD_RCTRL) > 0; }
+		bool FlagRCtrlState() const { return IsModifierActive(PlayerInputFrame::ModifierRCtrl); }
 
 		/// Gets the state of either Ctrl key.
 		/// @return The state of either Ctrl key.
-		bool FlagCtrlState() const { return (SDL_GetModState() & SDL_KMOD_CTRL) > 0; }
+		bool FlagCtrlState() const { return IsModifierActive(PlayerInputFrame::ModifierLCtrl) || IsModifierActive(PlayerInputFrame::ModifierRCtrl); }
 
 		/// Gets the state of the Left Alt key.
 		/// @return The state of the Alt key.
-		bool FlagLAltState() const { return (SDL_GetModState() & SDL_KMOD_LALT) > 0; }
+		bool FlagLAltState() const { return IsModifierActive(PlayerInputFrame::ModifierLAlt); }
 
 		/// Gets the state of the Right Alt key.
 		/// @return The state of the Right Alt key.
-		bool FlagRAltState() const { return (SDL_GetModState() & (SDL_KMOD_RALT | SDL_KMOD_MODE)) > 0; }
+		bool FlagRAltState() const { return IsModifierActive(PlayerInputFrame::ModifierRAlt); }
 
 		/// Gets the state of either Alt key.
 		/// @return The state of either Alt key.
-		bool FlagAltState() const { return (SDL_GetModState() & (SDL_KMOD_ALT | SDL_KMOD_MODE)) > 0; }
+		bool FlagAltState() const { return IsModifierActive(PlayerInputFrame::ModifierLAlt) || IsModifierActive(PlayerInputFrame::ModifierRAlt); }
 
 		/// Gets the state of the Left Shift key.
 		/// @return The state of the Left Shift key.
-		bool FlagLShiftState() const { return (SDL_GetModState() & SDL_KMOD_LSHIFT) > 0; }
+		bool FlagLShiftState() const { return IsModifierActive(PlayerInputFrame::ModifierLShift); }
 
 		/// Gets the state of the Right Shift key.
 		/// @return The state of the Right Shift key.
-		bool FlagRShiftState() const { return (SDL_GetModState() & SDL_KMOD_RSHIFT) > 0; }
+		bool FlagRShiftState() const { return IsModifierActive(PlayerInputFrame::ModifierRShift); }
 
 		/// Gets the state of either Shift key.
 		/// @return The state of either Shift key.
-		bool FlagShiftState() const { return (SDL_GetModState() & SDL_KMOD_SHIFT) > 0; }
+		bool FlagShiftState() const { return IsModifierActive(PlayerInputFrame::ModifierLShift) || IsModifierActive(PlayerInputFrame::ModifierRShift); }
+
+		/// Gets whether a modifier key bit is active for a specific player slot.
+		/// In injected mode this reads only that slot's injected frame; global Flag* reads use slot 0.
+		/// @param modifierBit The PlayerInputFrame::ModifierBits bit to test.
+		/// @param whichPlayer The player slot (invalid/NoPlayer resolves to slot 0 in injected mode).
+		/// @return Whether the modifier is held.
+		bool IsModifierActiveForPlayer(uint8_t modifierBit, int whichPlayer) const;
+		bool FlagCtrlStateForPlayer(int whichPlayer) const { return IsModifierActiveForPlayer(PlayerInputFrame::ModifierLCtrl, whichPlayer) || IsModifierActiveForPlayer(PlayerInputFrame::ModifierRCtrl, whichPlayer); }
+		bool FlagAltStateForPlayer(int whichPlayer) const { return IsModifierActiveForPlayer(PlayerInputFrame::ModifierLAlt, whichPlayer) || IsModifierActiveForPlayer(PlayerInputFrame::ModifierRAlt, whichPlayer); }
+		bool FlagShiftStateForPlayer(int whichPlayer) const { return IsModifierActiveForPlayer(PlayerInputFrame::ModifierLShift, whichPlayer) || IsModifierActiveForPlayer(PlayerInputFrame::ModifierRShift, whichPlayer); }
 #pragma endregion
 
 #pragma region Keyboard Handling
@@ -306,7 +388,7 @@ namespace RTE {
 
 		/// Get the absolute mouse position in window coordinates.
 		/// @return The absolute mouse position.
-		Vector GetAbsoluteMousePosition( int whichPlayer = -1) const;
+		Vector GetAbsoluteMousePosition(int whichPlayer = -1) const;
 
 		/// Set the absolute mouse position (e.g. for player input mouse movement). Does not move the system cursor.
 		/// @param pos The new mouse position.
@@ -365,7 +447,7 @@ namespace RTE {
 
 		/// Gets whether the mouse wheel has been moved past the threshold limit in either direction this frame.
 		/// @return The direction the mouse wheel has been moved which is past that threshold. 0 means not past, negative means moved down, positive means moved up.
-		int MouseWheelMoved() const { return m_MouseStates.at(0).wheelChange; }
+		int MouseWheelMoved() const;
 
 		/// Gets the relative mouse wheel position for the specified player.
 		/// @param player The player to get mouse wheel position for.
@@ -402,9 +484,9 @@ namespace RTE {
 #pragma endregion
 
 #pragma region Joystick Handling
-		/// Gets the number of active joysticks.
+		/// Gets the number of active joysticks. In injected mode this is derived from injected frame device classes.
 		/// @return The number of active joysticks.
-		int GetJoystickCount() const { return (m_NumJoysticks > Players::MaxPlayerCount) ? Players::MaxPlayerCount : m_NumJoysticks; }
+		int GetJoystickCount() const;
 
 		/// Gets the index number of a joystick from InputDevice. Basically just subtract 2 from the passed in value because the Allegro joystick indices are 0-3 and ours are 2-5.
 		/// @param device The InputDevice to get index from.
@@ -419,9 +501,10 @@ namespace RTE {
 		int GetJoystickAxisCount(int whichJoy) const;
 
 		/// Gets whether the specified joystick is active. The joystick number does not correspond to the player number.
+		/// In injected mode this is derived from injected frame device classes.
 		/// @param joystickNumber Joystick to check for.
 		/// @return Whether the specified joystick is active.
-		bool JoystickActive(int joystickNumber) const { return joystickNumber >= Players::PlayerOne && joystickNumber < Players::MaxPlayerCount && s_PrevJoystickStates[joystickNumber].m_JoystickID != -1; }
+		bool JoystickActive(int joystickNumber) const;
 
 		/// Gets whether a joystick button is being held down right now.
 		/// @param whichJoy Which joystick to check for.
@@ -543,6 +626,12 @@ namespace RTE {
 
 		bool m_OverrideInput; //!< If true then this instance operates in multiplayer mode and the input is overridden by network input.
 
+		InputFrameSource m_InputFrameSource = InputFrameSource::Hardware; //!< Whether simulation input getters read hardware or injected frames.
+		std::array<PlayerInputFrame, Players::MaxPlayerCount> m_InjectedInputFrames{}; //!< Frames injected for the current simulation tick.
+		std::array<PlayerInputFrame, Players::MaxPlayerCount> m_CapturedLocalInputFrames{}; //!< Last local hardware capture per player slot.
+		std::array<std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>, Players::MaxPlayerCount> m_InjectedMouseState{}; //!< Cached mouse held states from injected frames.
+		std::array<std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>, Players::MaxPlayerCount> m_InjectedMouseChange{}; //!< Cached mouse pressed/released flags from injected frames.
+
 		std::array<InputScheme, Players::MaxPlayerCount> m_ControlScheme; //!< Which control scheme is being used by each player.
 		const Icon* m_DeviceIcons[InputDevice::DEVICE_COUNT]; //!< The Icons representing all different devices.
 
@@ -577,6 +666,38 @@ namespace RTE {
 #pragma endregion
 
 #pragma region Input State Handling
+		/// Resolves a player index to a valid player slot for frame lookups (invalid or NoPlayer resolves to slot 0).
+		/// @param whichPlayer The requested player index.
+		/// @return A valid player slot.
+		int ResolveInputFramePlayer(int whichPlayer) const;
+
+		/// Converts an internal InputState to the frame's serialized state enum.
+		static PlayerInputFrame::InputElementState ToFrameInputElementState(InputState whichState);
+
+		/// Clears all hardware-derived keyboard/mouse/joystick state when entering injected mode.
+		void ClearHardwareInputState();
+
+		/// Finds the injected frame player slot whose device class matches the given joystick index, or -1.
+		int FindInjectedPlayerForJoystick(int whichJoy) const;
+
+		/// Frame-derived keyboard key state for injected mode (maps scancodes to element masks/modifiers).
+		bool GetInjectedKeyboardButtonState(SDL_Scancode scancodeToTest, InputState whichState, int whichPlayer) const;
+
+		/// Frame-derived joystick button state for injected mode (maps buttons to element masks).
+		bool GetInjectedJoystickButtonState(int whichJoy, int whichButton, InputState whichState) const;
+
+		/// Frame-derived joystick direction state for injected mode (maps axes/directions to element masks).
+		bool GetInjectedJoystickDirectionState(int whichJoy, int whichAxis, int whichDir, InputState whichState) const;
+
+		/// Gets whether a modifier key bit is active, from the injected frame when active or SDL hardware otherwise.
+		/// @param modifierBit The PlayerInputFrame modifier bit to test.
+		/// @return Whether the modifier is held.
+		bool IsModifierActive(uint8_t modifierBit) const;
+
+		/// Rebuilds the cached injected mouse state/change arrays for a player slot from its injected frame.
+		/// @param whichPlayer The player slot.
+		void UpdateInjectedMouseCache(int whichPlayer);
+
 		/// Gets whether an input element is in the specified state.
 		/// @param whichPlayer Which player to check for. See Players enumeration.
 		/// @param whichElement Which element to check for. See InputElements enumeration.

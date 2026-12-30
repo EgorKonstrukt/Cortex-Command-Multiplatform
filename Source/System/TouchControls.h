@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <string>
 #include <vector>
 
 #include "Constants.h"
@@ -12,9 +13,11 @@
 
 namespace RTE {
 
+class Actor;
+
 /// On-screen touch controls for Android.
 /// - In menus and cursor-driven game modes it translates single touches into the normal mouse pointer/left button.
-/// - During normal gameplay it draws a dual-stick + action button overlay and feeds analog move/aim and input elements into UInputMan.
+/// - During normal gameplay it draws a context-sensitive stick + button overlay and feeds analog move/aim and input elements into UInputMan.
 class TouchControls {
 public:
 	enum class ButtonId {
@@ -31,6 +34,10 @@ public:
 		PrevActor,
 		NextActor,
 		Pause,
+		CraftTurnLeft,
+		CraftTurnRight,
+		CraftUp,
+		CraftDown,
 		Count
 	};
 	static constexpr int ButtonCount = static_cast<int>(ButtonId::Count);
@@ -61,8 +68,20 @@ public:
 	/// Returns the touch aim vector while a right stick finger or pie-menu drag is active.
 	bool GetAnalogAim(RTE::Vector& outAim) const;
 
+	/// A raw active touch in window pixel coordinates (all fingers, including secondary ones used for pinch gestures).
+	struct ActiveTouch {
+		SDL_FingerID id{0};
+		float x{0};
+		float y{0};
+	};
+
+	/// Returns all fingers currently touching the screen.
+	const std::vector<ActiveTouch>& GetActiveTouches() const { return m_ActiveTouches; }
+
 private:
 	enum class FingerRole { None, LeftStick, RightStick, Button, PieDrag };
+
+	enum class ControlContext { None, Human, Mech, Turret, DropShip, Rocket, Craft };
 
 	struct FingerInfo {
 		SDL_FingerID id{0};
@@ -104,12 +123,23 @@ private:
 	// Derived state
 	void UpdateMode();
 	void UpdateGameplayElements();
+	void UpdateContext();
 	bool IsMeleeWeaponEquipped() const;
 	bool IsEnemyOnTarget() const;
+
+	// Context helpers
+	bool ContextUsesMoveStick() const { return m_Context == ControlContext::Human || m_Context == ControlContext::Mech || m_Context == ControlContext::DropShip || m_Context == ControlContext::Craft; }
+	bool ContextUsesAimStick() const { return m_Context == ControlContext::Human || m_Context == ControlContext::Mech || m_Context == ControlContext::Turret; }
+	bool ContextUsesPie() const { return ContextUsesAimStick(); }
+	bool ContextIsCraft() const { return m_Context == ControlContext::DropShip || m_Context == ControlContext::Rocket || m_Context == ControlContext::Craft; }
+	bool IsButtonVisible(int buttonIndex) const;
+	const char* GetButtonLabel(int buttonIndex) const;
+	const char* GetContextLabel() const;
 
 	// Drawing helpers
 	void DrawButton(int buttonIndex, float pressedAlpha, bool toggled) const;
 	void DrawStick(float baseX, float baseY, bool active, const RTE::Vector& deflection, float red, float green, float blue, const char* label) const;
+	void DrawStatusPill() const;
 
 	bool m_Initialized{false};
 	bool m_PointerMode{true};
@@ -133,6 +163,7 @@ private:
 
 	// Fingers
 	std::vector<FingerInfo> m_Fingers;
+	std::vector<ActiveTouch> m_ActiveTouches;
 	std::vector<SDL_FingerID> m_BlockedFingers;
 
 	// Pointer emulation
@@ -158,11 +189,21 @@ private:
 	std::array<bool, ButtonCount> m_ButtonPressPending{};
 	bool m_ProneToggle{false};
 
+	// Gameplay context
+	ControlContext m_Context{ControlContext::None};
+	const Actor* m_LastActor{nullptr};
+	bool m_ShowReload{false};
+	bool m_ShowPickup{false};
+	bool m_ShowDrop{false};
+	bool m_ShowSwap{false};
+	std::string m_StatusText;
+
 	// Sticks
 	bool m_LeftStickActive{false};
 	bool m_RightStickActive{false};
 	bool m_AimFireVisible{false};
 	bool m_PieDragging{false};
+	bool m_PieAimActive{false};
 	RTE::Vector m_MoveVector{};
 	RTE::Vector m_AimVector{};
 	RTE::Vector m_PieDragVector{};

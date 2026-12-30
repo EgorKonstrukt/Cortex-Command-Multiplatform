@@ -7,6 +7,7 @@ sources += files(
 'GameActivity.cpp',
 'GAScripted.cpp',
 'GibEditor.cpp',
+'NetGameActivity.cpp',
 #'MultiplayerGame.cpp',
 #'MultiplayerServerLobby.cpp',
 'SceneEditor.cpp',

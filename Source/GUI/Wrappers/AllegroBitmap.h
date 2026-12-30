@@ -123,6 +123,9 @@ namespace RTE {
 		/// @param width Target width of the bitmap.
 		/// @param height Target height of the bitmap.
 		void DrawTransScaled(GUIBitmap* destBitmap, int destX, int destY, int width, int height) override;
+
+		/// Draw a scaled section of this bitmap onto another bitmap ignoring color-keyed pixels.
+		void DrawTransScaledRect(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect) override;
 #pragma endregion
 
 #pragma region Primitive Drawing
@@ -142,6 +145,9 @@ namespace RTE {
 		/// @param color Color to draw this rectangle with.
 		/// @param filled Whether to fill the rectangle with the set color or not.
 		void DrawRectangle(int posX, int posY, int width, int height, unsigned long color, bool filled) override;
+		void MarkColorAsGlass(unsigned long color, unsigned char alpha) override;
+		void DrawGlassRectangle(int posX, int posY, int width, int height, unsigned long color, unsigned char alpha) override;
+		void DrawTransScaledRectFaded(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect, float opacity) override;
 #pragma endregion
 
 	private:

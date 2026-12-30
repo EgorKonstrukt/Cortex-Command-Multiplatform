@@ -21,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 #include <array>
+#include <cmath>
 #include <string>
 #include <unordered_map>
 
@@ -42,6 +43,13 @@ void UInputMan::Clear() {
 	m_TextInput.clear();
 	m_NumJoysticks = 0;
 	m_OverrideInput = false;
+	m_InputFrameSource = InputFrameSource::Hardware;
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		m_InjectedInputFrames[player].Reset();
+		m_CapturedLocalInputFrames[player].Reset();
+		m_InjectedMouseState[player].fill(false);
+		m_InjectedMouseChange[player].fill(false);
+	}
 	m_MouseSensitivity = 0.6F;
 	m_TrapMousePos = false;
 	m_PlayerScreenMouseBounds = {0, 0, 0, 0};
@@ -72,53 +80,81 @@ void UInputMan::Clear() {
 	}
 }
 
-int UInputMan::Initialize() {
-	int numKeys;
+void UInputMan::ClearHardwareInputState() {
+	m_KeyboardStates.clear();
 	m_KeyboardStates[0] = {};
-	const bool* keyboardState = SDL_GetKeyboardState(&numKeys);
-	std::copy(keyboardState, keyboardState + numKeys, m_KeyboardStates[0].keyStates.begin());
-
+	m_MouseStates.clear();
 	m_MouseStates[0] = {};
-
-#ifndef __ANDROID__
-	int controllerIndex = 0;
-	int joystickCount = 0;
-	SDL_JoystickID* joysticks = SDL_GetGamepads(&joystickCount);
-
-	for (size_t index = 0; index < std::min(joystickCount, static_cast<int>(Players::MaxPlayerCount)); ++index) {
-		if (SDL_IsGamepad(joysticks[index])) {
-			SDL_Gamepad* controller = SDL_OpenGamepad(joysticks[index]);
-			if (!controller) {
-				g_ConsoleMan.PrintString("ERROR: Failed to connect gamepad " + std::to_string(index) + " " + std::string(SDL_GetError()));
-				continue;
+	m_TextInput.clear();
+	m_NumJoysticks = 0;
+	m_TrapMousePos = false;
+	m_DisableMouseMoving = false;
+	m_PrepareToEnableMouseMoving = false;
+	for (Gamepad& gamepad: s_PrevJoystickStates) {
+		if (gamepad.m_JoystickID != -1) {
+			if (SDL_Gamepad* sdlGamepad = SDL_GetGamepadFromID(gamepad.m_JoystickID)) {
+				SDL_CloseGamepad(sdlGamepad);
 			}
-			SDL_SetGamepadPlayerIndex(controller, controllerIndex);
-			s_PrevJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GAMEPAD_AXIS_COUNT, SDL_GAMEPAD_BUTTON_COUNT);
-			s_ChangedJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GAMEPAD_AXIS_COUNT, SDL_GAMEPAD_BUTTON_COUNT);
-			auto playerScheme = std::find_if(m_ControlScheme.begin(), m_ControlScheme.end(), [controllerIndex](auto& scheme) { return scheme.GetDevice() == controllerIndex + InputDevice::DEVICE_GAMEPAD_1; });
-			playerScheme->SetDeviceID({.gamepad = joysticks[index]});
-			controllerIndex++;
-			m_NumJoysticks++;
-		} else {
-			SDL_Joystick* joy = SDL_OpenJoystick(joysticks[index]);
-			if (!joy) {
-				g_ConsoleMan.PrintString("ERROR: Failed to connect joystick.");
-				continue;
-			}
-			s_PrevJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GetNumJoystickAxes(joy), SDL_GetNumJoystickButtons(joy));
-			s_ChangedJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GetNumJoystickAxes(joy), SDL_GetNumJoystickButtons(joy));
-			auto playerScheme = std::find_if(m_ControlScheme.begin(), m_ControlScheme.end(), [controllerIndex](auto& scheme) { return scheme.GetDevice() == controllerIndex + InputDevice::DEVICE_GAMEPAD_1; });
-			playerScheme->SetDeviceID({.gamepad = joysticks[index]});
-			controllerIndex++;
-			m_NumJoysticks++;
+			gamepad = Gamepad();
 		}
 	}
+	for (Gamepad& gamepad: s_ChangedJoystickStates) {
+		gamepad = Gamepad();
+	}
+	m_LastDeviceWhichControlledGUICursor = InputDevice::DEVICE_KEYB_ONLY;
+}
 
-	SDL_free(joysticks);
+int UInputMan::Initialize() {
+	m_KeyboardStates[0] = {};
+	m_MouseStates[0] = {};
+
+	if (!IsInputFrameSourceInjected()) {
+		int numKeys;
+		const bool* keyboardState = SDL_GetKeyboardState(&numKeys);
+		if (keyboardState && numKeys > 0) {
+			std::copy(keyboardState, keyboardState + std::min(numKeys, static_cast<int>(SDL_SCANCODE_COUNT)), m_KeyboardStates[0].keyStates.begin());
+		}
+
+#ifndef __ANDROID__
+		int controllerIndex = 0;
+		int joystickCount = 0;
+		SDL_JoystickID* joysticks = SDL_GetGamepads(&joystickCount);
+
+		for (size_t index = 0; index < std::min(joystickCount, static_cast<int>(c_MaxLocalPlayerCount)); ++index) {
+			if (SDL_IsGamepad(joysticks[index])) {
+				SDL_Gamepad* controller = SDL_OpenGamepad(joysticks[index]);
+				if (!controller) {
+					g_ConsoleMan.PrintString("ERROR: Failed to connect gamepad " + std::to_string(index) + " " + std::string(SDL_GetError()));
+					continue;
+				}
+				SDL_SetGamepadPlayerIndex(controller, controllerIndex);
+				s_PrevJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GAMEPAD_AXIS_COUNT, SDL_GAMEPAD_BUTTON_COUNT);
+				s_ChangedJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GAMEPAD_AXIS_COUNT, SDL_GAMEPAD_BUTTON_COUNT);
+				auto playerScheme = std::find_if(m_ControlScheme.begin(), m_ControlScheme.end(), [controllerIndex](auto& scheme) { return scheme.GetDevice() == controllerIndex + InputDevice::DEVICE_GAMEPAD_1; });
+				playerScheme->SetDeviceID({.gamepad = joysticks[index]});
+				controllerIndex++;
+				m_NumJoysticks++;
+			} else {
+				SDL_Joystick* joy = SDL_OpenJoystick(joysticks[index]);
+				if (!joy) {
+					g_ConsoleMan.PrintString("ERROR: Failed to connect joystick.");
+					continue;
+				}
+				s_PrevJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GetNumJoystickAxes(joy), SDL_GetNumJoystickButtons(joy));
+				s_ChangedJoystickStates[controllerIndex] = Gamepad(controllerIndex, joysticks[index], SDL_GetNumJoystickAxes(joy), SDL_GetNumJoystickButtons(joy));
+				auto playerScheme = std::find_if(m_ControlScheme.begin(), m_ControlScheme.end(), [controllerIndex](auto& scheme) { return scheme.GetDevice() == controllerIndex + InputDevice::DEVICE_GAMEPAD_1; });
+				playerScheme->SetDeviceID({.gamepad = joysticks[index]});
+				controllerIndex++;
+				m_NumJoysticks++;
+			}
+		}
+
+		SDL_free(joysticks);
 #endif
+	}
 
 	int playerMouseControlled = 0;
-	for (int player = PlayerOne; player < MaxPlayerCount; player++) {
+	for (int player = PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 		if (m_ControlScheme[player].GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 			playerMouseControlled++;
 		}
@@ -138,11 +174,18 @@ int UInputMan::Initialize() {
 	m_TouchControls->Reset();
 #endif
 
+	if (IsInputFrameSourceInjected()) {
+		ClearHardwareInputState();
+	}
+
 	return 0;
 }
 
 #ifdef __ANDROID__
 void UInputMan::HandleTouchEvent(const SDL_Event& inputEvent) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (m_TouchControls) {
 		m_TouchControls->HandleFingerEvent(inputEvent);
 	}
@@ -157,6 +200,21 @@ void UInputMan::DrawTouchControls() {
 bool UInputMan::IsTouchPointerInputActive() const {
 	return m_TouchControls && m_TouchControls->IsPointerMode();
 }
+
+int UInputMan::GetActiveTouchCount() const {
+	return m_TouchControls ? static_cast<int>(m_TouchControls->GetActiveTouches().size()) : 0;
+}
+
+bool UInputMan::GetActiveTouchInfo(int index, uint64_t& outID, float& outX, float& outY) const {
+	if (!m_TouchControls || index < 0 || index >= static_cast<int>(m_TouchControls->GetActiveTouches().size())) {
+		return false;
+	}
+	const TouchControls::ActiveTouch& touch = m_TouchControls->GetActiveTouches()[index];
+	outID = static_cast<uint64_t>(touch.id);
+	outX = touch.x;
+	outY = touch.y;
+	return true;
+}
 #endif
 
 void UInputMan::LoadDeviceIcons() {
@@ -168,7 +226,209 @@ void UInputMan::LoadDeviceIcons() {
 	}
 }
 
+void UInputMan::SetInputFrameSource(InputFrameSource source) {
+	m_InputFrameSource = source;
+	if (source == InputFrameSource::InjectedFrames) {
+		ClearInjectedInputFrames();
+		ClearHardwareInputState();
+	}
+}
+
+void UInputMan::SetInjectedInputFrame(int whichPlayer, const PlayerInputFrame& frame) {
+	if (whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount) {
+		return;
+	}
+	m_InjectedInputFrames[whichPlayer] = frame;
+	UpdateInjectedMouseCache(whichPlayer);
+}
+
+void UInputMan::SetInjectedInputFrames(const std::array<PlayerInputFrame, Players::MaxPlayerCount>& frames) {
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		m_InjectedInputFrames[player] = frames[player];
+		UpdateInjectedMouseCache(player);
+	}
+}
+
+void UInputMan::ClearInjectedInputFrames() {
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		m_InjectedInputFrames[player].Reset();
+		m_InjectedMouseState[player].fill(false);
+		m_InjectedMouseChange[player].fill(false);
+	}
+}
+
+const PlayerInputFrame& UInputMan::GetInjectedInputFrame(int whichPlayer) const {
+	return m_InjectedInputFrames[ResolveInputFramePlayer(whichPlayer)];
+}
+
+const PlayerInputFrame& UInputMan::GetCapturedLocalInputFrame(int whichPlayer) const {
+	return m_CapturedLocalInputFrames[ResolveInputFramePlayer(whichPlayer)];
+}
+
+int UInputMan::ResolveInputFramePlayer(int whichPlayer) const {
+	if (whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount) {
+		return Players::PlayerOne;
+	}
+	return whichPlayer;
+}
+
+PlayerInputFrame::InputElementState UInputMan::ToFrameInputElementState(InputState whichState) {
+	switch (whichState) {
+		case InputState::Pressed:
+			return PlayerInputFrame::InputElementState::Pressed;
+		case InputState::Released:
+			return PlayerInputFrame::InputElementState::Released;
+		case InputState::Held:
+		default:
+			return PlayerInputFrame::InputElementState::Held;
+	}
+}
+
+int UInputMan::FindInjectedPlayerForJoystick(int whichJoy) const {
+	if (whichJoy < 0 || whichJoy >= InputDevice::DEVICE_GAMEPAD_4 - InputDevice::DEVICE_GAMEPAD_1 + 1) {
+		return -1;
+	}
+	const int targetDevice = InputDevice::DEVICE_GAMEPAD_1 + whichJoy;
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		if (m_InjectedInputFrames[player].GetDeviceClass() == targetDevice) {
+			return player;
+		}
+	}
+	return -1;
+}
+
+void UInputMan::UpdateInjectedMouseCache(int whichPlayer) {
+	if (whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount) {
+		return;
+	}
+	const PlayerInputFrame& frame = m_InjectedInputFrames[whichPlayer];
+	for (int button = 0; button < MouseButtons::MAX_MOUSE_BUTTONS; ++button) {
+		const bool held = frame.IsMouseButtonHeld(button);
+		m_InjectedMouseState[whichPlayer][button] = held;
+		m_InjectedMouseChange[whichPlayer][button] = frame.IsMouseButtonPressed(button) || frame.IsMouseButtonReleased(button);
+	}
+}
+
+void UInputMan::CaptureLocalInputFrames() {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
+	const SDL_Keymod modState = SDL_GetModState();
+	uint8_t modifiers = 0;
+	if ((modState & SDL_KMOD_LCTRL) != 0) {
+		modifiers |= PlayerInputFrame::ModifierLCtrl;
+	}
+	if ((modState & SDL_KMOD_RCTRL) != 0) {
+		modifiers |= PlayerInputFrame::ModifierRCtrl;
+	}
+	if ((modState & SDL_KMOD_LALT) != 0) {
+		modifiers |= PlayerInputFrame::ModifierLAlt;
+	}
+	if ((modState & (SDL_KMOD_RALT | SDL_KMOD_MODE)) != 0) {
+		modifiers |= PlayerInputFrame::ModifierRAlt;
+	}
+	if ((modState & SDL_KMOD_LSHIFT) != 0) {
+		modifiers |= PlayerInputFrame::ModifierLShift;
+	}
+	if ((modState & SDL_KMOD_RSHIFT) != 0) {
+		modifiers |= PlayerInputFrame::ModifierRShift;
+	}
+
+	// Capture local hardware only for the 4 local slots; remote slots 4..15 are driven by network frames.
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
+		PlayerInputFrame frame;
+		for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
+			frame.SetElementHeld(element, GetInputElementState(player, element, InputState::Held));
+			frame.SetElementPressed(element, GetInputElementState(player, element, InputState::Pressed));
+			frame.SetElementReleased(element, GetInputElementState(player, element, InputState::Released));
+		}
+		const Vector move = AnalogMoveValues(player);
+		frame.SetAnalogMove(move.m_X, move.m_Y);
+		const Vector aim = AnalogAimValues(player);
+		frame.SetAnalogAim(aim.m_X, aim.m_Y);
+		frame.SetAnalogCursor(aim.m_X, aim.m_Y);
+		const Vector mouseDelta = GetMouseMovement(player);
+		frame.SetMouseDelta(mouseDelta.m_X, mouseDelta.m_Y);
+		const Vector mousePosition = GetAbsoluteMousePosition(player);
+		frame.SetAbsoluteMousePosition(mousePosition.m_X, mousePosition.m_Y);
+		frame.SetMouseWheel(MouseWheelMovedPreciseByPlayer(player));
+
+		uint8_t buttonsHeld = 0;
+		uint8_t buttonsPressed = 0;
+		uint8_t buttonsReleased = 0;
+		const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseState = GetMouseState(player);
+		const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseChange = GetMouseChange(player);
+		for (int button = MouseButtons::MOUSE_LEFT; button < MouseButtons::MAX_MOUSE_BUTTONS; ++button) {
+			const uint8_t bit = static_cast<uint8_t>(1u << button);
+			if (mouseState[button]) {
+				buttonsHeld |= bit;
+				if (mouseChange[button]) {
+					buttonsPressed |= bit;
+				}
+			} else if (mouseChange[button]) {
+				buttonsReleased |= bit;
+			}
+		}
+		frame.SetMouseButtonMasks(buttonsHeld, buttonsPressed, buttonsReleased);
+		frame.SetModifiers(modifiers);
+		frame.SetDeviceClass(static_cast<uint8_t>(m_ControlScheme[player].GetDevice()));
+		frame.SetDigitalAimSpeed(m_ControlScheme[player].GetDigitalAimSpeed());
+		m_CapturedLocalInputFrames[player] = frame;
+	}
+}
+
+int UInputMan::GetPlayerInputDevice(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		const uint8_t deviceClass = GetInjectedInputFrame(whichPlayer).GetDeviceClass();
+		return deviceClass < InputDevice::DEVICE_COUNT ? deviceClass : static_cast<int>(InputDevice::DEVICE_COUNT);
+	}
+	if (whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount) {
+		return static_cast<int>(InputDevice::DEVICE_COUNT);
+	}
+	return m_ControlScheme.at(whichPlayer).GetDevice();
+}
+
+float UInputMan::GetPlayerDigitalAimSpeed(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetDigitalAimSpeed();
+	}
+	if (whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount) {
+		return 1.0F;
+	}
+	return m_ControlScheme.at(whichPlayer).GetDigitalAimSpeed();
+}
+
+bool UInputMan::IsModifierActiveForPlayer(uint8_t modifierBit, int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).HasModifier(modifierBit);
+	}
+	const SDL_Keymod modState = SDL_GetModState();
+	switch (modifierBit) {
+		case PlayerInputFrame::ModifierLCtrl:
+			return (modState & SDL_KMOD_LCTRL) != 0;
+		case PlayerInputFrame::ModifierRCtrl:
+			return (modState & SDL_KMOD_RCTRL) != 0;
+		case PlayerInputFrame::ModifierLAlt:
+			return (modState & SDL_KMOD_LALT) != 0;
+		case PlayerInputFrame::ModifierRAlt:
+			return (modState & (SDL_KMOD_RALT | SDL_KMOD_MODE)) != 0;
+		case PlayerInputFrame::ModifierLShift:
+			return (modState & SDL_KMOD_LSHIFT) != 0;
+		case PlayerInputFrame::ModifierRShift:
+			return (modState & SDL_KMOD_RSHIFT) != 0;
+		default:
+			return false;
+	}
+}
+
+bool UInputMan::IsModifierActive(uint8_t modifierBit) const {
+	return IsModifierActiveForPlayer(modifierBit, Players::PlayerOne);
+}
+
 Vector UInputMan::AnalogMoveValues(int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetAnalogMove();
+	}
 	Vector moveValues(0, 0);
 #ifdef __ANDROID__
 	if (whichPlayer == Players::PlayerOne && m_TouchControls) {
@@ -195,6 +455,9 @@ Vector UInputMan::AnalogMoveValues(int whichPlayer) {
 }
 
 Vector UInputMan::AnalogAimValues(int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetAnalogAim();
+	}
 	InputDevice device = m_ControlScheme.at(whichPlayer).GetDevice();
 
 	Vector aimValues(0, 0);
@@ -232,17 +495,24 @@ Vector UInputMan::AnalogAimValues(int whichPlayer) {
 	return aimValues;
 }
 
+Vector UInputMan::AnalogCursorValues(int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetAnalogCursor();
+	}
+	return AnalogAimValues(whichPlayer);
+}
+
 Vector UInputMan::GetMenuDirectional(int whichPlayer) {
 	if (whichPlayer == -1) {
 		Vector allInput(0.0f, 0.0f);
-		for (int player = PlayerOne; player < MaxPlayerCount; player++) {
+		for (int player = PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 			allInput += GetMenuDirectional(player);
 		}
 		allInput.CapMagnitude(1.0f);
 		return allInput;
 	}
 	Vector playerInput(0, 0);
-	InputDevice device = m_ControlScheme.at(whichPlayer).GetDevice();
+	InputDevice device = static_cast<InputDevice>(GetPlayerInputDevice(whichPlayer));
 
 	switch (device) {
 		case InputDevice::DEVICE_KEYB_ONLY:
@@ -308,10 +578,10 @@ bool UInputMan::AnyPress() const {
 }
 
 bool UInputMan::AnyStartPress(bool includeSpacebar) {
-	if (KeyPressed(SDLK_ESCAPE) || (includeSpacebar && KeyPressed(SDLK_SPACE))) {
+	if (!IsInputFrameSourceInjected() && (KeyPressed(SDLK_ESCAPE) || (includeSpacebar && KeyPressed(SDLK_SPACE)))) {
 		return true;
 	}
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (ElementPressed(player, InputElements::INPUT_START)) {
 			return true;
 		}
@@ -320,7 +590,7 @@ bool UInputMan::AnyStartPress(bool includeSpacebar) {
 }
 
 bool UInputMan::AnyBackPress() {
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (ElementPressed(player, InputElements::INPUT_BACK)) {
 			return true;
 		}
@@ -329,6 +599,15 @@ bool UInputMan::AnyBackPress() {
 }
 
 bool UInputMan::AnyKeyPress(SDL_KeyboardID keyboardID) const {
+	if (IsInputFrameSourceInjected()) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
+			const PlayerInputFrame& frame = m_InjectedInputFrames[player];
+			if (frame.GetDeviceClass() < InputDevice::DEVICE_GAMEPAD_1 && frame.GetPressedMask() != 0) {
+				return true;
+			}
+		}
+		return false;
+	}
 	if (auto keyboard = m_KeyboardStates.find(keyboardID); keyboard != m_KeyboardStates.end()) {
 		for (size_t testKey = SDL_SCANCODE_A; testKey < SDL_SCANCODE_COUNT; ++testKey) {
 			if (keyboard->second.keyStates[testKey] && keyboard->second.changedKeyStates[testKey]) {
@@ -340,8 +619,9 @@ bool UInputMan::AnyKeyPress(SDL_KeyboardID keyboardID) const {
 }
 
 int UInputMan::MouseUsedByPlayer() const {
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
-		if (m_ControlScheme[player].GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; player++) {
+		const int device = IsInputFrameSourceInjected() ? static_cast<int>(m_InjectedInputFrames[player].GetDeviceClass()) : static_cast<int>(m_ControlScheme[player].GetDevice());
+		if (device == InputDevice::DEVICE_MOUSE_KEYB) {
 			return player;
 		}
 	}
@@ -349,6 +629,9 @@ int UInputMan::MouseUsedByPlayer() const {
 }
 
 void UInputMan::DisableMouseMoving(bool disable) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (disable) {
 		SDL_SetWindowRelativeMouseMode(g_WindowMan.GetWindow(), false);
 		m_DisableMouseMoving = true;
@@ -371,7 +654,7 @@ bool UInputMan::CheckMultiMouseKeyboardEnabled(std::optional<std::reference_wrap
 			}
 		}
 	} else {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 			if (m_ControlScheme[player].GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 				playerMouseControlled++;
 			}
@@ -402,6 +685,9 @@ bool UInputMan::AllPlayerInputDevicesKnown(const std::vector<int>& humanPlayers)
 }
 
 Vector UInputMan::GetAbsoluteMousePosition(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetAbsoluteMousePosition();
+	}
 	if (!m_EnableMultiMouseKeyboard || (whichPlayer == Players::NoPlayer)) {
 		return m_MouseStates.at(0).position;
 	} else if (m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
@@ -413,6 +699,9 @@ Vector UInputMan::GetAbsoluteMousePosition(int whichPlayer) const {
 }
 
 void UInputMan::SetAbsoluteMousePosition(const Vector& pos, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (whichPlayer == Players::NoPlayer || !m_EnableMultiMouseKeyboard) {
 		m_MouseStates.at(0).position = pos;
 	} else if (m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
@@ -423,6 +712,9 @@ void UInputMan::SetAbsoluteMousePosition(const Vector& pos, int whichPlayer) {
 }
 
 Vector UInputMan::GetMouseMovement(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(whichPlayer).GetMouseDelta();
+	}
 	if (whichPlayer == Players::NoPlayer || (m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB && !m_EnableMultiMouseKeyboard)) {
 		return m_MouseStates.at(0).relativeMotion;
 	} else if (m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
@@ -434,6 +726,9 @@ Vector UInputMan::GetMouseMovement(int whichPlayer) const {
 }
 
 void UInputMan::SetMouseValueMagnitude(float magCap, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (whichPlayer != Players::NoPlayer && m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 		if (!m_EnableMultiMouseKeyboard) {
 			m_MouseStates[0].analogAim.SetMagnitude(m_MouseTrapRadius * magCap);
@@ -446,6 +741,9 @@ void UInputMan::SetMouseValueMagnitude(float magCap, int whichPlayer) {
 }
 
 void UInputMan::SetMouseValueAngle(float angle, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (whichPlayer != Players::NoPlayer && m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 		if (!m_EnableMultiMouseKeyboard) {
 			m_MouseStates[0].analogAim.SetAbsRadAngle(angle);
@@ -458,6 +756,9 @@ void UInputMan::SetMouseValueAngle(float angle, int whichPlayer) {
 }
 
 void UInputMan::SetMousePos(const Vector& newPos, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	// Only mess with the mouse if the original mouse position is not above the screen and may be grabbing the title bar of the game window
 	if (!m_DisableMouseMoving && !m_TrapMousePos && ((whichPlayer == Players::NoPlayer) || (m_ControlScheme.at(whichPlayer).GetDevice() == InputDevice::DEVICE_MOUSE_KEYB && !m_EnableMultiMouseKeyboard))) {
 		SDL_WarpMouseInWindow(g_WindowMan.GetWindow(), newPos.GetFloorIntX(), newPos.GetFloorIntY());
@@ -467,6 +768,9 @@ void UInputMan::SetMousePos(const Vector& newPos, int whichPlayer) {
 }
 
 const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& UInputMan::GetMouseState(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return m_InjectedMouseState[ResolveInputFramePlayer(whichPlayer)];
+	}
 	if (whichPlayer == Players::NoPlayer || !m_EnableMultiMouseKeyboard) {
 		return m_MouseStates.at(0).state;
 	}
@@ -480,6 +784,9 @@ const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& UInputMan::GetMouseStat
 	return m_MouseStates.at(0).state;
 }
 const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& UInputMan::GetMouseChange(int whichPlayer) const {
+	if (IsInputFrameSourceInjected()) {
+		return m_InjectedMouseChange[ResolveInputFramePlayer(whichPlayer)];
+	}
 	if (whichPlayer == Players::NoPlayer || !m_EnableMultiMouseKeyboard) {
 		return m_MouseStates.at(0).change;
 	}
@@ -500,7 +807,17 @@ void UInputMan::ClearMouseButtons() {
 	}
 }
 
+int UInputMan::MouseWheelMoved() const {
+	if (IsInputFrameSourceInjected()) {
+		return static_cast<int>(std::lround(GetInjectedInputFrame(Players::PlayerOne).GetMouseWheel()));
+	}
+	return m_MouseStates.at(0).wheelChange;
+}
+
 int UInputMan::MouseWheelMovedByPlayer(int player) const {
+	if (IsInputFrameSourceInjected()) {
+		return static_cast<int>(std::lround(GetInjectedInputFrame(player).GetMouseWheel()));
+	}
 	if (player == Players::NoPlayer || player < Players::PlayerOne || player >= Players::MaxPlayerCount || !m_EnableMultiMouseKeyboard) {
 		return m_MouseStates.at(0).wheelChange;
 	}
@@ -515,6 +832,9 @@ int UInputMan::MouseWheelMovedByPlayer(int player) const {
 }
 
 float UInputMan::MouseWheelMovedPreciseByPlayer(int player) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedInputFrame(player).GetMouseWheel();
+	}
 	if (player == Players::NoPlayer || player < Players::PlayerOne || player >= Players::MaxPlayerCount || !m_EnableMultiMouseKeyboard) {
 		return m_MouseStates.at(0).wheelChange;
 	}
@@ -538,6 +858,9 @@ bool UInputMan::AnyMouseButtonPress(SDL_MouseID mouseID) const {
 }
 
 void UInputMan::TrapMousePos(bool trap, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	if (whichPlayer == Players::NoPlayer) {
 		m_TrapMousePos = trap;
 		SDL_SetWindowRelativeMouseMode(g_WindowMan.GetWindow(), trap);
@@ -553,6 +876,9 @@ void UInputMan::TrapMousePos(bool trap, int whichPlayer) {
 }
 
 void UInputMan::ForceMouseWithinBox(int x, int y, int width, int height, int whichPlayer) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	// Only mess with the mouse if the original mouse position is not above the screen and may be grabbing the title bar of the game window.
 	int rightMostPos = m_PlayerScreenMouseBounds.x + m_PlayerScreenMouseBounds.w;
 	int bottomMostPos = m_PlayerScreenMouseBounds.y + m_PlayerScreenMouseBounds.h;
@@ -639,7 +965,31 @@ void UInputMan::ForceMouseWithinPlayerScreen(bool force, int whichPlayer) {
 	}
 }
 
+int UInputMan::GetJoystickCount() const {
+	if (IsInputFrameSourceInjected()) {
+		int count = 0;
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
+			const uint8_t device = m_InjectedInputFrames[player].GetDeviceClass();
+			if (device >= InputDevice::DEVICE_GAMEPAD_1 && device <= InputDevice::DEVICE_GAMEPAD_4) {
+				++count;
+			}
+		}
+		return count;
+	}
+	return (m_NumJoysticks > c_MaxLocalPlayerCount) ? c_MaxLocalPlayerCount : m_NumJoysticks;
+}
+
+bool UInputMan::JoystickActive(int joystickNumber) const {
+	if (IsInputFrameSourceInjected()) {
+		return FindInjectedPlayerForJoystick(joystickNumber) >= 0;
+	}
+	return joystickNumber >= Players::PlayerOne && joystickNumber < c_MaxLocalPlayerCount && s_PrevJoystickStates[joystickNumber].m_JoystickID != -1;
+}
+
 SDL_JoystickID UInputMan::GetGamepadID(InputDevice gamepad) const {
+	if (IsInputFrameSourceInjected()) {
+		return 0;
+	}
 	if (gamepad > InputDevice::DEVICE_GAMEPAD_4 || gamepad < InputDevice::DEVICE_GAMEPAD_1) {
 		return 0;
 	}
@@ -648,6 +998,9 @@ SDL_JoystickID UInputMan::GetGamepadID(InputDevice gamepad) const {
 }
 
 int UInputMan::GetJoystickAxisCount(int whichJoy) const {
+	if (IsInputFrameSourceInjected()) {
+		return FindInjectedPlayerForJoystick(whichJoy) >= 0 ? 4 : 0;
+	}
 	if (whichJoy >= 0 && whichJoy < s_PrevJoystickStates.size()) {
 		return s_PrevJoystickStates[whichJoy].m_Axis.size();
 	}
@@ -655,6 +1008,14 @@ int UInputMan::GetJoystickAxisCount(int whichJoy) const {
 }
 
 int UInputMan::WhichJoyButtonHeld(int whichJoy) const {
+	if (IsInputFrameSourceInjected()) {
+		for (int button = JoyButtons::JOY_1; button < JoyButtons::MAX_JOY_BUTTONS; ++button) {
+			if (GetInjectedJoystickButtonState(whichJoy, button, InputState::Held)) {
+				return button;
+			}
+		}
+		return JoyButtons::JOY_NONE;
+	}
 	if (whichJoy >= 0 && whichJoy < s_PrevJoystickStates.size()) {
 		for (int button = 0; button < s_PrevJoystickStates[whichJoy].m_Buttons.size(); ++button) {
 			if (s_PrevJoystickStates[whichJoy].m_Buttons[button]) {
@@ -667,6 +1028,14 @@ int UInputMan::WhichJoyButtonHeld(int whichJoy) const {
 }
 
 int UInputMan::WhichJoyButtonPressed(int whichJoy) const {
+	if (IsInputFrameSourceInjected()) {
+		for (int button = JoyButtons::JOY_1; button < JoyButtons::MAX_JOY_BUTTONS; ++button) {
+			if (GetInjectedJoystickButtonState(whichJoy, button, InputState::Pressed)) {
+				return button;
+			}
+		}
+		return JoyButtons::JOY_NONE;
+	}
 	if (whichJoy >= 0 && whichJoy < s_PrevJoystickStates.size()) {
 		for (int button = 0; button < s_PrevJoystickStates[whichJoy].m_Buttons.size(); ++button) {
 			if (s_PrevJoystickStates[whichJoy].m_Buttons[button] && s_ChangedJoystickStates[whichJoy].m_Buttons[button]) {
@@ -678,6 +1047,25 @@ int UInputMan::WhichJoyButtonPressed(int whichJoy) const {
 }
 
 float UInputMan::AnalogAxisValue(int whichJoy, int whichAxis) const {
+	if (IsInputFrameSourceInjected()) {
+		const int slot = FindInjectedPlayerForJoystick(whichJoy);
+		if (slot < 0) {
+			return 0.0F;
+		}
+		const PlayerInputFrame& frame = m_InjectedInputFrames[slot];
+		switch (whichAxis) {
+			case SDL_GAMEPAD_AXIS_LEFTX:
+				return frame.GetAnalogMove().m_X;
+			case SDL_GAMEPAD_AXIS_LEFTY:
+				return frame.GetAnalogMove().m_Y;
+			case SDL_GAMEPAD_AXIS_RIGHTX:
+				return frame.GetAnalogAim().m_X;
+			case SDL_GAMEPAD_AXIS_RIGHTY:
+				return frame.GetAnalogAim().m_Y;
+			default:
+				return 0.0F;
+		}
+	}
 	if (whichJoy < s_PrevJoystickStates.size() && whichAxis < s_PrevJoystickStates[whichJoy].m_Axis.size()) {
 		if (s_PrevJoystickStates[whichJoy].m_JoystickID != -1) {
 			float analogValue = static_cast<float>(s_PrevJoystickStates[whichJoy].m_Axis[whichAxis]) / 32767.0F;
@@ -688,6 +1076,23 @@ float UInputMan::AnalogAxisValue(int whichJoy, int whichAxis) const {
 }
 
 bool UInputMan::AnyJoyInput(bool checkForPresses) const {
+	if (IsInputFrameSourceInjected()) {
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
+			const PlayerInputFrame& frame = m_InjectedInputFrames[player];
+			const uint8_t device = frame.GetDeviceClass();
+			if (device < InputDevice::DEVICE_GAMEPAD_1 || device >= InputDevice::DEVICE_COUNT) {
+				continue;
+			}
+			if (checkForPresses) {
+				if (frame.GetPressedMask() != 0) {
+					return true;
+				}
+			} else if (frame.GetHeldMask() != 0 || frame.GetAnalogMove().GetLargest() > 0.0F || frame.GetAnalogAim().GetLargest() > 0.0F) {
+				return true;
+			}
+		}
+		return false;
+	}
 	int gamepadIndex = 0;
 	for (const Gamepad& gamepad: s_PrevJoystickStates) {
 		for (int button = 0; button < gamepad.m_Buttons.size(); ++button) {
@@ -714,6 +1119,13 @@ bool UInputMan::AnyJoyInput(bool checkForPresses) const {
 }
 
 bool UInputMan::AnyJoyButtonPress(int whichJoy) const {
+	if (IsInputFrameSourceInjected()) {
+		const int slot = FindInjectedPlayerForJoystick(whichJoy);
+		return slot >= 0 && m_InjectedInputFrames[slot].GetPressedMask() != 0;
+	}
+	if (whichJoy < 0 || whichJoy >= static_cast<int>(s_PrevJoystickStates.size())) {
+		return false;
+	}
 	for (int button = 0; button < s_PrevJoystickStates[whichJoy].m_Buttons.size(); ++button) {
 		if (JoyButtonPressed(whichJoy, button)) {
 			return true;
@@ -723,6 +1135,21 @@ bool UInputMan::AnyJoyButtonPress(int whichJoy) const {
 }
 
 bool UInputMan::GetInputElementState(int whichPlayer, int whichElement, InputState whichState) {
+	if (IsInputFrameSourceInjected()) {
+		PlayerInputFrame::InputElementState frameState = PlayerInputFrame::InputElementState::Held;
+		switch (whichState) {
+			case InputState::Pressed:
+				frameState = PlayerInputFrame::InputElementState::Pressed;
+				break;
+			case InputState::Released:
+				frameState = PlayerInputFrame::InputElementState::Released;
+				break;
+			default:
+				frameState = PlayerInputFrame::InputElementState::Held;
+				break;
+		}
+		return GetInjectedInputFrame(whichPlayer).GetElementState(whichElement, frameState);
+	}
 	bool elementState = false;
 	InputDevice device = m_ControlScheme.at(whichPlayer).GetDevice();
 	const InputMapping* element = &(m_ControlScheme.at(whichPlayer).GetInputMappings()->at(whichElement));
@@ -761,9 +1188,9 @@ bool UInputMan::GetInputElementState(int whichPlayer, int whichElement, InputSta
 }
 
 bool UInputMan::GetMenuButtonState(int whichButton, InputState whichState) {
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		bool buttonState = false;
-		InputDevice device = m_ControlScheme[player].GetDevice();
+		InputDevice device = static_cast<InputDevice>(GetPlayerInputDevice(player));
 		if (!buttonState && whichButton >= MenuCursorButtons::MENU_PRIMARY) {
 			buttonState = GetInputElementState(player, InputElements::INPUT_FIRE, whichState) || GetMouseButtonState(NoPlayer, MouseButtons::MOUSE_LEFT, whichState);
 		}
@@ -778,7 +1205,69 @@ bool UInputMan::GetMenuButtonState(int whichButton, InputState whichState) {
 	return false;
 }
 
+bool UInputMan::GetInjectedKeyboardButtonState(SDL_Scancode scancodeToTest, InputState whichState, int whichPlayer) const {
+	// Scancode getters reconstruct keyboard state through local control-scheme mappings for menus/debug/hardware compatibility.
+	// Simulation and Lua should use element getters (GetInputElementState) in injected/lockstep mode instead.
+	if (scancodeToTest < 0 || scancodeToTest >= SDL_SCANCODE_COUNT) {
+		return false;
+	}
+	uint8_t modifierBit = 0;
+	switch (scancodeToTest) {
+		case SDL_SCANCODE_LCTRL:
+			modifierBit = PlayerInputFrame::ModifierLCtrl;
+			break;
+		case SDL_SCANCODE_RCTRL:
+			modifierBit = PlayerInputFrame::ModifierRCtrl;
+			break;
+		case SDL_SCANCODE_LALT:
+			modifierBit = PlayerInputFrame::ModifierLAlt;
+			break;
+		case SDL_SCANCODE_RALT:
+			modifierBit = PlayerInputFrame::ModifierRAlt;
+			break;
+		case SDL_SCANCODE_LSHIFT:
+			modifierBit = PlayerInputFrame::ModifierLShift;
+			break;
+		case SDL_SCANCODE_RSHIFT:
+			modifierBit = PlayerInputFrame::ModifierRShift;
+			break;
+		default:
+			break;
+	}
+	if (modifierBit != 0) {
+		if (whichPlayer >= Players::PlayerOne && whichPlayer < Players::MaxPlayerCount) {
+			return m_InjectedInputFrames[whichPlayer].HasModifier(modifierBit);
+		}
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
+			if (m_InjectedInputFrames[player].HasModifier(modifierBit)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	const PlayerInputFrame::InputElementState frameState = ToFrameInputElementState(whichState);
+	const bool allPlayers = whichPlayer < Players::PlayerOne || whichPlayer >= Players::MaxPlayerCount;
+	const int firstPlayer = allPlayers ? Players::PlayerOne : whichPlayer;
+	const int lastPlayer = allPlayers ? static_cast<int>(c_MaxLocalPlayerCount) - 1 : whichPlayer;
+	for (int player = firstPlayer; player <= lastPlayer; ++player) {
+		const PlayerInputFrame& frame = m_InjectedInputFrames[player];
+		if (frame.GetDeviceClass() >= InputDevice::DEVICE_GAMEPAD_1) {
+			continue;
+		}
+		const auto* mappings = m_ControlScheme[player].GetInputMappings();
+		for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
+			if (mappings->at(element).GetKey() == static_cast<int>(scancodeToTest) && frame.GetElementState(element, frameState)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 bool UInputMan::GetKeyboardButtonState(SDL_Scancode scancodeToTest, InputState whichState, int whichPlayer, SDL_KeyboardID keyboardID) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedKeyboardButtonState(scancodeToTest, whichState, whichPlayer);
+	}
 	if (m_DisableKeyboard && (scancodeToTest >= SDL_SCANCODE_0 && scancodeToTest < SDL_SCANCODE_ESCAPE)) {
 		return false;
 	}
@@ -796,7 +1285,7 @@ bool UInputMan::GetKeyboardButtonState(SDL_Scancode scancodeToTest, InputState w
 	std::unordered_map<SDL_KeyboardID, Keyboard>::const_iterator keyboardIterator;
 
 	if (m_EnableMultiMouseKeyboard && keyboardID == 0 && (playerDevice == InputDevice::DEVICE_KEYB_ONLY || playerDevice == InputDevice::DEVICE_MOUSE_KEYB)) {
-		if(playerDevice == InputDevice::DEVICE_KEYB_ONLY) {
+		if (playerDevice == InputDevice::DEVICE_KEYB_ONLY) {
 			keyboardID = m_ControlScheme.at(whichPlayer).GetDeviceID().keyboard;
 		} else {
 			keyboardID = m_ControlScheme.at(whichPlayer).GetDeviceID().mouseKeyboard.keyboard;
@@ -827,6 +1316,21 @@ bool UInputMan::GetKeyboardButtonState(SDL_Scancode scancodeToTest, InputState w
 bool UInputMan::GetMouseButtonState(int whichPlayer, int whichButton, InputState whichState, SDL_MouseID mouseID) const {
 	if (whichButton < MouseButtons::MOUSE_LEFT || whichButton >= MouseButtons::MAX_MOUSE_BUTTONS) {
 		return false;
+	}
+	if (IsInputFrameSourceInjected()) {
+		PlayerInputFrame::InputElementState frameState = PlayerInputFrame::InputElementState::Held;
+		switch (whichState) {
+			case InputState::Pressed:
+				frameState = PlayerInputFrame::InputElementState::Pressed;
+				break;
+			case InputState::Released:
+				frameState = PlayerInputFrame::InputElementState::Released;
+				break;
+			default:
+				frameState = PlayerInputFrame::InputElementState::Held;
+				break;
+		}
+		return GetInjectedInputFrame(whichPlayer).GetMouseButtonState(whichButton, frameState);
 	}
 
 	InputDevice playerDevice = InputDevice::DEVICE_COUNT;
@@ -863,7 +1367,43 @@ bool UInputMan::GetMouseButtonState(int whichPlayer, int whichButton, InputState
 	}
 }
 
+bool UInputMan::GetInjectedJoystickButtonState(int whichJoy, int whichButton, InputState whichState) const {
+	const int slot = FindInjectedPlayerForJoystick(whichJoy);
+	if (slot < 0 || whichButton < 0) {
+		return false;
+	}
+	const PlayerInputFrame& frame = m_InjectedInputFrames[slot];
+	const PlayerInputFrame::InputElementState frameState = ToFrameInputElementState(whichState);
+	const auto* mappings = m_ControlScheme[slot].GetInputMappings();
+	for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
+		if (mappings->at(element).GetJoyButton() == whichButton && frame.GetElementState(element, frameState)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool UInputMan::GetInjectedJoystickDirectionState(int whichJoy, int whichAxis, int whichDir, InputState whichState) const {
+	const int slot = FindInjectedPlayerForJoystick(whichJoy);
+	if (slot < 0) {
+		return false;
+	}
+	const PlayerInputFrame& frame = m_InjectedInputFrames[slot];
+	const PlayerInputFrame::InputElementState frameState = ToFrameInputElementState(whichState);
+	const auto* mappings = m_ControlScheme[slot].GetInputMappings();
+	for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
+		const InputMapping& mapping = mappings->at(element);
+		if (mapping.JoyDirMapped() && mapping.GetAxis() == whichAxis && mapping.GetDirection() == whichDir && frame.GetElementState(element, frameState)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool UInputMan::GetJoystickButtonState(int whichJoy, int whichButton, InputState whichState) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedJoystickButtonState(whichJoy, whichButton, whichState);
+	}
 	if (whichJoy < 0 || whichJoy >= s_PrevJoystickStates.size() || whichButton < 0 || whichButton >= s_PrevJoystickStates[whichJoy].m_Buttons.size()) {
 		return false;
 	}
@@ -886,6 +1426,9 @@ bool UInputMan::GetJoystickButtonState(int whichJoy, int whichButton, InputState
 }
 
 bool UInputMan::GetJoystickDirectionState(int whichJoy, int whichAxis, int whichDir, InputState whichState) const {
+	if (IsInputFrameSourceInjected()) {
+		return GetInjectedJoystickDirectionState(whichJoy, whichAxis, whichDir, whichState);
+	}
 	if (whichJoy < 0 || whichJoy >= s_PrevJoystickStates.size() || whichAxis < 0 || whichAxis >= s_PrevJoystickStates[whichJoy].m_DigitalAxis.size()) {
 		return false;
 	}
@@ -921,6 +1464,9 @@ bool UInputMan::GetJoystickDirectionState(int whichJoy, int whichAxis, int which
 }
 
 void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	switch (inputEvent.type) {
 		case SDL_EVENT_KEY_UP:
 		case SDL_EVENT_KEY_DOWN: {
@@ -940,7 +1486,7 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 			SDL_KeyboardID keyboardID = inputEvent.kdevice.which;
 			m_KeyboardStates.erase(keyboardID);
 			bool playerKeyboardDisconnected{false};
-			for (int player = PlayerOne; player < MaxPlayerCount; player++) {
+			for (int player = PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 				DeviceID playerDeviceID = m_ControlScheme[player].GetDeviceID();
 				if (m_ControlScheme[player].GetDevice() == DEVICE_MOUSE_KEYB) {
 					if (playerDeviceID.mouseKeyboard.keyboard == keyboardID) {
@@ -1022,7 +1568,7 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 			SDL_MouseID mouseID = inputEvent.mdevice.which;
 			m_MouseStates.erase(mouseID);
 			bool playerMouseDisconnected{false};
-			for (int player = PlayerOne; player < MaxPlayerCount; player++) {
+			for (int player = PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 				if (m_ControlScheme[player].GetDevice() == DEVICE_MOUSE_KEYB) {
 					DeviceID playerDeviceID = m_ControlScheme[player].GetDeviceID();
 					if (playerDeviceID.mouseKeyboard.mouse == mouseID) {
@@ -1102,6 +1648,9 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 
 int UInputMan::Update() {
 	PROFILE_SCOPE("UInputMan Update");
+	if (IsInputFrameSourceInjected()) {
+		return 0;
+	}
 #ifdef __ANDROID__
 	if (m_TouchControls) {
 		m_TouchControls->Update();
@@ -1115,13 +1664,15 @@ int UInputMan::Update() {
 	UpdateJoystickDigitalAxis();
 	HandleSpecialInput();
 
+	CaptureLocalInputFrames();
+
 	return 0;
 }
 
 void UInputMan::EndFrame() {
 	m_LastDeviceWhichControlledGUICursor = InputDevice::DEVICE_KEYB_ONLY;
 
-	for (auto& [keyboardID, keyboard] : m_KeyboardStates) {
+	for (auto& [keyboardID, keyboard]: m_KeyboardStates) {
 		keyboard.changedKeyStates.fill(false);
 	}
 
@@ -1132,7 +1683,7 @@ void UInputMan::EndFrame() {
 	}
 
 	m_TextInput.clear();
-	for (auto& [mouseID, mouse] : m_MouseStates) {
+	for (auto& [mouseID, mouse]: m_MouseStates) {
 		mouse.wheelChange = 0;
 		mouse.relativeMotion.Reset();
 		mouse.change.fill(false);
@@ -1140,6 +1691,9 @@ void UInputMan::EndFrame() {
 }
 
 void UInputMan::HandleSpecialInput() {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	// If we launched into editor directly, skip the logic and quit quickly.
 	if (g_ActivityMan.IsSetToLaunchIntoEditor() && KeyPressed(SDLK_ESCAPE)) {
 		System::SetQuit();
@@ -1264,7 +1818,7 @@ float UInputMan::GetMouseAimZoom(SDL_MouseID mouseID) const {
 	if (!g_ActivityMan.IsInActivity() || !g_ActivityMan.GetActivity()) {
 		return 1.0F;
 	}
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (m_ControlScheme.at(player).GetDevice() != InputDevice::DEVICE_MOUSE_KEYB) {
 			continue;
 		}
@@ -1296,7 +1850,7 @@ void UInputMan::UpdateMouseInput() {
 	// Only mess with the mouse pos if the original mouse position is not above the screen and may be grabbing the title bar of the game window
 	if (g_WindowMan.AnyWindowHasFocus() && !m_DisableMouseMoving && (!m_TrapMousePos || m_EnableMultiMouseKeyboard)) {
 		// The mouse cursor is visible and can move about the screen/window, but it should still be contained within the mouse player's part of the window
-		for (int player = PlayerOne; player < MaxPlayerCount; player++) {
+		for (int player = PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 			if (m_ControlScheme[player].GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 				ForceMouseWithinPlayerScreen(g_ActivityMan.IsInActivity() && !g_MenuMan.GetIsInMenuScreen(), player);
 			}
@@ -1326,7 +1880,7 @@ void UInputMan::UpdateJoystickAxis(std::vector<Gamepad>::iterator device, int ax
 		float deadZone = 0.0F;
 		int deadZoneType = DeadZoneType::CIRCLE;
 
-		for (int playerToCheck = Players::PlayerOne; playerToCheck < Players::MaxPlayerCount; ++playerToCheck) {
+		for (int playerToCheck = Players::PlayerOne; playerToCheck < c_MaxLocalPlayerCount; ++playerToCheck) {
 			InputDevice playerInputDevice = m_ControlScheme[playerToCheck].GetDevice();
 			int whichJoy = GetJoystickIndex(playerInputDevice);
 			if (whichJoy == joystickIndex) {

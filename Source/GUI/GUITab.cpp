@@ -1,5 +1,6 @@
 #include "GUI.h"
 #include "GUITab.h"
+#include "UIAnimation.h"
 
 using namespace RTE;
 
@@ -130,33 +131,121 @@ void GUITab::Draw(GUIScreen* Screen) {
 	// Setup the clipping
 	Screen->GetBitmap()->SetClipRect(GetRect());
 
-	// Calculate the y position of the base
-	// Make it centered vertically
-	int YPos = m_Height / 2 - (m_ImageRects[0].bottom - m_ImageRects[0].top) / 2 + m_Y;
+	const int baseHeight = m_ImageRects[0].bottom - m_ImageRects[0].top;
+	const bool largeTouchTab = m_Height >= 26 && baseHeight > 0;
+
+	if (largeTouchTab) {
+		// Touch tabs are much taller than the 19px pixel-art skin rows. Stretching those sprites scales the borders by different
+		// amounts horizontally and vertically (crooked, uneven frame), so draw crisp uniform native-style panels instead.
+		const double now = UIAnimation::NowSeconds();
+		if (m_AnimLastSeen < 0.0 || now - m_AnimLastSeen > 0.18) {
+			m_AnimLastTime = static_cast<float>(now);
+			m_AnimSelect = 0.0F;
+			m_AnimHover = 0.0F;
+			m_AnimPrevSelected = m_Selected;
+		}
+		m_AnimLastSeen = now;
+		const float deltaTime = UIAnimation::FrameDelta(m_AnimLastTime);
+		if (m_AnimPrevSelected != m_Selected) {
+			m_AnimSelect = m_Selected ? 0.0F : 1.0F;
+			m_AnimPrevSelected = m_Selected;
+		}
+		const float selectTarget = (m_Enabled && m_Selected) ? 1.0F : 0.0F;
+		m_AnimSelect = UIAnimation::ExpSmooth(m_AnimSelect, selectTarget, 16.0F, deltaTime);
+		const float hoverTarget = (m_Enabled && !m_Selected && (m_Mouseover || m_GotFocus)) ? 1.0F : 0.0F;
+		m_AnimHover = UIAnimation::ExpSmooth(m_AnimHover, hoverTarget, 18.0F, deltaTime);
+
+		const int colorDepth = Screen->GetBitmap()->GetColorDepth();
+		auto skinColor = [&](int r, int g, int b) -> unsigned long {
+			return m_Skin->ConvertColor(makecol(std::clamp(r, 0, 255), std::clamp(g, 0, 255), std::clamp(b, 0, 255)), colorDepth);
+		};
+		GUIBitmap* screenBitmap = Screen->GetBitmap();
+		const float phase = UIAnimation::PhaseFor(this);
+		const float time = static_cast<float>(now);
+		const float breathe = UIAnimation::Pulse(time, 2.2F, phase);
+		const unsigned long outerColor = skinColor(24, 28, 55);
+		int fillR = 12;
+		int fillG = 20;
+		int fillB = 39;
+		int innerR = 77;
+		int innerG = 78;
+		int innerB = 111;
+		float glassAlpha = 148.0F + m_AnimHover * 14.0F;
+		if (m_Enabled && m_Selected) {
+			const float lift = 1.0F + 0.035F * breathe;
+			fillR = static_cast<int>(59.0F * lift);
+			fillG = static_cast<int>(65.0F * lift);
+			fillB = static_cast<int>(83.0F * lift);
+			innerR = 108 + static_cast<int>(std::lround(12.0F * m_AnimSelect + 8.0F * breathe));
+			innerG = 118 + static_cast<int>(std::lround(10.0F * m_AnimSelect + 8.0F * breathe));
+			innerB = 168 + static_cast<int>(std::lround(8.0F * m_AnimSelect + 6.0F * breathe));
+			glassAlpha = 150.0F + 16.0F * m_AnimSelect + 7.0F * breathe;
+		} else if (!m_Enabled) {
+			innerR = 58;
+			innerG = 61;
+			innerB = 83;
+		} else {
+			// Hover smoothly brightens the unselected tab frame.
+			innerR += static_cast<int>(std::lround(31.0F * m_AnimHover));
+			innerG += static_cast<int>(std::lround(40.0F * m_AnimHover));
+			innerB += static_cast<int>(std::lround(57.0F * m_AnimHover));
+		}
+		const unsigned long fillColor = skinColor(fillR, fillG, fillB);
+		const unsigned long innerColor = skinColor(innerR, innerG, innerB);
+		// Uniform 1px outer + 1px inner frame (2 logical px total on every side). The fill is a frosted-glass marker
+		// (intermediate alpha) so it becomes translucent and blurred when the option is enabled, and the plain tint when disabled.
+		screenBitmap->DrawRectangle(m_X, m_Y, m_Width, m_Height, outerColor, true);
+		screenBitmap->DrawRectangle(m_X + 1, m_Y + 1, m_Width - 2, m_Height - 2, innerColor, true);
+		screenBitmap->DrawGlassRectangle(m_X + 2, m_Y + 2, m_Width - 4, m_Height - 4, fillColor, static_cast<unsigned char>(std::clamp(glassAlpha, 1.0F, 239.0F)));
+
+		// Selected tab gets an animated accent bar that grows from the center and gently breathes.
+		if (m_Enabled && m_Selected && m_AnimSelect > 0.001F) {
+			const int accentHeight = std::max(2, m_Height / 22);
+			const int fullWidth = std::max(4, m_Width - 12);
+			const int accentWidth = std::max(2, static_cast<int>(std::lround(static_cast<float>(fullWidth) * UIAnimation::EaseOutCubic(m_AnimSelect))));
+			const int accentX = m_X + (m_Width - accentWidth) / 2;
+			const int accentY = m_Y + m_Height - accentHeight - 2;
+			const int glow = static_cast<int>(std::lround(14.0F * breathe));
+			const unsigned long accentColor = skinColor(246 + glow / 2, 226 + glow, 97 + glow);
+			screenBitmap->DrawRectangle(accentX - 1, accentY - 1, accentWidth + 2, accentHeight + 2, skinColor(24, 28, 55), true);
+			screenBitmap->DrawRectangle(accentX, accentY, accentWidth, accentHeight, accentColor, true);
+		}
+
+		if (m_Font) {
+			m_Font->SetColor(m_FontColor);
+			m_Font->SetKerning(m_FontKerning);
+			const int textWidth = m_Font->CalculateWidth(m_Text);
+			const int textHeight = m_Font->GetFontHeight();
+			const int textX = m_X + std::max(8, (m_Width - textWidth) / 2);
+			// Selected tabs get a tiny procedural lift while become active.
+			const int lift = m_Enabled && m_Selected ? static_cast<int>(std::lround(1.5F * m_AnimSelect)) : 0;
+			const int textY = m_Y + (m_Height - textHeight) / 2 - lift;
+			m_Font->Draw(screenBitmap, textX, textY, m_Text, m_FontShadow);
+		}
+		screenBitmap->SetClipRect(0);
+		GUIPanel::Draw(Screen);
+		return;
+	}
 
 	// Draw the base
+	int YPos = m_Height / 2 - baseHeight / 2 + m_Y;
 	m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[0]);
 
 	// Draw the selected one
 	if (m_Selected) {
 		if (m_Enabled) {
 			m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[2]);
-		} // else
-		  // m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[3]);
-		//}
+		}
 	}
 
 	// If highlighted, draw that
 	if (m_Mouseover || m_GotFocus) {
 		m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[1]);
 	} else if (!m_Enabled) {
-		// Should show as grayed out and disabled when it is, regardless of checked or not
 		m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[3]);
 	}
 
 	// Draw the text
-
-	// Add a space to make a gap between checkbox & text
 	std::string Text;
 	std::string space = " ";
 	Text = space.append(m_Text);

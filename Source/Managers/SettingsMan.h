@@ -7,6 +7,7 @@
 #include <list>
 #include <cmath>
 #include <algorithm>
+#include <unordered_map>
 
 #define g_SettingsMan SettingsMan::Instance()
 
@@ -86,6 +87,10 @@ namespace RTE {
 		/// @return The PathFinder grid node size.
 		int GetPathFinderGridNodeSize() const { return m_PathFinderGridNodeSize; }
 
+		/// Sets the PathFinder grid node size.
+		/// @param newSize The new grid node size in pixels.
+		void SetPathFinderGridNodeSize(int newSize) { m_PathFinderGridNodeSize = newSize; }
+
 		/// Returns whether or not any experimental settings are used.
 		/// @return Whether or not any experimental settings are used.
 		bool GetAnyExperimentalSettingsEnabled() const { return false; }
@@ -103,9 +108,21 @@ namespace RTE {
 		/// @return How many threaded Lua states we'll use.
 		int GetNumberOfLuaStatesOverride() const;
 
+		/// Gets the raw stored NumberOfLuaStatesOverride setting without determinism-derived defaults.
+		/// @return The raw stored override (-1 for no override).
+		int GetStoredNumberOfLuaStatesOverride() const { return m_NumberOfLuaStatesOverride; }
+
+		/// Sets how many threaded Lua states we'll use. -1 represents no override.
+		/// @param newCount The number of Lua states, or -1 for no override.
+		void SetNumberOfLuaStatesOverride(int newCount) { m_NumberOfLuaStatesOverride = newCount; }
+
 		/// Gets whether pathing requests will be forced to immediately complete for the next frame, or if they can take multiple frames to calculate.
 		/// @return Whether pathing requests will be forced to immediately complete for the next frame
 		bool GetForceImmediatePathingRequestCompletion() const { return m_ForceImmediatePathingRequestCompletion; }
+
+		/// Sets whether pathing requests will be forced to immediately complete for the next frame.
+		/// @param force Whether to force immediate pathing request completion.
+		void SetForceImmediatePathingRequestCompletion(bool force) { m_ForceImmediatePathingRequestCompletion = force; }
 #pragma endregion
 
 #pragma region Gameplay Settings
@@ -322,6 +339,41 @@ namespace RTE {
 
 		/// Sets whether the touch layout is mirrored for left-handed play.
 		void SetTouchControlsLeftHanded(bool leftHanded) { m_TouchLeftHanded = leftHanded; }
+
+		/// Gets whether touch menus use the frosted glass blur effect.
+		bool GetUIFrostedGlassEnabled() const { return m_UIFrostedGlass; }
+
+		/// Sets whether touch menus use the frosted glass blur effect.
+		void SetUIFrostedGlassEnabled(bool enabled) { m_UIFrostedGlass = enabled; }
+
+		/// Gets the desktop menu UI scale multiplier (0.65..1.25).
+		float GetUIMenuScale() const { return m_UIMenuScale; }
+
+		/// Sets the desktop menu UI scale multiplier and flags the menu UI for a layout refresh.
+		void SetUIMenuScale(float scale) {
+			const float clamped = std::clamp(scale, 0.65F, 1.25F);
+			if (std::fabs(clamped - m_UIMenuScale) > 0.005F) {
+				m_UIMenuScale = clamped;
+				m_UIMenuScaleChanged = true;
+			}
+		}
+
+		/// Returns whether the UI scale changed since the last menu reinitialization and resets the flag.
+		bool ConsumeUIMenuScaleChanged() {
+			const bool changed = m_UIMenuScaleChanged;
+			m_UIMenuScaleChanged = false;
+			return changed;
+		}
+
+		/// Marks that the rebuilt menu UI should reopen on the Settings screen after a UI scale change.
+		void SetReopenSettingsAfterUIReload(bool reopen) { m_ReopenSettingsAfterUIReload = reopen; }
+
+		/// Returns whether the rebuilt menu UI should reopen on the Settings screen and resets the flag.
+		bool ConsumeReopenSettingsAfterUIReload() {
+			const bool reopen = m_ReopenSettingsAfterUIReload;
+			m_ReopenSettingsAfterUIReload = false;
+			return reopen;
+		}
 #pragma endregion
 
 #pragma region Misc Settings
@@ -450,6 +502,10 @@ namespace RTE {
 		float m_TouchStickDeadzone; //!< Dead zone applied to the virtual sticks.
 		bool m_TouchAutoFire; //!< Whether pushing the aim stick fires automatically.
 		bool m_TouchLeftHanded; //!< Whether the touch layout is mirrored for left-handed play.
+		bool m_UIFrostedGlass; //!< Whether menus use the frosted glass blur effect.
+		float m_UIMenuScale; //!< Desktop unified menu UI scale multiplier.
+		bool m_UIMenuScaleChanged; //!< Whether the UI scale changed and menus need to be rebuilt.
+		bool m_ReopenSettingsAfterUIReload{false}; //!< Whether the rebuilt menu UI should reopen the Settings screen.
 
 		std::string m_PlayerNetworkName; //!< Player name used in network multiplayer matches.
 		std::string m_NetworkServerAddress; //!< LAN server address to connect to.

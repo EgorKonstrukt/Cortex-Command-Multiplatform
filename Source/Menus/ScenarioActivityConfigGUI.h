@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Activity.h"
+#include "UIGroupAnimation.h"
 
 #include <array>
 
@@ -48,33 +49,40 @@ namespace RTE {
 
 		/// Draws the ScenarioActivityConfigGUI to the screen.
 		void Draw();
+
+		/// Applies the touch-first Android layout to the activity configuration screen.
+		void LayoutTouchConfig();
 #pragma endregion
 
 	private:
 		/// Enumeration for all the player columns in the player setup box. "Extends" the Players enumeration by adding an entry for the CPU player.
+		/// Offline UI is capped to 4 local human columns + CPU, independent of the 16 logical player slots.
 		enum PlayerColumns {
-			PlayerCPU = Players::MaxPlayerCount,
+			PlayerCPU = c_MaxLocalPlayerCount,
 			PlayerColumnCount
 		};
 
 		/// Enumeration for all the team rows in the player setup box. "Extends" the Teams enumeration by adding an entry for unused (disabled) Team.
 		enum TeamRows {
-			DisabledTeam = Activity::Teams::MaxTeamCount,
+			DisabledTeam = c_MaxLocalTeamCount,
 			TeamRowCount
 		};
 
 		GUIControlManager* m_GUIControlManager; //!< The GUIControlManager which holds all the GUIControls of this menu. Not owned by this.
 
-		const GameActivity* m_SelectedActivity {}; //!< The Activity this ScenarioActivityConfigGUI is configuring.
-		const GameActivity* m_PreviouslySelectedActivity {}; //!< The Activity this ScenarioActivityConfigGUI was configuring last, before it got was disabled.
-		Scene* m_SelectedScene {}; //!< The Scene the selected Activity will be using.
-		int m_LockedCPUTeam { Activity::Teams::NoTeam }; //!< Which team the CPU is locked to, if any.
+		const GameActivity* m_SelectedActivity{}; //!< The Activity this ScenarioActivityConfigGUI is configuring.
+		const GameActivity* m_PreviouslySelectedActivity{}; //!< The Activity this ScenarioActivityConfigGUI was configuring last, before it got was disabled.
+		Scene* m_SelectedScene{}; //!< The Scene the selected Activity will be using.
+		int m_LockedCPUTeam{Activity::Teams::NoTeam}; //!< Which team the CPU is locked to, if any.
 
-		bool m_StartingGoldAdjustedManually {}; //!< Whether the player adjusted the starting gold, meaning it should stop automatically adjusting to the difficulty setting default starting gold where applicable.
+		bool m_StartingGoldAdjustedManually{}; //!< Whether the player adjusted the starting gold, meaning it should stop automatically adjusting to the difficulty setting default starting gold where applicable.
 
 		Timer m_StartGameButtonBlinkTimer; //!< Timer for blinking the start game button.
 
-		bool m_TechListFetched {}; //!< Whether the tech list was fetched and each team's ComboBox was populated with it, even if no valid tech modules were added.
+		bool m_TechListFetched{}; //!< Whether the tech list was fetched and each team's ComboBox was populated with it, even if no valid tech modules were added.
+
+		RTE::UIAnimation::GroupTransition m_EntranceTransition; //!< Procedural slide-in transition for the activity configuration screen.
+		float m_AnimLastTime{0.0F}; //!< Last timestamp used to compute animation frame deltas.
 
 		/// GUI elements that compose the Activity setup box.
 		GUICollectionBox* m_ActivityConfigBox;
@@ -93,9 +101,9 @@ namespace RTE {
 		std::array<GUICollectionBox*, TeamRows::TeamRowCount> m_TeamIconBoxes;
 		std::array<GUILabel*, TeamRows::TeamRowCount> m_TeamNameLabels;
 		std::array<std::array<GUICollectionBox*, TeamRows::TeamRowCount>, PlayerColumns::PlayerColumnCount> m_PlayerBoxes;
-		std::array<GUIComboBox*, Activity::Teams::MaxTeamCount> m_TeamTechComboBoxes;
-		std::array<GUILabel*, Activity::Teams::MaxTeamCount> m_TeamAISkillLabels;
-		std::array<GUISlider*, Activity::Teams::MaxTeamCount> m_TeamAISkillSliders;
+		std::array<GUIComboBox*, c_MaxLocalTeamCount> m_TeamTechComboBoxes;
+		std::array<GUILabel*, c_MaxLocalTeamCount> m_TeamAISkillLabels;
+		std::array<GUISlider*, c_MaxLocalTeamCount> m_TeamAISkillSliders;
 
 #pragma region Activity Configuration Screen Handling
 		/// Fills each team's Tech ComboBox with all valid Tech DataModules.

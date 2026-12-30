@@ -107,7 +107,7 @@ jobs:
         env:
           CC: "ccache gcc"
           CXX: "ccache g++"
-        run: meson configure -Db_lto=true -Dinstall_data=false -Dinstall_runner=false -Dfmod_dir=/usr/lib/ --prefix=/usr/ build
+        run: meson configure -Db_lto=true -Dinstall_data=false -Dinstall_runner=false --prefix=/usr/ build
 
       - name: Build
         env:
@@ -133,10 +133,8 @@ jobs:
         if: ${{inputs.upload_artefacts}}
         working-directory: ${{env.GITHUB_WORKSPACE}}
         env:
-          LD_LIBRARY_PATH: ./external/lib/linux/x86_64/
           OUTPUT: CortexCommand.AppImage
         run: |
-          echo ${LD_LIBRARY_PATH}
           ./lindeploy --appdir=build/AppDir --output appimage
 
       - name: Upload Appimage
@@ -159,7 +157,7 @@ jobs:
       - name: "Install Dependencies"
         run: |
           brew install pkg-config sdl3 minizip lz4 flac libpng tbb gcc ninja meson dylibbundler
-          # clang is unsupported (see README) and Apple clang builds crash inside FMOD on shutdown
+          # clang is unsupported (see README)
           GCC_MAJOR=$(brew list --versions gcc | awk '{print $2}' | cut -d. -f1)
           echo "CC=gcc-${GCC_MAJOR}" >> $GITHUB_ENV
           echo "CXX=g++-${GCC_MAJOR}" >> $GITHUB_ENV
@@ -184,7 +182,7 @@ jobs:
         if: ${{inputs.upload_artefacts}}
         run: |
           meson configure \
-          -Dinstall_data=false -Dinstall_runner=false -Dfmod_dir=Contents/Frameworks \
+          -Dinstall_data=false -Dinstall_runner=false \
           --bindir=Contents/MacOS \
           --prefix="/" \
           -Ddylibbundler_args="-s $(brew --prefix)/lib" \
@@ -288,7 +286,7 @@ jobs:
           LDFLAGS: "-static-libgcc -static-libstdc++"
         run: |
           meson configure \
-          -Dinstall_data=false -Dinstall_runner=false -Dfmod_dir=Contents/Frameworks \
+          -Dinstall_data=false -Dinstall_runner=false \
           --bindir=Contents/MacOS \
           --prefix="/" \
           -Ddylibbundler_args="-ns -s ${{env.OSXCROSS_TARGET}}/macports/pkgs/opt/local/lib/ \

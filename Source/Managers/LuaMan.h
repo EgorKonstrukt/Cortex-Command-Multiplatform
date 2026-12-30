@@ -8,6 +8,7 @@
 #include "BS_thread_pool.hpp"
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <set>
 
@@ -351,6 +352,17 @@ namespace RTE {
 		/// @return A list of threaded script states.
 		LuaStatesArray& GetThreadedScriptStates();
 
+		/// Gets whether Initialize() has completed.
+		bool IsInitialized() const { return m_Initialized; }
+
+		/// Gets the RNG seed offset active when this LuaMan was initialized.
+		uint32_t GetInitializedSeedOffset() const { return m_InitializedSeedOffset; }
+
+		/// Clamps a Lua state count to the valid unique-ID thread range.
+		/// @param luaStateCount Requested Lua state count.
+		/// @return Clamped non-negative Lua state count.
+		static int GetClampedLuaStateCount(int luaStateCount);
+
 		/// Gets the current thread lua state override that new objects created will be assigned to.
 		/// @return The current lua state to force objects to be assigned to.
 		LuaStateWrapper* GetThreadLuaStateOverride() const;
@@ -502,6 +514,8 @@ namespace RTE {
 		std::mutex m_ScriptCallbacksMutex; //!< Mutex to ensure multiple threads aren't modifying the script callback vector at the same time.
 
 		int m_LastAssignedLuaState = 0;
+		uint32_t m_InitializedSeedOffset = 0; //!< RNG seed offset active when script states were initialized.
+		bool m_Initialized = false; //!< Whether Initialize() has completed.
 
 		BS::multi_future<void> m_GarbageCollectionTask;
 

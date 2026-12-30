@@ -1,0 +1,59 @@
+# F-Droid metadata template for the self-hosted binary repository.
+#
+# The release workflow renders this file into the F-Droid working directory as
+# metadata/com.cortexcommand.android.yml before running fdroid update. Only the
+# field values below are substituted: the release version name, the positive
+# Android version code (git rev-list --count HEAD), and the release APK
+# certificate SHA-256 (lowercase hex, no colons). This header has no
+# placeholder tokens so comments in the rendered metadata never show
+# substituted release values.
+#
+# There is intentionally no Builds: section: this is a binary repository that
+# publishes the signed release APK produced by multiplatform-release.yml. Card 12
+# replaced proprietary FMOD with vendored open-source miniaudio/stb_vorbis, so the
+# former proprietary-audio blocker is gone; official F-Droid inclusion still needs
+# a source build recipe. There is no ArchivePolicy either: each release publishes
+# a fresh single-version Pages site and older APKs remain GitHub Release assets.
+Categories:
+  - Shooter Game
+  - Strategy Game
+License: AGPL-3.0-only WITH GPL-3.0-linking-exception
+AuthorName: Zarrakun (EgorKonstrukt)
+AuthorWebSite: https://github.com/EgorKonstrukt
+Name: Cortex Command Multiplatform
+WebSite: https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform
+SourceCode: https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform
+IssueTracker: https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform/issues
+Summary: Open-source RTS-action sandbox with 16-player LAN lockstep multiplayer.
+Description: |
+  Cortex Command Multiplatform is a cross-platform continuation of the Cortex
+  Command Community Project, based on the original Cortex Command by Data
+  Realms. It combines real-time strategy and physics-driven action in a
+  moddable sandbox with .rte modules, Lua scripting, and a 60 Hz deterministic
+  simulation.
+
+  This is a self-hosted binary F-Droid repository publishing the project's own
+  signed Android release APKs. Audio uses the vendored open-source miniaudio
+  (public domain / MIT-0) and stb_vorbis (public domain / MIT) backend; the
+  proprietary FMOD dependency was removed in plan card 12 and no FMOD libraries
+  or Java bindings are bundled. The self-hosted repository is maintained for
+  testing and early distribution while an official F-Droid source build recipe
+  is prepared; see the project documentation for details.
+RepoType: git
+Repo: https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform.git
+AllowedAPKSigningKeys:
+  - "@@SIGNING_KEY_SHA256@@"
+AutoUpdateMode: None
+UpdateCheckMode: None
+CurrentVersion: "@@VERSION_NAME@@"
+CurrentVersionCode: @@VERSION_CODE@@
+MaintainerNotes: |
+  Self-hosted binary repository metadata. Audio uses vendored miniaudio
+  (public domain / MIT-0) and stb_vorbis (public domain / MIT); the proprietary
+  FMOD dependency was removed in card 12 and no FMOD libraries or fmod.jar are
+  bundled. Official F-Droid inclusion is no longer blocked by proprietary audio
+  but still requires a source build recipe and project owner approval.
+  AllowedAPKSigningKeys is pinned to the release APK certificate SHA-256.
+  License uses the AGPL-3.0-only WITH GPL-3.0-linking-exception SPDX expression;
+  fall back to AGPL-3.0-only only if F-Droid lint rejects the exception
+  expression (see docs/fdroid/INCLUSION-NOTES.md).

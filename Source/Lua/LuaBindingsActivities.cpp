@@ -18,10 +18,14 @@ LuaBindingRegisterFunctionDefinitionForType(ActivityLuaBindings, Activity) {
 	    .addProperty("HumanCount", &Activity::GetHumanCount)
 	    .addProperty("TeamCount", &Activity::GetTeamCount)
 	    .addProperty("Difficulty", &Activity::GetDifficulty, &Activity::SetDifficulty)
+	    .addProperty("NetworkCompatible", &Activity::GetNetworkCompatible, &Activity::SetNetworkCompatible)
 
 	    .addFunction("DeactivatePlayer", &Activity::DeactivatePlayer)
 	    .addFunction("PlayerActive", &Activity::PlayerActive)
 	    .addFunction("PlayerHuman", &Activity::PlayerHuman)
+	    .addFunction("IsPlayerRemote", &Activity::IsPlayerRemote)
+	    .addFunction("SetPlayerRemote", &Activity::SetPlayerRemote)
+	    .addFunction("GetTeamName", &Activity::GetTeamName)
 	    .addFunction("TeamActive", &Activity::TeamActive)
 	    .addFunction("GetTeamOfPlayer", &Activity::GetTeamOfPlayer)
 	    .addFunction("SetTeamOfPlayer", &Activity::SetTeamOfPlayer)
@@ -65,11 +69,24 @@ LuaBindingRegisterFunctionDefinitionForType(ActivityLuaBindings, Activity) {
 	    .addFunction("SendMessage", &LuaAdaptersActivity::SendMessage1)
 	    .addFunction("SendMessage", &LuaAdaptersActivity::SendMessage2)
 
+	    // Additive 16-player/16-team enum names; existing PLAYER_1..4 and TEAM_1..4 names remain unchanged.
 	    .addEnum({{"PLAYER_NONE", Players::NoPlayer},
 	              {"PLAYER_1", Players::PlayerOne},
 	              {"PLAYER_2", Players::PlayerTwo},
 	              {"PLAYER_3", Players::PlayerThree},
 	              {"PLAYER_4", Players::PlayerFour},
+	              {"PLAYER_5", Players::PlayerFive},
+	              {"PLAYER_6", Players::PlayerSix},
+	              {"PLAYER_7", Players::PlayerSeven},
+	              {"PLAYER_8", Players::PlayerEight},
+	              {"PLAYER_9", Players::PlayerNine},
+	              {"PLAYER_10", Players::PlayerTen},
+	              {"PLAYER_11", Players::PlayerEleven},
+	              {"PLAYER_12", Players::PlayerTwelve},
+	              {"PLAYER_13", Players::PlayerThirteen},
+	              {"PLAYER_14", Players::PlayerFourteen},
+	              {"PLAYER_15", Players::PlayerFifteen},
+	              {"PLAYER_16", Players::PlayerSixteen},
 	              {"MAXPLAYERCOUNT", Players::MaxPlayerCount}})
 	    .addEnum({{"NOACTIVITY", Activity::ActivityState::NoActivity},
 	              {"NOTSTARTED", Activity::ActivityState::NotStarted},
@@ -84,6 +101,18 @@ LuaBindingRegisterFunctionDefinitionForType(ActivityLuaBindings, Activity) {
 	              {"TEAM_2", Activity::Teams::TeamTwo},
 	              {"TEAM_3", Activity::Teams::TeamThree},
 	              {"TEAM_4", Activity::Teams::TeamFour},
+	              {"TEAM_5", Activity::Teams::TeamFive},
+	              {"TEAM_6", Activity::Teams::TeamSix},
+	              {"TEAM_7", Activity::Teams::TeamSeven},
+	              {"TEAM_8", Activity::Teams::TeamEight},
+	              {"TEAM_9", Activity::Teams::TeamNine},
+	              {"TEAM_10", Activity::Teams::TeamTen},
+	              {"TEAM_11", Activity::Teams::TeamEleven},
+	              {"TEAM_12", Activity::Teams::TeamTwelve},
+	              {"TEAM_13", Activity::Teams::TeamThirteen},
+	              {"TEAM_14", Activity::Teams::TeamFourteen},
+	              {"TEAM_15", Activity::Teams::TeamFifteen},
+	              {"TEAM_16", Activity::Teams::TeamSixteen},
 	              {"MAXTEAMCOUNT", Activity::Teams::MaxTeamCount}})
 	    .addEnum({{"NORMAL", Activity::ViewState::Normal},
 	              {"OBSERVE", Activity::ViewState::Observe},

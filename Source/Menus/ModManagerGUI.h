@@ -35,6 +35,10 @@ namespace RTE {
 #pragma endregion
 
 	private:
+		/// Applies the touch-first Android layout.
+		void LayoutTouch();
+
+	private:
 		/// Struct containing information about a valid mod DataModule.
 		struct ModRecord {
 			std::string ModulePath; //!< Mod DataModule path.

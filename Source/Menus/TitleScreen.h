@@ -85,6 +85,12 @@ namespace RTE {
 		/// @return The radius of the planet.
 		float GetPlanetRadius() const { return m_PlanetRadius; }
 
+		/// Sets the Android scenario-screen pan/zoom transform applied when drawing the planet. Offsets are in logical pixels from the base planet center; zoom is a radius multiplier.
+		void SetPlanetViewTransform(const Vector& panOffset, float zoom) {
+			m_PlanetViewPan = panOffset;
+			m_PlanetViewZoom = zoom > 0.05F ? zoom : 1.0F;
+		}
+
 		/// Gets the position of the station on the planet orbit.
 		/// @return Vector with the position of the station on the planet orbit.
 		Vector GetStationPos() const { return m_StationOffset; }
@@ -104,9 +110,6 @@ namespace RTE {
 			DataRealmsLogoFadeIn,
 			DataRealmsLogoDisplay,
 			DataRealmsLogoFadeOut,
-			FmodLogoFadeIn,
-			FmodLogoDisplay,
-			FmodLogoFadeOut,
 			SlideshowFadeIn,
 			PreSlideshowPause,
 			ShowSlide1,
@@ -149,6 +152,8 @@ namespace RTE {
 		MOSParticle m_Planet; //!< The title screen scene planet.
 		Vector m_PlanetPos; //!< The position of the planet on the title screen scene.
 		float m_PlanetRadius; //!< The radius of the planet.
+		Vector m_PlanetViewPan; //!< Extra pan offset applied to the planet view in the scenario screen.
+		float m_PlanetViewZoom; //!< Extra zoom multiplier applied to the planet view in the scenario screen.
 		MOSRotating m_Station; //!< The title screen scene station.
 		Vector m_StationOffset; //!< The position of the station on the planet orbit.
 		float m_StationOrbitRotation; //!< The rotation of the station on the planet orbit.
@@ -185,7 +190,6 @@ namespace RTE {
 		std::unique_ptr<GUIFont> m_IntroTextFont; //!< The GUIFont used for drawing text during the logo splash screens and slideshow.
 		std::string m_SlideshowSlideText; //!< String containing the slide text during each section of the slideshow.
 		BITMAP* m_DataRealmsLogo; //!< The DataRealms logo bitmap used in the logo splash screen. Not Owned.
-		BITMAP* m_FmodLogo; //!< The Fmod logo bitmap used in the logo splash screen. Not Owned.
 		MOSParticle m_PreGameLogoText; //!< The pre-game logo text that appears at the end of the slideshow.
 		MOSParticle m_PreGameLogoTextGlow; //!< The pre-game logo text glow.
 		std::array<BITMAP*, 8> m_IntroSlides; //!< Array that contains all the slideshow slide bitmaps. Not Owned.

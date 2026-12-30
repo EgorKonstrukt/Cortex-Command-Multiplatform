@@ -59,7 +59,8 @@ void Scene::Area::Clear() {
 }
 
 int Scene::Area::Create(const Area& reference) {
-	for (Box* box: reference.m_BoxList) m_BoxList.push_back(new Box(*box));
+	for (Box* box: reference.m_BoxList)
+		m_BoxList.push_back(new Box(*box));
 
 	m_Name = reference.m_Name;
 
@@ -475,8 +476,16 @@ int Scene::LoadData(bool placeObjects, bool initPathfinding, bool placeUnits) {
 	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
 		// Specified to dynamically create the unseen layer?
 		if (!m_UnseenPixelSize[team].IsZero()) {
+			const int unseenWidth = static_cast<int>(GetWidth() / m_UnseenPixelSize[team].m_X);
+			const int unseenHeight = static_cast<int>(GetHeight() / m_UnseenPixelSize[team].m_Y);
+			if (unseenWidth <= 0 || unseenHeight <= 0) {
+				continue;
+			}
 			// Create the bitmap to make the unseen scene layer out of
-			BITMAP* pUnseenBitmap = create_bitmap_ex(8, GetWidth() / m_UnseenPixelSize[team].m_X, GetHeight() / m_UnseenPixelSize[team].m_Y);
+			BITMAP* pUnseenBitmap = create_bitmap_ex(8, unseenWidth, unseenHeight);
+			if (!pUnseenBitmap) {
+				continue;
+			}
 			clear_to_color(pUnseenBitmap, g_BlackColor);
 			// Replace any old unseen layer with the new one that is generated
 			delete m_apUnseenLayer[team];
@@ -677,7 +686,7 @@ int Scene::LoadData(bool placeObjects, bool initPathfinding, bool placeUnits) {
 						if (terrainObjectBitmap && pTO->GetPlacedByPlayer() != Players::NoPlayer && g_ActivityMan.GetActivity()) {
 							// Learn which team placed this thing so we can reveal for them only
 							int ownerTeam = pTO->GetTeam();
-							if (ownerTeam != Activity::NoTeam && m_apUnseenLayer[ownerTeam] && m_apUnseenLayer[ownerTeam]->GetBitmap()) {
+							if (ownerTeam >= Activity::TeamOne && ownerTeam < Activity::MaxTeamCount && m_apUnseenLayer[ownerTeam] && m_apUnseenLayer[ownerTeam]->GetBitmap()) {
 								// Translate to the scaled unseen layer's coordinates
 								Vector scale = m_apUnseenLayer[ownerTeam]->GetScaleFactor();
 								int scaledX = std::floor((pTO->GetPos().m_X - (float)(terrainObjectBitmap->w / 2)) / scale.m_X);
@@ -857,12 +866,10 @@ std::vector<SceneLayerInfo> Scene::GetCopiedSceneLayerBitmaps() const {
 	// Don't bother saving background layers to disk, as they are never altered
 
 	// Save unseen layers' data
-	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team)
-	{
-	    if (m_apUnseenLayer[team])
-	    {
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		if (m_apUnseenLayer[team]) {
 			layerInfos.emplace_back(std::format("UST{}", team), m_apUnseenLayer[team]->CopyBitmap());
-	    }
+		}
 	}
 
 	return layerInfos;
@@ -985,17 +992,39 @@ int Scene::ReadProperty(const std::string_view& propName, Reader& reader) {
 	MatchProperty("OwnedByTeam", { reader >> m_OwnedByTeam; });
 	MatchProperty("RoundIncome", { reader >> m_RoundIncome; });
 	MatchProperty("P1ResidentBrain", { m_ResidentBrains[Players::PlayerOne] = dynamic_cast<SceneObject*>(g_PresetMan.ReadReflectedPreset(reader)); });
-	MatchProperty("P2ResidentBrain", { m_ResidentBrains[Players::PlayerTwo] = dynamic_cast<SceneObject*>(g_PresetMan.ReadReflectedPreset(reader)); });
-	MatchProperty("P3ResidentBrain", { m_ResidentBrains[Players::PlayerThree] = dynamic_cast<SceneObject*>(g_PresetMan.ReadReflectedPreset(reader)); });
-	MatchProperty("P4ResidentBrain", { m_ResidentBrains[Players::PlayerFour] = dynamic_cast<SceneObject*>(g_PresetMan.ReadReflectedPreset(reader)); });
+	MatchForwards("P2ResidentBrain") MatchForwards("P3ResidentBrain") MatchForwards("P4ResidentBrain") MatchForwards("P5ResidentBrain") MatchForwards("P6ResidentBrain") MatchForwards("P7ResidentBrain") MatchForwards("P8ResidentBrain")
+	    MatchForwards("P9ResidentBrain") MatchForwards("P10ResidentBrain") MatchForwards("P11ResidentBrain") MatchForwards("P12ResidentBrain") MatchForwards("P13ResidentBrain") MatchForwards("P14ResidentBrain") MatchForwards("P15ResidentBrain")
+	        MatchProperty("P16ResidentBrain", {
+		        for (int player = Players::PlayerTwo; player < Players::MaxPlayerCount; ++player) {
+			        if (propName == "P" + std::to_string(player + 1) + "ResidentBrain") {
+				        m_ResidentBrains[player] = dynamic_cast<SceneObject*>(g_PresetMan.ReadReflectedPreset(reader));
+				        break;
+			        }
+		        }
+	        });
 	MatchProperty("P1BuildBudget", { reader >> m_BuildBudget[Players::PlayerOne]; });
-	MatchProperty("P2BuildBudget", { reader >> m_BuildBudget[Players::PlayerTwo]; });
-	MatchProperty("P3BuildBudget", { reader >> m_BuildBudget[Players::PlayerThree]; });
-	MatchProperty("P4BuildBudget", { reader >> m_BuildBudget[Players::PlayerFour]; });
+	MatchForwards("P2BuildBudget") MatchForwards("P3BuildBudget") MatchForwards("P4BuildBudget") MatchForwards("P5BuildBudget") MatchForwards("P6BuildBudget") MatchForwards("P7BuildBudget") MatchForwards("P8BuildBudget")
+	    MatchForwards("P9BuildBudget") MatchForwards("P10BuildBudget") MatchForwards("P11BuildBudget") MatchForwards("P12BuildBudget") MatchForwards("P13BuildBudget") MatchForwards("P14BuildBudget") MatchForwards("P15BuildBudget")
+	        MatchProperty("P16BuildBudget", {
+		        for (int player = Players::PlayerTwo; player < Players::MaxPlayerCount; ++player) {
+			        if (propName == "P" + std::to_string(player + 1) + "BuildBudget") {
+				        reader >> m_BuildBudget[player];
+				        break;
+			        }
+		        }
+	        });
 	MatchProperty("P1BuildBudgetRatio", { reader >> m_BuildBudgetRatio[Players::PlayerOne]; });
-	MatchProperty("P2BuildBudgetRatio", { reader >> m_BuildBudgetRatio[Players::PlayerTwo]; });
-	MatchProperty("P3BuildBudgetRatio", { reader >> m_BuildBudgetRatio[Players::PlayerThree]; });
-	MatchProperty("P4BuildBudgetRatio", { reader >> m_BuildBudgetRatio[Players::PlayerFour]; });
+	MatchForwards("P2BuildBudgetRatio") MatchForwards("P3BuildBudgetRatio") MatchForwards("P4BuildBudgetRatio") MatchForwards("P5BuildBudgetRatio") MatchForwards("P6BuildBudgetRatio") MatchForwards("P7BuildBudgetRatio") MatchForwards("P8BuildBudgetRatio")
+	    MatchForwards("P9BuildBudgetRatio") MatchForwards("P10BuildBudgetRatio") MatchForwards("P11BuildBudgetRatio") MatchForwards("P12BuildBudgetRatio") MatchForwards("P13BuildBudgetRatio") MatchForwards("P14BuildBudgetRatio")
+	        MatchForwards("P15BuildBudgetRatio")
+	            MatchProperty("P16BuildBudgetRatio", {
+		            for (int player = Players::PlayerTwo; player < Players::MaxPlayerCount; ++player) {
+			            if (propName == "P" + std::to_string(player + 1) + "BuildBudgetRatio") {
+				            reader >> m_BuildBudgetRatio[player];
+				            break;
+			            }
+		            }
+	            });
 	MatchProperty("AutoDesigned", { reader >> m_AutoDesigned; });
 	MatchProperty("TotalInvestment", { reader >> m_TotalInvestment; });
 	MatchProperty("PreviewBitmapFile",
@@ -1034,31 +1063,43 @@ int Scene::ReadProperty(const std::string_view& propName, Reader& reader) {
 	MatchProperty("AllUnseenPixelSizeTeam1",
 	              // Read the desired pixel dimensions of the dynamically generated unseen map
 	              reader >> m_UnseenPixelSize[Activity::TeamOne];);
-	MatchProperty("AllUnseenPixelSizeTeam2",
-	              // Read the desired pixel dimensions of the dynamically generated unseen map
-	              reader >> m_UnseenPixelSize[Activity::TeamTwo];);
-	MatchProperty("AllUnseenPixelSizeTeam3",
-	              // Read the desired pixel dimensions of the dynamically generated unseen map
-	              reader >> m_UnseenPixelSize[Activity::TeamThree];);
-	MatchProperty("AllUnseenPixelSizeTeam4",
-	              // Read the desired pixel dimensions of the dynamically generated unseen map
-	              reader >> m_UnseenPixelSize[Activity::TeamFour];);
+	MatchForwards("AllUnseenPixelSizeTeam2") MatchForwards("AllUnseenPixelSizeTeam3") MatchForwards("AllUnseenPixelSizeTeam4") MatchForwards("AllUnseenPixelSizeTeam5") MatchForwards("AllUnseenPixelSizeTeam6") MatchForwards("AllUnseenPixelSizeTeam7") MatchForwards("AllUnseenPixelSizeTeam8")
+	    MatchForwards("AllUnseenPixelSizeTeam9") MatchForwards("AllUnseenPixelSizeTeam10") MatchForwards("AllUnseenPixelSizeTeam11") MatchForwards("AllUnseenPixelSizeTeam12") MatchForwards("AllUnseenPixelSizeTeam13") MatchForwards("AllUnseenPixelSizeTeam14")
+	        MatchForwards("AllUnseenPixelSizeTeam15")
+	            MatchProperty("AllUnseenPixelSizeTeam16", {
+		            for (int team = Activity::TeamTwo; team < Activity::MaxTeamCount; ++team) {
+			            if (propName == "AllUnseenPixelSizeTeam" + std::to_string(team + 1)) {
+				            reader >> m_UnseenPixelSize[team];
+				            break;
+			            }
+		            }
+	            });
 	MatchProperty("UnseenLayerTeam1",
 	              delete m_apUnseenLayer[Activity::TeamOne];
 	              m_apUnseenLayer[Activity::TeamOne] = dynamic_cast<SceneLayer*>(g_PresetMan.ReadReflectedPreset(reader)););
-	MatchProperty("UnseenLayerTeam2",
-	              delete m_apUnseenLayer[Activity::TeamTwo];
-	              m_apUnseenLayer[Activity::TeamTwo] = dynamic_cast<SceneLayer*>(g_PresetMan.ReadReflectedPreset(reader)););
-	MatchProperty("UnseenLayerTeam3",
-	              delete m_apUnseenLayer[Activity::TeamThree];
-	              m_apUnseenLayer[Activity::TeamThree] = dynamic_cast<SceneLayer*>(g_PresetMan.ReadReflectedPreset(reader)););
-	MatchProperty("UnseenLayerTeam4",
-	              delete m_apUnseenLayer[Activity::TeamFour];
-	              m_apUnseenLayer[Activity::TeamFour] = dynamic_cast<SceneLayer*>(g_PresetMan.ReadReflectedPreset(reader)););
+	MatchForwards("UnseenLayerTeam2") MatchForwards("UnseenLayerTeam3") MatchForwards("UnseenLayerTeam4") MatchForwards("UnseenLayerTeam5") MatchForwards("UnseenLayerTeam6") MatchForwards("UnseenLayerTeam7") MatchForwards("UnseenLayerTeam8")
+	    MatchForwards("UnseenLayerTeam9") MatchForwards("UnseenLayerTeam10") MatchForwards("UnseenLayerTeam11") MatchForwards("UnseenLayerTeam12") MatchForwards("UnseenLayerTeam13") MatchForwards("UnseenLayerTeam14") MatchForwards("UnseenLayerTeam15")
+	        MatchProperty("UnseenLayerTeam16", {
+		        for (int team = Activity::TeamTwo; team < Activity::MaxTeamCount; ++team) {
+			        if (propName == "UnseenLayerTeam" + std::to_string(team + 1)) {
+				        delete m_apUnseenLayer[team];
+				        m_apUnseenLayer[team] = dynamic_cast<SceneLayer*>(g_PresetMan.ReadReflectedPreset(reader));
+				        break;
+			        }
+		        }
+	        });
 	MatchProperty("ScanScheduledTeam1", { reader >> m_ScanScheduled[Activity::TeamOne]; });
-	MatchProperty("ScanScheduledTeam2", { reader >> m_ScanScheduled[Activity::TeamTwo]; });
-	MatchProperty("ScanScheduledTeam3", { reader >> m_ScanScheduled[Activity::TeamThree]; });
-	MatchProperty("ScanScheduledTeam4", { reader >> m_ScanScheduled[Activity::TeamFour]; });
+	MatchForwards("ScanScheduledTeam2") MatchForwards("ScanScheduledTeam3") MatchForwards("ScanScheduledTeam4") MatchForwards("ScanScheduledTeam5") MatchForwards("ScanScheduledTeam6") MatchForwards("ScanScheduledTeam7") MatchForwards("ScanScheduledTeam8")
+	    MatchForwards("ScanScheduledTeam9") MatchForwards("ScanScheduledTeam10") MatchForwards("ScanScheduledTeam11") MatchForwards("ScanScheduledTeam12") MatchForwards("ScanScheduledTeam13") MatchForwards("ScanScheduledTeam14")
+	        MatchForwards("ScanScheduledTeam15")
+	            MatchProperty("ScanScheduledTeam16", {
+		            for (int team = Activity::TeamTwo; team < Activity::MaxTeamCount; ++team) {
+			            if (propName == "ScanScheduledTeam" + std::to_string(team + 1)) {
+				            reader >> m_ScanScheduled[team];
+				            break;
+			            }
+		            }
+	            });
 	MatchProperty("AddArea",
 	              Area area;
 	              reader >> area;
@@ -1129,53 +1170,26 @@ int Scene::Save(Writer& writer) const {
 		writer.NewProperty("AddBackgroundLayer");
 		(*slItr)->SavePresetCopy(writer);
 	}
-	if (!m_UnseenPixelSize[Activity::TeamOne].IsZero()) {
-		writer.NewProperty("AllUnseenPixelSizeTeam1");
-		writer << m_UnseenPixelSize[Activity::TeamOne];
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		const std::string teamNum = std::to_string(team + 1);
+		if (!m_UnseenPixelSize[team].IsZero()) {
+			writer.NewProperty("AllUnseenPixelSizeTeam" + teamNum);
+			writer << m_UnseenPixelSize[team];
+		}
 	}
-	if (!m_UnseenPixelSize[Activity::TeamTwo].IsZero()) {
-		writer.NewProperty("AllUnseenPixelSizeTeam2");
-		writer << m_UnseenPixelSize[Activity::TeamTwo];
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		const std::string teamNum = std::to_string(team + 1);
+		if (m_apUnseenLayer[team]) {
+			writer.NewProperty("UnseenLayerTeam" + teamNum);
+			writer << m_apUnseenLayer[team];
+		}
 	}
-	if (!m_UnseenPixelSize[Activity::TeamThree].IsZero()) {
-		writer.NewProperty("AllUnseenPixelSizeTeam3");
-		writer << m_UnseenPixelSize[Activity::TeamThree];
-	}
-	if (!m_UnseenPixelSize[Activity::TeamFour].IsZero()) {
-		writer.NewProperty("AllUnseenPixelSizeTeam4");
-		writer << m_UnseenPixelSize[Activity::TeamFour];
-	}
-	if (m_apUnseenLayer[Activity::TeamOne]) {
-		writer.NewProperty("UnseenLayerTeam1");
-		writer << m_apUnseenLayer[Activity::TeamOne];
-	}
-	if (m_apUnseenLayer[Activity::TeamTwo]) {
-		writer.NewProperty("UnseenLayerTeam2");
-		writer << m_apUnseenLayer[Activity::TeamTwo];
-	}
-	if (m_apUnseenLayer[Activity::TeamThree]) {
-		writer.NewProperty("UnseenLayerTeam3");
-		writer << m_apUnseenLayer[Activity::TeamThree];
-	}
-	if (m_apUnseenLayer[Activity::TeamFour]) {
-		writer.NewProperty("UnseenLayerTeam4");
-		writer << m_apUnseenLayer[Activity::TeamFour];
-	}
-	if (m_ScanScheduled[Activity::TeamOne]) {
-		writer.NewProperty("ScanScheduledTeam1");
-		writer << m_ScanScheduled[Activity::TeamOne];
-	}
-	if (m_ScanScheduled[Activity::TeamTwo]) {
-		writer.NewProperty("ScanScheduledTeam2");
-		writer << m_ScanScheduled[Activity::TeamTwo];
-	}
-	if (m_ScanScheduled[Activity::TeamThree]) {
-		writer.NewProperty("ScanScheduledTeam3");
-		writer << m_ScanScheduled[Activity::TeamThree];
-	}
-	if (m_ScanScheduled[Activity::TeamFour]) {
-		writer.NewProperty("ScanScheduledTeam4");
-		writer << m_ScanScheduled[Activity::TeamFour];
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		const std::string teamNum = std::to_string(team + 1);
+		if (m_ScanScheduled[team]) {
+			writer.NewProperty("ScanScheduledTeam" + teamNum);
+			writer << m_ScanScheduled[team];
+		}
 	}
 	for (Area* area: m_AreaList) {
 		// Only write the area if it has any boxes/area at all
@@ -1467,10 +1481,9 @@ void Scene::Destroy(bool notInherited) {
 	for (Area* area: m_AreaList)
 		delete area;
 
-	delete m_apUnseenLayer[Activity::TeamOne];
-	delete m_apUnseenLayer[Activity::TeamTwo];
-	delete m_apUnseenLayer[Activity::TeamThree];
-	delete m_apUnseenLayer[Activity::TeamFour];
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		delete m_apUnseenLayer[team];
+	}
 
 	// if (m_PreviewBitmapOwned)
 	destroy_bitmap(m_pPreviewBitmap);
@@ -1491,38 +1504,45 @@ bool Scene::MigrateToModule(int whichModule) {
 }
 
 void Scene::FillUnseenLayer(Vector pixelSize, int team, bool createNow) {
-	if (team == Activity::NoTeam || !(pixelSize.m_X >= 1.0 && pixelSize.m_Y >= 1.0))
+	if (team < Activity::TeamOne || team >= Activity::MaxTeamCount || !(pixelSize.m_X >= 1.0 && pixelSize.m_Y >= 1.0))
 		return;
 
 	m_UnseenPixelSize[team] = pixelSize;
 
-	// Dynamically create the unseen layer
+	// Dynamically create the unseen layer on demand for this team only. No per-team layer is allocated for the other 15 teams.
 	// Create the bitmap to make the unseen scene layer out of
 	if (createNow) {
 		BITMAP* pUnseenBitmap = create_bitmap_ex(8, GetWidth() / m_UnseenPixelSize[team].m_X, GetHeight() / m_UnseenPixelSize[team].m_Y);
+		if (!pUnseenBitmap) {
+			return;
+		}
 		clear_to_color(pUnseenBitmap, g_BlackColor);
 		// Replace any old unseen layer with the new one that is generated
 		delete m_apUnseenLayer[team];
 		m_apUnseenLayer[team] = new SceneLayer();
 		m_apUnseenLayer[team]->Create(pUnseenBitmap, true, Vector(), WrapsX(), WrapsY(), Vector(1.0, 1.0));
-		// Calculate how many times smaller the unseen map is compared to the entire terrain's dimensions, and set it as the scale factor on the Unseen layer
-		m_apUnseenLayer[team]->SetScaleFactor(Vector((float)GetTerrain()->GetBitmap()->w / (float)m_apUnseenLayer[team]->GetBitmap()->w, (float)GetTerrain()->GetBitmap()->h / (float)m_apUnseenLayer[team]->GetBitmap()->h));
+		if (GetTerrain() && GetTerrain()->GetBitmap() && m_apUnseenLayer[team]->GetBitmap() && m_apUnseenLayer[team]->GetBitmap()->w > 0 && m_apUnseenLayer[team]->GetBitmap()->h > 0) {
+			// Calculate how many times smaller the unseen map is compared to the entire terrain's dimensions, and set it as the scale factor on the Unseen layer
+			m_apUnseenLayer[team]->SetScaleFactor(Vector((float)GetTerrain()->GetBitmap()->w / (float)m_apUnseenLayer[team]->GetBitmap()->w, (float)GetTerrain()->GetBitmap()->h / (float)m_apUnseenLayer[team]->GetBitmap()->h));
+		}
 	}
 }
 
 void Scene::SetUnseenLayer(SceneLayer* pNewLayer, int team) {
-	if (team == Activity::NoTeam || !pNewLayer)
+	if (team < Activity::TeamOne || team >= Activity::MaxTeamCount || !pNewLayer)
 		return;
 
 	// Replace any old unseen layer with the new one that is generated
 	delete m_apUnseenLayer[team];
 	m_apUnseenLayer[team] = pNewLayer;
-	// Calculate how many times smaller the unseen map is compared to the entire terrain's dimensions, and set it as the scale factor on the Unseen layer
-	m_apUnseenLayer[team]->SetScaleFactor(Vector((float)GetTerrain()->GetBitmap()->w / (float)m_apUnseenLayer[team]->GetBitmap()->w, (float)GetTerrain()->GetBitmap()->h / (float)m_apUnseenLayer[team]->GetBitmap()->h));
+	if (GetTerrain() && GetTerrain()->GetBitmap() && m_apUnseenLayer[team]->GetBitmap() && m_apUnseenLayer[team]->GetBitmap()->w > 0 && m_apUnseenLayer[team]->GetBitmap()->h > 0) {
+		// Calculate how many times smaller the unseen map is compared to the entire terrain's dimensions, and set it as the scale factor on the Unseen layer
+		m_apUnseenLayer[team]->SetScaleFactor(Vector((float)GetTerrain()->GetBitmap()->w / (float)m_apUnseenLayer[team]->GetBitmap()->w, (float)GetTerrain()->GetBitmap()->h / (float)m_apUnseenLayer[team]->GetBitmap()->h));
+	}
 }
 
 void Scene::ClearSeenPixels(int team) {
-	if (team != Activity::NoTeam) {
+	if (team >= Activity::TeamOne && team < Activity::MaxTeamCount) {
 		// Clear all the pixels off the map, set them to key color
 		if (m_apUnseenLayer[team]) {
 			for (std::list<Vector>::iterator itr = m_SeenPixels[team].begin(); itr != m_SeenPixels[team].end(); ++itr) {
@@ -1553,7 +1573,7 @@ void Scene::ClearSeenPixels(int team) {
 }
 
 bool Scene::CleanOrphanPixel(int posX, int posY, NeighborDirection checkingFrom, int team) {
-	if (team == Activity::NoTeam || !m_apUnseenLayer[team])
+	if (team < Activity::TeamOne || team >= Activity::MaxTeamCount || !m_apUnseenLayer[team])
 		return false;
 
 	// Do any necessary wrapping
@@ -1883,7 +1903,7 @@ bool Scene::HasArea(const std::string& areaName) {
 	for (Area* area: m_AreaList) {
 		if (area->GetName() == areaName) {
 			return true;
-    }
+		}
 	}
 	return false;
 }

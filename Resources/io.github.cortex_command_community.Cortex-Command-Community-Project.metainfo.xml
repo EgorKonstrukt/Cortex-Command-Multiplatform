@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.cortex_command_community.Cortex-Command-Community-Project</id>
 
-  <name>Cortex Command Community Project</name>
+  <name>Cortex Command Multiplatform</name>
   <summary>2D shooter/RTS with fully destructible terrain</summary>
   <developer id="io.github.cortex_command_community">
     <name>Cortex Command Community</name>

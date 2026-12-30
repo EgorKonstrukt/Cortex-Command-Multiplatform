@@ -13,12 +13,13 @@
 #include "GUILabel.h"
 #include "GUIButton.h"
 #include "GUIListBox.h"
+#include "TouchUI.h"
 
 using namespace RTE;
 
 ModManagerGUI::ModManagerGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool createForPauseMenu) {
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuSubMenuSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
+	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
 	m_GUIControlManager->Load("Base.rte/GUIs/ModManagerGUI.ini");
 
 	int rootBoxMaxWidth = g_WindowMan.FullyCoversAllDisplays() ? g_WindowMan.GetPrimaryWindowDisplayWidth() / g_WindowMan.GetResMultiplier() : g_WindowMan.GetResX();
@@ -54,6 +55,51 @@ ModManagerGUI::ModManagerGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput
 
 	m_ModsListFetched = false;
 	m_ScriptsListFetched = false;
+
+	LayoutTouch();
+}
+
+void ModManagerGUI::LayoutTouch() {
+	GUICollectionBox* rootBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("root"));
+	rootBox->SetPositionAbs(TouchUI::X(0.0F), TouchUI::Y(0.0F), true);
+	rootBox->Resize(TouchUI::S(960.0F), TouchUI::S(600.0F));
+
+	GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxModManager"));
+	box->SetPositionAbs(TouchUI::X(20.0F), TouchUI::Y(12.0F), true);
+	box->Resize(TouchUI::S(920.0F), TouchUI::S(508.0F));
+
+	auto place = [&](GUIControl* control, float x, float y, float w, float h) {
+		if (control) {
+			control->Move(TouchUI::X(x), TouchUI::Y(y));
+			control->Resize(TouchUI::S(w), TouchUI::S(h));
+		}
+	};
+	if (GUILabel* title = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelModManagerTitle"))) {
+		title->SetText("MOD & SCRIPT MANAGER");
+		place(title, 20, 18, 880, 44);
+	}
+	if (GUILabel* modsLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelMods"))) {
+		place(modsLabel, 36, 68, 420, 36);
+	}
+	if (GUILabel* scriptsLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelScripts"))) {
+		place(scriptsLabel, 484, 68, 420, 36);
+	}
+	m_ModsListBox->SetScrollBarThickness(24);
+	place(m_ModsListBox, 36, 106, 420, 252);
+	m_ScriptsListBox->SetScrollBarThickness(24);
+	place(m_ScriptsListBox, 484, 106, 420, 252);
+	place(m_ToggleModButton, 36, 368, 420, 52);
+	place(m_ToggleScriptButton, 484, 368, 420, 52);
+	place(m_ModOrScriptDescriptionLabel, 36, 432, 888, 66);
+	if (m_ModOrScriptDescriptionLabel) {
+		m_ModOrScriptDescriptionLabel->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
+	}
+
+	m_BackToMainButton->Move((g_WindowMan.GetResX() - TouchUI::S(320.0F)) / 2, TouchUI::Y(532.0F));
+	m_BackToMainButton->Resize(TouchUI::S(320.0F), TouchUI::S(50.0F));
+	if (m_BackToMainButton->GetText() == "Back to Pause Menu") {
+		m_BackToMainButton->SetText("Back to Pause Menu");
+	}
 }
 
 void ModManagerGUI::PopulateKnownModsList() {

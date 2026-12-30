@@ -1,0 +1,27 @@
+# F-Droid binary repository configuration for the self-hosted repository
+# published with GitHub Pages (Actions artifact deployment) by
+# .github/workflows/multiplatform-release.yml.
+#
+# Secrets are injected from GitHub Actions repository secrets as environment
+# variables; no secret values belong in this file. The repository signing key
+# is separate from the Android app signing key and is never committed.
+#
+# Each release publishes a fresh single-version repository: there are no
+# archive_url/archive_older settings, and older APKs remain GitHub Release
+# assets.
+#
+# The repository URL below must match the GitHub Pages URL
+# (Settings -> Pages -> Build and deployment -> Source: GitHub Actions).
+repo_url: https://egorkonstrukt.github.io/Cortex-Command-Multiplatform/fdroid/repo
+repo_name: Cortex Command Multiplatform (self-hosted)
+repo_description: >
+  Self-hosted F-Droid repository for Cortex Command Multiplatform. Audio uses
+  vendored open-source miniaudio/stb_vorbis (proprietary FMOD removed in card
+  12); this repository is not official F-Droid and official inclusion still
+  requires an F-Droid source build recipe.
+repo_icon: fdroid-icon.png
+repo_keyalias: fdroidrepo
+keystore: {env: FDROID_REPO_KEYSTORE_PATH}
+keystorepass: {env: FDROID_REPO_KEYSTORE_PASSWORD}
+keypass: {env: FDROID_REPO_KEY_PASSWORD}
+make_current_version_link: false

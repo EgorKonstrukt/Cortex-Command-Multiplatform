@@ -47,7 +47,9 @@ namespace RTE {
 	static constexpr int c_ScenePreviewWidth = 170; //< Width of the scene preview bitmap.
 	static constexpr int c_ScenePreviewHeight = 80; //< Height of the scene preview bitmap.
 
-	static constexpr unsigned short c_MaxScreenCount = 4; //!< Maximum number of player screens.
+	static constexpr unsigned short c_MaxScreenCount = 4; //!< Maximum number of local player screens. Never expanded to 16.
+	static constexpr unsigned short c_MaxLocalPlayerCount = c_MaxScreenCount; //!< Maximum number of local (screen-backed) players in offline UI and input.
+	static constexpr unsigned short c_MaxLocalTeamCount = c_MaxLocalPlayerCount; //!< Maximum number of teams exposed by the offline local UI.
 	static constexpr unsigned short c_PaletteEntriesNumber = 256; //!< Number of indexes in the graphics palette.
 	static constexpr unsigned short c_MOIDLayerBitDepth = 16; //!< Bit depth of MOID layer bitmap.
 	static constexpr unsigned short c_GoldMaterialID = 2; //!< Index of gold material in the material palette.
@@ -174,11 +176,12 @@ namespace RTE {
 	static constexpr unsigned short c_MinimumDistanceForPanning = 50; //!< The minimum distance before which sound panning should not occur. Not relevant for immobile sounds or in splitscreen.
 	*/
 	static constexpr unsigned short c_DefaultAttenuationStartDistance = 100; //!< The default start distance for attenuating sounds. Individual sounds can have different values for this.
-	static constexpr unsigned int c_SoundMaxAudibleDistance = 10000; //!< The maximum distance at which any sound can possibly be heard, after which point it will have 0 volume. Arbitrary default suggested by FMOD.
+	static constexpr unsigned int c_SoundMaxAudibleDistance = 10000; //!< The maximum distance at which any sound can possibly be heard, after which point it will have 0 volume. Arbitrary default chosen to match the previous audio backend.
 #pragma endregion
 
 #pragma region Network Constants
 	static constexpr unsigned short c_MaxClients = 4;
+	static constexpr unsigned short c_MaxNetClients = 16; //!< Logical client/player slot cap for the new network path; legacy c_MaxClients stays untouched for reference code.
 	static constexpr unsigned short c_FramesToRemember = 2;
 	static constexpr unsigned short c_MaxLayersStoredForNetwork = 5;
 	static constexpr unsigned short c_MaxPixelLineBufferSize = 8192;
@@ -268,8 +271,8 @@ namespace RTE {
 	    "Reload Weapon", // INPUT_WEAPON_RELOAD
 	    "Primary Weapon Hotkey", // INPUT_WEAPON_PRIMARY_HOTKEY
 	    "Auxiliary Weapon Hotkey", // INPUT_WEAPON_AUXILIARY_HOTKEY
-		"Primary Actor Hotkey", // INPUT_ACTOR_PRIMARY_HOTKEY
-		"Auxiliary Actor Hotkey", // INPUT_ACTOR_AUXILIARY_HOTKEY
+	    "Primary Actor Hotkey", // INPUT_ACTOR_PRIMARY_HOTKEY
+	    "Auxiliary Actor Hotkey", // INPUT_ACTOR_AUXILIARY_HOTKEY
 	    "Start", // INPUT_START
 	    "Back", // INPUT_BACK
 	    "Analog Aim Up", // INPUT_R_UP
@@ -337,6 +340,18 @@ namespace RTE {
 		PlayerTwo,
 		PlayerThree,
 		PlayerFour,
+		PlayerFive,
+		PlayerSix,
+		PlayerSeven,
+		PlayerEight,
+		PlayerNine,
+		PlayerTen,
+		PlayerEleven,
+		PlayerTwelve,
+		PlayerThirteen,
+		PlayerFourteen,
+		PlayerFifteen,
+		PlayerSixteen,
 		MaxPlayerCount
 	};
 

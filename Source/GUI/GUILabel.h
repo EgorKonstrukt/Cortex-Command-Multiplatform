@@ -149,5 +149,11 @@ namespace RTE {
 		bool m_VerticalOverflowScroll;
 		OverflowScrollState m_OverflowScrollState;
 		Timer m_OverflowScrollTimer;
+
+		// Procedural label entrance animation state (screen drawing only, never baked into button bitmaps).
+		double m_AnimLastSeen{-1.0};
+		double m_AnimAppearStart{0.0};
+		int m_AnimOffsetX{0};
+		bool m_AnimApplyOffset{false};
 	};
 } // namespace RTE

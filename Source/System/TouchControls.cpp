@@ -8,12 +8,15 @@
 #include "MenuMan.h"
 #include "WindowMan.h"
 #include "SettingsMan.h"
-#include "AndroidSettingsUI.h"
 #include "Actor.h"
 #include "AHuman.h"
 #include "ACrab.h"
+#include "ACraft.h"
+#include "ACDropShip.h"
+#include "ACRocket.h"
 #include "HeldDevice.h"
 #include "HDFirearm.h"
+#include "Magazine.h"
 #include "ThrownDevice.h"
 #include "MovableMan.h"
 #include "SceneMan.h"
@@ -22,6 +25,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 using namespace RTE;
 
@@ -29,7 +34,7 @@ namespace {
 	constexpr int kInputStateHeld = 0;
 	constexpr int kInputStatePressed = 1;
 	constexpr int kInputStateReleased = 2;
-	constexpr float kPieDragRadius = 170.0F; // In layout units.
+	constexpr float kPieDragRadius = 140.0F; // In layout units.
 	constexpr float kAutoFireThreshold = 0.30F;
 
 	inline float LengthSq(float x, float y) { return x * x + y * y; }
@@ -45,12 +50,23 @@ TouchControls::TouchControls() {
 void TouchControls::Reset() {
 	ClearControlState();
 	m_Fingers.clear();
+	m_ActiveTouches.clear();
 	m_BlockedFingers.clear();
 	m_PointerFinger = 0;
 	m_PointerFingerActive = false;
 	m_PointerRawDown = false;
 	m_PointerPressPending = false;
 	m_PointerHasPosition = false;
+	m_PieDragging = false;
+	m_PieAimActive = false;
+	m_PieDragVector.Reset();
+	m_Context = ControlContext::None;
+	m_LastActor = nullptr;
+	m_ShowReload = false;
+	m_ShowPickup = false;
+	m_ShowDrop = false;
+	m_ShowSwap = false;
+	m_StatusText.clear();
 	m_Initialized = false;
 	m_HasPreviousMode = false;
 }
@@ -105,12 +121,21 @@ void TouchControls::ComputeLayout(float windowWidth, float windowHeight) {
 	setButton(ButtonId::PrevActor, 0.055F, 0.16F, 40.0F, "PREV");
 	setButton(ButtonId::NextActor, 0.125F, 0.16F, 40.0F, "NEXT");
 
+	// Craft / rocket flight controls. They share the stick home areas, which are unused by those actor types.
+	setButton(ButtonId::CraftUp, 0.87F, 0.70F, 105.0F, "THRUST");
+	setButton(ButtonId::CraftDown, 0.66F, 0.83F, 64.0F, "RETRO");
+	setButton(ButtonId::CraftTurnLeft, 0.12F, 0.74F, 82.0F, "TURN L");
+	setButton(ButtonId::CraftTurnRight, 0.32F, 0.74F, 82.0F, "TURN R");
+
 	// Top-right corner.
-	setButton(ButtonId::Pause, 0.965F, 0.085F, 38.0F, "II");
+	setButton(ButtonId::Pause, 0.965F, 0.085F, 42.0F, "II");
 }
 
 bool TouchControls::FindButtonAt(float x, float y, int& outButton) const {
 	for (int i = 0; i < ButtonCount; ++i) {
+		if (!IsButtonVisible(i)) {
+			continue;
+		}
 		if (i == static_cast<int>(ButtonId::AimFire) && !m_AimFireVisible) {
 			continue;
 		}
@@ -152,6 +177,7 @@ void TouchControls::BlockActiveFingers() {
 	m_PointerDragged = false;
 	m_PointerTapStage = 0;
 	m_PieDragging = false;
+	m_PieAimActive = false;
 	m_PieDragVector.Reset();
 }
 
@@ -164,6 +190,7 @@ void TouchControls::ClearControlState() {
 	m_RightStickActive = false;
 	m_AimFireVisible = false;
 	m_PieDragging = false;
+	m_PieAimActive = false;
 	m_PieDragVector.Reset();
 	m_MoveVector.Reset();
 	m_AimVector.Reset();
@@ -214,6 +241,37 @@ void TouchControls::HandleFingerEvent(const SDL_Event& event) {
 	const SDL_FingerID id = fingerEvent.fingerID;
 	const float x = fingerEvent.x * windowWidth;
 	const float y = fingerEvent.y * windowHeight;
+
+	// Keep the raw active-touch list up to date for multi-touch consumers such as the scenario planet view.
+	if (event.type == SDL_EVENT_FINGER_DOWN) {
+		bool found = false;
+		for (ActiveTouch& touch: m_ActiveTouches) {
+			if (touch.id == id) {
+				touch.x = x;
+				touch.y = y;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			m_ActiveTouches.push_back(ActiveTouch{id, x, y});
+		}
+	} else if (event.type == SDL_EVENT_FINGER_MOTION) {
+		for (ActiveTouch& touch: m_ActiveTouches) {
+			if (touch.id == id) {
+				touch.x = x;
+				touch.y = y;
+				break;
+			}
+		}
+	} else if (event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED) {
+		for (auto it = m_ActiveTouches.begin(); it != m_ActiveTouches.end(); ++it) {
+			if (it->id == id) {
+				m_ActiveTouches.erase(it);
+				break;
+			}
+		}
+	}
 
 	if (IsBlocked(id)) {
 		if (event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED) {
@@ -316,7 +374,7 @@ void TouchControls::HandleGameplayDown(SDL_FingerID id, float x, float y) {
 
 	const bool onMoveSide = m_LayoutLeftHanded ? (x > m_WindowWidth * 0.54F) : (x < m_WindowWidth * 0.46F);
 	const bool onAimSide = m_LayoutLeftHanded ? (x < m_WindowWidth * 0.46F) : (x > m_WindowWidth * 0.54F);
-	if (!m_LeftStickActive && onMoveSide && y > m_WindowHeight * 0.30F) {
+	if (ContextUsesMoveStick() && !m_LeftStickActive && onMoveSide && y > m_WindowHeight * 0.30F) {
 		FingerInfo finger;
 		finger.id = id;
 		finger.x = x;
@@ -328,7 +386,7 @@ void TouchControls::HandleGameplayDown(SDL_FingerID id, float x, float y) {
 		m_Fingers.push_back(finger);
 		return;
 	}
-	if (!m_RightStickActive && onAimSide && y > m_WindowHeight * 0.60F) {
+	if (ContextUsesAimStick() && !m_RightStickActive && onAimSide && y > m_WindowHeight * 0.60F) {
 		FingerInfo finger;
 		finger.id = id;
 		finger.x = x;
@@ -373,7 +431,7 @@ void TouchControls::HandleGameplayUp(SDL_FingerID id) {
 	m_LeftStickActive = false;
 	m_RightStickActive = false;
 	m_PieDragging = false;
-	m_PieDragVector.Reset();
+	// Keep m_PieDragVector so the release tick still selects the slice the player dragged toward.
 	for (const FingerInfo& finger: m_Fingers) {
 		if (finger.role == FingerRole::LeftStick) {
 			m_LeftStickActive = true;
@@ -427,10 +485,7 @@ void TouchControls::UpdateMode() {
 	bool overlayActive = false;
 	bool pointerMode = true;
 	bool relativePointer = false;
-	if (AndroidSettingsUI::Instance().IsOpen()) {
-		// The Android settings UI consumes touches directly while it is open.
-		pointerMode = false;
-	} else if (g_ActivityMan.IsInActivity() && !g_MenuMan.GetIsInMenuScreen()) {
+	if (g_ActivityMan.IsInActivity() && !g_MenuMan.GetIsInMenuScreen()) {
 		const GameActivity* gameActivity = dynamic_cast<const GameActivity*>(g_ActivityMan.GetActivity());
 		if (!gameActivity) {
 			pointerMode = true;
@@ -523,7 +578,181 @@ void TouchControls::Update() {
 	UpdateGameplayElements();
 }
 
+void TouchControls::UpdateContext() {
+	Activity* activity = g_ActivityMan.GetActivity();
+	const Actor* actor = activity ? activity->GetControlledActor(Players::PlayerOne) : nullptr;
+
+	const bool actorChanged = (actor != m_LastActor);
+	m_LastActor = actor;
+
+	m_ShowReload = false;
+	m_ShowPickup = false;
+	m_ShowDrop = false;
+	m_ShowSwap = false;
+	m_StatusText.clear();
+	m_Context = ControlContext::None;
+
+	if (!actor || actor->IsDead() || actor->GetStatus() == Actor::INACTIVE) {
+		if (actorChanged) {
+			m_ProneToggle = false;
+			m_PieDragging = false;
+			m_PieAimActive = false;
+			m_PieDragVector.Reset();
+		}
+		return;
+	}
+
+	auto appendWeaponStatus = [this](const HeldDevice* heldDevice) {
+		if (!heldDevice) {
+			return;
+		}
+		if (const HDFirearm* firearm = dynamic_cast<const HDFirearm*>(heldDevice)) {
+			m_StatusText += " | ";
+			m_StatusText += firearm->GetPresetName();
+			if (const Magazine* magazine = firearm->GetMagazine()) {
+				const int capacity = magazine->GetCapacity();
+				if (capacity > 0) {
+					char ammo[48];
+					std::snprintf(ammo, sizeof(ammo), " %d/%d", std::max(0, magazine->GetRoundCount()), capacity);
+					m_StatusText += ammo;
+				} else {
+					m_StatusText += " INF";
+				}
+			}
+		} else {
+			m_StatusText += " | ";
+			m_StatusText += heldDevice->GetPresetName();
+		}
+	};
+
+	if (const AHuman* human = dynamic_cast<const AHuman*>(actor)) {
+		m_Context = ControlContext::Human;
+		m_StatusText = "SOLDIER";
+
+		const HeldDevice* equipped = human->GetEquippedItem();
+		const HeldDevice* bgEquipped = human->GetEquippedBGItem();
+		appendWeaponStatus(equipped ? equipped : bgEquipped);
+
+		if (const HDFirearm* firearm = dynamic_cast<const HDFirearm*>(equipped)) {
+			m_ShowReload = !firearm->IsFull();
+		}
+		m_ShowPickup = human->GetItemInReach() != nullptr;
+		m_ShowDrop = equipped != nullptr || bgEquipped != nullptr;
+		m_ShowSwap = human->GetInventorySize() > 0;
+	} else if (const ACrab* crab = dynamic_cast<const ACrab*>(actor)) {
+		const bool isTurret = crab->HasObjectInGroup("Turrets");
+		m_Context = isTurret ? ControlContext::Turret : ControlContext::Mech;
+		m_StatusText = isTurret ? "TURRET" : "MECH";
+		m_ShowReload = !crab->FirearmsAreFull();
+		m_ShowPickup = false;
+		m_ShowDrop = false;
+		m_ShowSwap = false;
+		if (const HeldDevice* mounted = dynamic_cast<const HeldDevice*>(crab->GetEquippedItem())) {
+			appendWeaponStatus(mounted);
+		}
+	} else if (dynamic_cast<const ACDropShip*>(actor)) {
+		m_Context = ControlContext::DropShip;
+		m_StatusText = "DROPSHIP";
+	} else if (dynamic_cast<const ACRocket*>(actor)) {
+		m_Context = ControlContext::Rocket;
+		m_StatusText = "ROCKET";
+	} else if (dynamic_cast<const ACraft*>(actor)) {
+		m_Context = ControlContext::Craft;
+		m_StatusText = "CRAFT";
+	}
+
+	if (m_Context != ControlContext::Human) {
+		m_ProneToggle = false;
+	}
+	if (!ContextUsesPie()) {
+		m_PieDragging = false;
+		m_PieAimActive = false;
+		m_PieDragVector.Reset();
+	}
+	if (actorChanged) {
+		m_AimFireVisible = false;
+	}
+}
+
+bool TouchControls::IsButtonVisible(int buttonIndex) const {
+	switch (static_cast<ButtonId>(buttonIndex)) {
+		case ButtonId::Pause:
+		case ButtonId::PrevActor:
+		case ButtonId::NextActor:
+			return true;
+		case ButtonId::Fire:
+			return m_Context != ControlContext::None;
+		case ButtonId::AimFire:
+			return ContextUsesAimStick();
+		case ButtonId::Jump:
+		case ButtonId::Prone:
+			return m_Context == ControlContext::Human;
+		case ButtonId::Reload:
+			return ContextUsesAimStick() && m_ShowReload;
+		case ButtonId::SwapNext:
+		case ButtonId::SwapPrev:
+			return m_Context == ControlContext::Human && m_ShowSwap;
+		case ButtonId::Pickup:
+			return m_Context == ControlContext::Human && m_ShowPickup;
+		case ButtonId::Drop:
+			return m_Context == ControlContext::Human && m_ShowDrop;
+		case ButtonId::Pie:
+			return ContextUsesPie();
+		case ButtonId::CraftTurnLeft:
+		case ButtonId::CraftTurnRight:
+			return m_Context == ControlContext::Rocket || m_Context == ControlContext::Craft;
+		case ButtonId::CraftUp:
+		case ButtonId::CraftDown:
+			return ContextIsCraft();
+		default:
+			return false;
+	}
+}
+
+const char* TouchControls::GetButtonLabel(int buttonIndex) const {
+	switch (static_cast<ButtonId>(buttonIndex)) {
+		case ButtonId::Fire:
+			return ContextIsCraft() ? "HATCH" : "FIRE";
+		case ButtonId::AimFire:
+			return "FIRE";
+		case ButtonId::Jump:
+			return "JUMP";
+		case ButtonId::Prone:
+			return "PRONE";
+		case ButtonId::Reload:
+			return "RELOAD";
+		case ButtonId::SwapNext:
+			return "SWAP+";
+		case ButtonId::SwapPrev:
+			return "SWAP-";
+		case ButtonId::Pickup:
+			return "PICK";
+		case ButtonId::Drop:
+			return "DROP";
+		case ButtonId::PrevActor:
+			return "PREV";
+		case ButtonId::NextActor:
+			return "NEXT";
+		case ButtonId::Pause:
+			return "II";
+		case ButtonId::Pie:
+			return "PIE";
+		case ButtonId::CraftTurnLeft:
+			return "TURN L";
+		case ButtonId::CraftTurnRight:
+			return "TURN R";
+		case ButtonId::CraftUp:
+			return m_Context == ControlContext::Rocket ? "THRUST" : "LIFT";
+		case ButtonId::CraftDown:
+			return m_Context == ControlContext::Rocket ? "RETRO" : "DOWN";
+		default:
+			return "";
+	}
+}
+
 void TouchControls::UpdateGameplayElements() {
+	UpdateContext();
+
 	// Button states with a one-tick press latch so a quick tap between two updates still produces a Pressed edge.
 	for (int i = 0; i < ButtonCount; ++i) {
 		const bool rawHeld = AnyFingerOnButton(i);
@@ -535,9 +764,12 @@ void TouchControls::UpdateGameplayElements() {
 		m_ButtonPrev[i] = m_ButtonCur[i];
 		m_ButtonCur[i] = current;
 	}
+	const int pieButtonIndex = static_cast<int>(ButtonId::Pie);
+	const bool pieReleaseFrame = m_ButtonPrev[pieButtonIndex] && !m_ButtonCur[pieButtonIndex];
+	const bool pieCursorActive = ContextUsesPie() && (m_ButtonCur[pieButtonIndex] || pieReleaseFrame);
 
 	// Toggle / one-shot actions.
-	if (m_ButtonCur[static_cast<int>(ButtonId::Prone)] && !m_ButtonPrev[static_cast<int>(ButtonId::Prone)]) {
+	if (m_Context == ControlContext::Human && m_ButtonCur[static_cast<int>(ButtonId::Prone)] && !m_ButtonPrev[static_cast<int>(ButtonId::Prone)]) {
 		m_ProneToggle = !m_ProneToggle;
 	}
 	if (m_ButtonCur[static_cast<int>(ButtonId::Pause)] && !m_ButtonPrev[static_cast<int>(ButtonId::Pause)]) {
@@ -557,12 +789,23 @@ void TouchControls::UpdateGameplayElements() {
 			TryGetStickVector(finger.originX, finger.originY, finger.x, finger.y, deadZone, rightStick);
 		}
 	}
+	if (!ContextUsesMoveStick()) {
+		move.Reset();
+	}
+	if (!ContextUsesAimStick()) {
+		rightStick.Reset();
+	}
+
 	const float rawRightMagnitude = rightStick.GetMagnitude();
-	m_AimFireVisible = (m_RightStickActive && rawRightMagnitude > 0.05F) || AnyFingerOnButton(static_cast<int>(ButtonId::AimFire));
-	Vector aim = m_PieDragging ? m_PieDragVector : rightStick;
-	if (!m_PieDragging) {
+	m_AimFireVisible = ContextUsesAimStick() && ((m_RightStickActive && rawRightMagnitude > 0.05F) || AnyFingerOnButton(static_cast<int>(ButtonId::AimFire)));
+	m_PieAimActive = pieCursorActive;
+	Vector aim = pieCursorActive ? m_PieDragVector : rightStick;
+	if (!pieCursorActive) {
 		aim *= aimSensitivity;
 		aim.CapMagnitude(1.0F);
+	}
+	if (!ContextUsesAimStick()) {
+		aim.Reset();
 	}
 	m_MoveVector = move;
 	m_AimVector = aim;
@@ -573,35 +816,50 @@ void TouchControls::UpdateGameplayElements() {
 	auto setElement = [&](int element, bool value) {
 		m_ElementCur[element] = value;
 	};
+	auto isButtonHeld = [&](ButtonId button) {
+		return m_ButtonCur[static_cast<int>(button)];
+	};
+
+	const bool human = m_Context == ControlContext::Human;
+	const bool mech = m_Context == ControlContext::Mech;
+	const bool combat = ContextUsesAimStick();
+	const bool craft = ContextIsCraft();
+	const bool usesMove = ContextUsesMoveStick();
 
 	const float moveX = move.GetX();
 	const float moveY = move.GetY();
 
-	setElement(InputElements::INPUT_L_LEFT, moveX < -0.25F);
-	setElement(InputElements::INPUT_L_RIGHT, moveX > 0.25F);
-	setElement(InputElements::INPUT_L_UP, moveY < -0.45F);
-	setElement(InputElements::INPUT_L_DOWN, moveY > 0.45F);
-	setElement(InputElements::INPUT_MOVE_FAST, std::fabs(moveX) > 0.85F);
-	setElement(InputElements::INPUT_JUMP, m_ButtonCur[static_cast<int>(ButtonId::Jump)] || moveY < -0.55F);
-	setElement(InputElements::INPUT_CROUCH, moveY > 0.65F);
-	setElement(InputElements::INPUT_PRONE, m_ProneToggle);
-	setElement(InputElements::INPUT_PIEMENU_ANALOG, m_ButtonCur[static_cast<int>(ButtonId::Pie)]);
+	const bool craftUpHeld = isButtonHeld(ButtonId::CraftUp);
+	const bool craftDownHeld = isButtonHeld(ButtonId::CraftDown);
+	const bool turnLeftHeld = isButtonHeld(ButtonId::CraftTurnLeft);
+	const bool turnRightHeld = isButtonHeld(ButtonId::CraftTurnRight);
+
+	setElement(InputElements::INPUT_L_LEFT, (usesMove && moveX < -0.25F) || (craft && turnLeftHeld));
+	setElement(InputElements::INPUT_L_RIGHT, (usesMove && moveX > 0.25F) || (craft && turnRightHeld));
+	setElement(InputElements::INPUT_L_UP, (usesMove && moveY < -0.45F) || (craft && craftUpHeld));
+	setElement(InputElements::INPUT_L_DOWN, (usesMove && moveY > 0.45F) || (craft && craftDownHeld));
+	setElement(InputElements::INPUT_MOVE_FAST, (human || mech) && std::fabs(moveX) > 0.85F);
+	setElement(InputElements::INPUT_JUMP, human && (isButtonHeld(ButtonId::Jump) || moveY < -0.55F));
+	setElement(InputElements::INPUT_CROUCH, human && moveY > 0.65F);
+	setElement(InputElements::INPUT_PRONE, human && m_ProneToggle);
+	setElement(InputElements::INPUT_PIEMENU_ANALOG, ContextUsesPie() && isButtonHeld(ButtonId::Pie));
 
 	bool autoFire = false;
-	if (g_SettingsMan.TouchAutoFireEnabled() && m_RightStickActive && rawRightMagnitude > kAutoFireThreshold) {
+	if (combat && g_SettingsMan.TouchAutoFireEnabled() && m_RightStickActive && rawRightMagnitude > kAutoFireThreshold) {
 		// Melee weapons swing automatically while aiming; firearms auto-fire only when an enemy is lined up on the crosshair.
 		autoFire = IsMeleeWeaponEquipped() || IsEnemyOnTarget();
 	}
-	const bool aimFire = m_ButtonCur[static_cast<int>(ButtonId::AimFire)];
-	setElement(InputElements::INPUT_FIRE, m_ButtonCur[static_cast<int>(ButtonId::Fire)] || aimFire || autoFire);
+	const bool fireButton = isButtonHeld(ButtonId::Fire);
+	const bool aimFire = combat && isButtonHeld(ButtonId::AimFire);
+	setElement(InputElements::INPUT_FIRE, combat ? (fireButton || aimFire || autoFire) : fireButton);
 
-	setElement(InputElements::INPUT_WEAPON_RELOAD, m_ButtonCur[static_cast<int>(ButtonId::Reload)]);
-	setElement(InputElements::INPUT_WEAPON_CHANGE_NEXT, m_ButtonCur[static_cast<int>(ButtonId::SwapNext)]);
-	setElement(InputElements::INPUT_WEAPON_CHANGE_PREV, m_ButtonCur[static_cast<int>(ButtonId::SwapPrev)]);
-	setElement(InputElements::INPUT_WEAPON_PICKUP, m_ButtonCur[static_cast<int>(ButtonId::Pickup)]);
-	setElement(InputElements::INPUT_WEAPON_DROP, m_ButtonCur[static_cast<int>(ButtonId::Drop)]);
-	setElement(InputElements::INPUT_NEXT, m_ButtonCur[static_cast<int>(ButtonId::NextActor)]);
-	setElement(InputElements::INPUT_PREV, m_ButtonCur[static_cast<int>(ButtonId::PrevActor)]);
+	setElement(InputElements::INPUT_WEAPON_RELOAD, combat && isButtonHeld(ButtonId::Reload));
+	setElement(InputElements::INPUT_WEAPON_CHANGE_NEXT, human && isButtonHeld(ButtonId::SwapNext));
+	setElement(InputElements::INPUT_WEAPON_CHANGE_PREV, human && isButtonHeld(ButtonId::SwapPrev));
+	setElement(InputElements::INPUT_WEAPON_PICKUP, human && isButtonHeld(ButtonId::Pickup));
+	setElement(InputElements::INPUT_WEAPON_DROP, human && isButtonHeld(ButtonId::Drop));
+	setElement(InputElements::INPUT_NEXT, isButtonHeld(ButtonId::NextActor));
+	setElement(InputElements::INPUT_PREV, isButtonHeld(ButtonId::PrevActor));
 }
 
 bool TouchControls::IsMeleeWeaponEquipped() const {
@@ -721,7 +979,7 @@ bool TouchControls::GetElementState(int element, int inputState, bool& outState)
 }
 
 bool TouchControls::GetAnalogMove(Vector& outMove) const {
-	if (m_PointerMode || !m_OverlayActive) {
+	if (m_PointerMode || !m_OverlayActive || !ContextUsesMoveStick()) {
 		return false;
 	}
 	outMove = m_MoveVector;
@@ -729,10 +987,10 @@ bool TouchControls::GetAnalogMove(Vector& outMove) const {
 }
 
 bool TouchControls::GetAnalogAim(Vector& outAim) const {
-	if (m_PointerMode || !m_OverlayActive) {
+	if (m_PointerMode || !m_OverlayActive || !ContextUsesAimStick()) {
 		return false;
 	}
-	if (!m_RightStickActive && !m_PieDragging) {
+	if (!m_RightStickActive && !m_PieAimActive) {
 		return false;
 	}
 	outAim = m_AimVector;
@@ -748,12 +1006,22 @@ void TouchControls::DrawButton(int buttonIndex, float pressedAlpha, bool toggled
 	int b = 220;
 	switch (static_cast<ButtonId>(buttonIndex)) {
 		case ButtonId::Pie: r = 255; g = 165; b = 55; break;
-		case ButtonId::Fire: r = 255; g = 85; b = 85; break;
+		case ButtonId::Fire:
+			if (ContextIsCraft()) {
+				r = 255; g = 150; b = 80;
+			} else {
+				r = 255; g = 85; b = 85;
+			}
+			break;
 		case ButtonId::AimFire: r = 255; g = 120; b = 80; break;
 		case ButtonId::Jump: r = 95; g = 170; b = 255; break;
 		case ButtonId::Prone: r = 175; g = 130; b = 255; break;
 		case ButtonId::Reload: r = 120; g = 225; b = 200; break;
 		case ButtonId::Pause: r = 255; g = 220; b = 110; break;
+		case ButtonId::CraftUp: r = 95; g = 205; b = 255; break;
+		case ButtonId::CraftDown: r = 255; g = 160; b = 95; break;
+		case ButtonId::CraftTurnLeft:
+		case ButtonId::CraftTurnRight: r = 255; g = 210; b = 110; break;
 		default: break;
 	}
 
@@ -778,14 +1046,15 @@ void TouchControls::DrawButton(int buttonIndex, float pressedAlpha, bool toggled
 		drawList->AddCircleFilled(knob, knobRadius, ColorU32(255, 245, 220, fade(235)), 32);
 	}
 
-	if (button.label && button.label[0] != '\0') {
+	const char* label = GetButtonLabel(buttonIndex);
+	if (label && label[0] != '\0') {
 		ImFont* font = ImGui::GetFont();
-		const float fontSize = 25.0F * u;
-		const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, button.label);
+		const float fontSize = (button.radius >= 90.0F ? 29.0F : 24.0F) * u;
+		const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, label);
 		const ImVec2 textPos(button.x - textSize.x * 0.5F, button.y - textSize.y * 0.5F);
 		const ImVec2 shadowOffset(1.5F * u, 1.5F * u);
-		drawList->AddText(font, fontSize, ImVec2(textPos.x + shadowOffset.x, textPos.y + shadowOffset.y), ColorU32(0, 0, 0, fade(230)), button.label);
-		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, pressed ? fade(255) : fade(240)), button.label);
+		drawList->AddText(font, fontSize, ImVec2(textPos.x + shadowOffset.x, textPos.y + shadowOffset.y), ColorU32(0, 0, 0, fade(230)), label);
+		drawList->AddText(font, fontSize, textPos, ColorU32(255, 255, 255, pressed ? fade(255) : fade(240)), label);
 	}
 }
 
@@ -867,16 +1136,48 @@ void TouchControls::Draw() const {
 		}
 	}
 
-	DrawStick(leftBaseX, leftBaseY, m_LeftStickActive, m_MoveVector, 90.0F, 190.0F, 255.0F, "MOVE");
-	DrawStick(rightBaseX, rightBaseY, m_RightStickActive, rightDeflection, 140.0F, 235.0F, 125.0F, "AIM");
+	if (ContextUsesMoveStick()) {
+		const char* moveLabel = (m_Context == ControlContext::DropShip || m_Context == ControlContext::Craft) ? "FLY" : "MOVE";
+		DrawStick(leftBaseX, leftBaseY, m_LeftStickActive, m_MoveVector, 90.0F, 190.0F, 255.0F, moveLabel);
+	}
+	if (ContextUsesAimStick()) {
+		DrawStick(rightBaseX, rightBaseY, m_RightStickActive, rightDeflection, 140.0F, 235.0F, 125.0F, "AIM");
+	}
 
 	for (int i = 0; i < ButtonCount; ++i) {
+		if (!IsButtonVisible(i)) {
+			continue;
+		}
 		if (static_cast<ButtonId>(i) == ButtonId::AimFire && !m_AimFireVisible && !AnyFingerOnButton(i)) {
 			continue;
 		}
 		const bool toggled = (static_cast<ButtonId>(i) == ButtonId::Prone) && m_ProneToggle;
 		DrawButton(i, 0.80F, toggled);
 	}
+
+	DrawStatusPill();
+}
+
+void TouchControls::DrawStatusPill() const {
+	if (m_StatusText.empty() || ImGui::GetCurrentContext() == nullptr) {
+		return;
+	}
+	ImDrawList* drawList = ImGui::GetForegroundDrawList();
+	const float u = m_Unit || 1.0F;
+	const float opacity = g_SettingsMan.GetTouchControlsOpacity();
+	auto fade = [opacity](int alpha) { return static_cast<int>(std::lround(static_cast<float>(alpha) * opacity)); };
+	ImFont* font = ImGui::GetFont();
+	const float fontSize = 23.0F * u;
+	const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, m_StatusText.c_str());
+	const float padX = 18.0F * u;
+	const float padY = 7.0F * u;
+	const float centerX = m_WindowWidth * 0.5F;
+	const float centerY = m_WindowHeight - 34.0F * u;
+	const ImVec2 min(centerX - textSize.x * 0.5F - padX, centerY - textSize.y * 0.5F - padY);
+	const ImVec2 max(centerX + textSize.x * 0.5F + padX, centerY + textSize.y * 0.5F + padY);
+	drawList->AddRectFilled(min, max, ColorU32(10, 15, 25, fade(175)), (max.y - min.y) * 0.5F);
+	drawList->AddRect(min, max, ColorU32(120, 145, 185, fade(150)), (max.y - min.y) * 0.5F, 0, std::max(1.5F, 2.0F * u));
+	drawList->AddText(font, fontSize, ImVec2(centerX - textSize.x * 0.5F, centerY - textSize.y * 0.5F), ColorU32(238, 242, 249, fade(240)), m_StatusText.c_str());
 }
 
 #endif

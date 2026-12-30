@@ -367,6 +367,24 @@ void GUISkin::BuildStandardRect(GUIBitmap* Dest, const std::string& Section, int
 	if (borderSizes) {
 		SetRect(borderSizes, VLeft[2], VTop[3], VRight[2], VBottom[3]);
 	}
+
+	// Unified glass UI: mark flat skin filler pixels with a reserved intermediate alpha byte. The screen compositor blurs
+	// the scene behind those pixels when frosted glass is enabled and renders the original opaque tint when disabled.
+	// Borders, text and icons stay fully opaque.
+	if (buildBG && Dest && Dest->GetColorDepth() == 32 && Width > 0 && Height > 0) {
+		unsigned char glassAlpha = 0;
+		if (Section == "CollectionBox_Panel") {
+			glassAlpha = 166;
+		} else if (Section == "Button_Up" || Section == "Button_Over" || Section == "Button_Down") {
+			glassAlpha = 150;
+		} else if (Section == "Listbox" || Section == "TextBox" || Section == "ComboBox_ButtonUp" || Section == "ComboBox_ButtonDown") {
+			glassAlpha = 158;
+		}
+		if (glassAlpha > 0) {
+			const unsigned long fillerColor = Dest->GetPixel(X + Width / 2, Y + Height / 2) & 0x00FFFFFFUL;
+			Dest->MarkColorAsGlass(fillerColor, glassAlpha);
+		}
+	}
 }
 
 unsigned long GUISkin::ConvertColor(unsigned long color, int targetDepth) {

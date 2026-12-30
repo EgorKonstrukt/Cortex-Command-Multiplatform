@@ -28,8 +28,7 @@ namespace RTE {
 		/// Adds a number or enum value to the hash. Pointers are deliberately not accepted, since they differ from run to run.
 		/// @param value The value to add.
 		template <typename ValueType>
-		    requires std::is_arithmetic_v<ValueType> || std::is_enum_v<ValueType>
-		void Add(ValueType value) { AddBytes(&value, sizeof(value)); }
+		    requires std::is_arithmetic_v<ValueType> || std::is_enum_v<ValueType> void Add(ValueType value) { AddBytes(&value, sizeof(value)); }
 
 		/// Adds a Vector to the hash.
 		/// @param value The Vector to add.
@@ -92,6 +91,13 @@ namespace RTE {
 		/// @param label A description of the point in the simulation update this is done at.
 		static void CheckpointSimState(std::string_view label);
 
+		/// Computes a single reusable hash of the simulation-visible state, for trace checkpoints and network checksums.
+		/// Covers the simulation RNG, master and threaded Lua RNG states, MovableMan state, activity state, funds and player roster,
+		/// and optionally the scene layers the simulation depends on.
+		/// @param includeSceneLayers Whether to include terrain material and active-team unseen layers.
+		/// @return The simulation state hash.
+		static uint64_t ComputeSimStateHash(bool includeSceneLayers);
+
 	private:
 		enum class Mode {
 			Inactive,
@@ -122,9 +128,9 @@ namespace RTE {
 		/// @param checkSceneLayers Whether to include the layers of the Scene.
 		static void CheckpointSimState(std::string_view label, bool checkSceneLayers);
 
-		/// Makes checkpoints out of the layers of the Scene that the simulation depends on.
-		/// @param label A description of the point in the simulation update this is done at.
-		static void CheckpointSceneLayers(std::string_view label);
+		/// Adds the layers of the Scene that the simulation depends on to a StateHasher.
+		/// @param hasher The hasher to add the scene layer state to.
+		static void HashSceneLayers(StateHasher& hasher);
 
 		/// Reports that this run doesn't match the trace being verified against, and quits the program.
 		/// @param expectedCheckpoint The checkpoint from the trace file.

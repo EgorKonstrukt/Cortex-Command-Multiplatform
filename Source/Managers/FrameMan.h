@@ -241,13 +241,16 @@ namespace RTE {
 
 		/// @brief Get the current alpha level for transparent draws.
 		/// @return Integer between 0-255 of alpha value.
-		unsigned char GetCurrentAlpha() {return m_CurrentAlpha;}
+		unsigned char GetCurrentAlpha() { return m_CurrentAlpha; }
 
 		/// Flashes any of the players' screen with the specified color for this frame.
 		/// @param screen Which screen to flash.
 		/// @param color What color to flash it. -1 means no color or flash.
 		/// @param periodMS How long a period to fill the frame with color. If 0, a single-frame flash will happen.
 		void FlashScreen(int screen, int color, float periodMS = 0) {
+			if (screen < 0 || screen >= static_cast<int>(c_MaxScreenCount)) {
+				return;
+			}
 			m_FlashScreenColor[screen] = color;
 			m_FlashTimer[screen].SetRealTimeLimitMS(periodMS);
 			m_FlashTimer[screen].Reset();

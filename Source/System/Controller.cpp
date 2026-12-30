@@ -81,14 +81,14 @@ bool Controller::RelativeCursorMovement(Vector& cursorPos, float moveScale) cons
 		// See if there's other analog input, only if the mouse isn't active (or the cursor will float if mouse is used!)
 	} else if (GetAnalogCursor().GetLargest() > 0.1F && !IsMouseControlled()) {
 		// See how much to accelerate the joystick input based on how long the stick has been pushed around
-		float acceleration = static_cast<float>(0.5 + std::min(m_JoyAccelTimer.GetElapsedRealTimeS(), 0.5) * 6);
+		float acceleration = static_cast<float>(0.5 + std::min(m_JoyAccelTimer.GetElapsedSimTimeS(), 0.5) * 6);
 		cursorPos += GetAnalogCursor() * 10 * moveScale * acceleration;
 		altered = true;
 
 		// Digital movement
 	} else {
 		// See how much to accelerate the keyboard input based on how long any key has been pressed
-		float acceleration = static_cast<float>(0.25 + std::min(m_KeyAccelTimer.GetElapsedRealTimeS(), 0.75) * 6);
+		float acceleration = static_cast<float>(0.25 + std::min(m_KeyAccelTimer.GetElapsedSimTimeS(), 0.75) * 6);
 
 		if (IsState(ControlState::HOLD_LEFT)) {
 			cursorPos.m_X -= 10 * moveScale * acceleration;
@@ -111,21 +111,21 @@ bool Controller::RelativeCursorMovement(Vector& cursorPos, float moveScale) cons
 }
 
 float Controller::GetDigitalAimSpeed() const {
-	return m_Player != Players::NoPlayer ? g_UInputMan.GetControlScheme(m_Player)->GetDigitalAimSpeed() : 1.0F;
+	return m_Player != Players::NoPlayer ? g_UInputMan.GetPlayerDigitalAimSpeed(m_Player) : 1.0F;
 }
 
 bool Controller::IsMouseControlled() const {
-	return m_Player != Players::NoPlayer && g_UInputMan.GetControlScheme(m_Player)->GetDevice() == InputDevice::DEVICE_MOUSE_KEYB;
+	return m_Player != Players::NoPlayer && g_UInputMan.GetPlayerInputDevice(m_Player) == InputDevice::DEVICE_MOUSE_KEYB;
 }
 
 bool Controller::IsKeyboardOnlyControlled() const {
-	return m_Player != Players::NoPlayer && g_UInputMan.GetControlScheme(m_Player)->GetDevice() == InputDevice::DEVICE_KEYB_ONLY;
+	return m_Player != Players::NoPlayer && g_UInputMan.GetPlayerInputDevice(m_Player) == InputDevice::DEVICE_KEYB_ONLY;
 }
 
 bool Controller::IsGamepadControlled() const {
 	bool isGamepadControlled = false;
 	if (m_Player != Players::NoPlayer) {
-		InputDevice inputDevice = g_UInputMan.GetControlScheme(m_Player)->GetDevice();
+		const int inputDevice = g_UInputMan.GetPlayerInputDevice(m_Player);
 		if (inputDevice >= InputDevice::DEVICE_GAMEPAD_1 && inputDevice <= InputDevice::DEVICE_GAMEPAD_4) {
 			isGamepadControlled = true;
 		}
@@ -286,7 +286,7 @@ void Controller::UpdatePlayerPieMenuInput(std::array<bool, ControlState::CONTROL
 		m_ControlStates[ControlState::ACTOR_PREV_PREP] = true;
 		m_ReleaseTimer.Reset();
 		// No actions can be performed while switching actors, and short time thereafter
-	} else if (m_ReleaseTimer.IsPastRealMS(m_ReleaseDelay)) {
+	} else if (m_ReleaseTimer.IsPastSimMS(m_ReleaseDelay)) {
 		m_ControlStates[ControlState::WEAPON_FIRE] = g_UInputMan.ElementHeld(m_Player, InputElements::INPUT_FIRE);
 		m_ControlStates[ControlState::AIM_SHARP] = g_UInputMan.ElementHeld(m_Player, InputElements::INPUT_AIM);
 		m_ControlStates[ControlState::BODY_JUMPSTART] = g_UInputMan.ElementPressed(m_Player, InputElements::INPUT_JUMP);
@@ -364,7 +364,7 @@ void Controller::UpdatePlayerPieMenuInput(std::array<bool, ControlState::CONTROL
 		m_ControlStates[ControlState::WEAPON_AUXILIARY_HOTKEYSTART] = g_UInputMan.ElementPressed(m_Player, InputElements::INPUT_WEAPON_AUXILIARY_HOTKEY);
 		m_ControlStates[ControlState::ACTOR_PRIMARY_HOTKEYSTART] = g_UInputMan.ElementPressed(m_Player, InputElements::INPUT_ACTOR_PRIMARY_HOTKEY);
 		m_ControlStates[ControlState::ACTOR_AUXILIARY_HOTKEYSTART] = g_UInputMan.ElementPressed(m_Player, InputElements::INPUT_ACTOR_AUXILIARY_HOTKEY);
-		
+
 		m_ControlStates[ControlState::WEAPON_PRIMARY_HOTKEY] = g_UInputMan.ElementHeld(m_Player, InputElements::INPUT_WEAPON_PRIMARY_HOTKEY);
 		m_ControlStates[ControlState::WEAPON_AUXILIARY_HOTKEY] = g_UInputMan.ElementHeld(m_Player, InputElements::INPUT_WEAPON_AUXILIARY_HOTKEY);
 		m_ControlStates[ControlState::ACTOR_PRIMARY_HOTKEY] = g_UInputMan.ElementHeld(m_Player, InputElements::INPUT_ACTOR_PRIMARY_HOTKEY);
@@ -408,14 +408,14 @@ void Controller::UpdatePlayerAnalogInput() {
 	bool pieMenuActive = m_ControlStates[ControlState::PIE_MENU_ACTIVE];
 
 	// Only change aim and move if not holding actor switch buttons - don't want to mess up AI's aim
-	if (!m_ControlStates[ControlState::ACTOR_PREV_PREP] && !m_ControlStates[ControlState::ACTOR_NEXT_PREP] && m_ReleaseTimer.IsPastRealMS(m_ReleaseDelay)) {
+	if (!m_ControlStates[ControlState::ACTOR_PREV_PREP] && !m_ControlStates[ControlState::ACTOR_NEXT_PREP] && m_ReleaseTimer.IsPastSimMS(m_ReleaseDelay)) {
 		m_AnalogMove = move;
 	}
 
 	if (!pieMenuActive || m_ControlStates[ControlState::PIE_MENU_ACTIVE_DIGITAL]) {
 		m_AnalogAim = aim;
 	} else {
-		m_AnalogCursor = aim;
+		m_AnalogCursor = g_UInputMan.AnalogCursorValues(m_Player);
 		if (m_AnalogCursorAngleLimits.second) {
 			m_AnalogCursor.SetAbsRadAngle(ClampAngle(m_AnalogCursor.GetAbsRadAngle(), m_AnalogCursorAngleLimits.first.first, m_AnalogCursorAngleLimits.first.second));
 		}
@@ -449,7 +449,7 @@ void Controller::UpdatePlayerAnalogInput() {
 		m_MouseMovement = g_UInputMan.GetMouseMovement(m_Player);
 
 		// Ctrl+wheel is reserved for camera zoom in GameActivity, so don't treat it as weapon switching there.
-		if (!g_UInputMan.FlagCtrlState()) {
+		if (!g_UInputMan.FlagCtrlStateForPlayer(m_Player)) {
 			if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) < 0) {
 				m_ControlStates[ControlState::WEAPON_CHANGE_NEXT] = m_ControlStates[ControlState::SCROLL_DOWN] = true;
 			} else if (g_UInputMan.MouseWheelMovedByPlayer(m_Player) > 0) {
@@ -464,5 +464,10 @@ void Controller::UpdatePlayerAnalogInput() {
 		m_ControlStates[ControlState::PRESS_SECONDARY] = g_UInputMan.MouseButtonPressed(activeSecondary, m_Player);
 		m_ControlStates[ControlState::RELEASE_PRIMARY] = g_UInputMan.MouseButtonReleased(MouseButtons::MOUSE_LEFT, m_Player);
 		m_ControlStates[ControlState::RELEASE_SECONDARY] = g_UInputMan.MouseButtonReleased(activeSecondary, m_Player);
+	}
+
+	// Releasing an analog pie menu input (gamepad trigger or Android touch PIE button) picks the hovered slice.
+	if (g_UInputMan.ElementReleased(m_Player, InputElements::INPUT_PIEMENU_ANALOG)) {
+		m_ControlStates[ControlState::RELEASE_SECONDARY] = true;
 	}
 }

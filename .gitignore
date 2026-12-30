@@ -108,7 +108,7 @@ User[dD]ata/
 /pyro_debug.txt
 /wd_debug.log
 
-# Android prebuilt native libraries (FMOD, LZ4) must stay tracked
+# Android prebuilt native libraries (LZ4) must stay tracked
 !external/lib/android/**/*.so
 !external/lib/android/**/*.a
 !android/gradlew.bat
@@ -117,6 +117,10 @@ User[dD]ata/
 
 # Build scripts are tracked even though their names start with "build"
 !scripts/build-android.ps1
+!scripts/build.ps1
+
+# Unified build/release output directory
+/dist/
 
 # Android Gradle local state
 android/local.properties

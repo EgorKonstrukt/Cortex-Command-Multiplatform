@@ -1,4 +1,4 @@
-project('Cortex-Command-Community-Project', ['cpp','c'], subproject_dir: 'external/sources', default_options:['cpp_std=c++20', 'buildtype=release', 'default_library=static'], version:'7.0.0-dev', meson_version:'>=1.6.0')
+project('Cortex-Command-Community-Project', ['cpp','c'], subproject_dir: 'external/sources', default_options:['cpp_std=c++20', 'buildtype=release', 'default_library=static'], version:'7.1.0-dev', meson_version:'>=1.6.0')
 
 #### Build environment Setup ####
 
@@ -46,9 +46,9 @@ if compiler.get_argument_syntax()== 'gcc' # used for gcc compatible compilers
   ]
 
   if host_machine.system() == 'linux'
-    build_rpath = '$ORIGIN:$ORIGIN/../external/lib/linux/x86_64' # Set RUNPATH so that CCCP can find libfmod.so without needing to set LD_LIBRARY_PATH
+    build_rpath = '' # No bundled runtime libraries are needed; audio uses vendored miniaudio/stb_vorbis.
   elif host_machine.system()=='darwin'
-    build_rpath = '@executable_path/../external/lib/macos' # Add a new R_PATH CCCP can find libfmod.dylib on Darwin TODO: Confirm and validate this.
+    build_rpath = ''
   endif
 
   # Apple's libc++ needs these to expose <execution> (std::execution::par_unseq).
@@ -226,7 +226,7 @@ elif host_machine.system() == 'windows'
   opengl = compiler.find_library('opengl32')
   deps += [zlib_dep, minizip_dep, libpng_dep, opengl]
 elif host_machine.system() == 'android'
-  # System libraries from the NDK sysroot; libpng/minizip/lz4 build from bundled sources, FMOD from external/lib/android.
+  # System libraries from the NDK sysroot; libpng/minizip/lz4 build from bundled sources.
   deps += [
     dependency('threads'),
     compiler.find_library('GLESv3'),
@@ -275,7 +275,7 @@ endif
 sdl3_image_proj = subproject('SDL3_image-3.2.4')
 sdl3_image_dep = sdl3_image_proj.get_variable('sdl3_image_dep')
 
-install_rpath = prefix/get_option('fmod_dir')
+install_rpath = ''
 tracy_proj = subproject('tracy')
 tracy_dep = dependency('tracy')
 allegro_proj = subproject('allegro 4.4.3.1-custom')

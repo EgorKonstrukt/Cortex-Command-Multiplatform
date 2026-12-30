@@ -18,6 +18,7 @@
 #include "GUIListBox.h"
 #include "GUITextBox.h"
 #include "GUIComboBox.h"
+#include "TouchUI.h"
 
 #include <execution>
 
@@ -33,7 +34,7 @@ using namespace RTE;
 
 SaveLoadMenuGUI::SaveLoadMenuGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool createForPauseMenu) {
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuSubMenuSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
+	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
 	m_GUIControlManager->Load("Base.rte/GUIs/SaveLoadMenuGUI.ini");
 
 	int rootBoxMaxWidth = g_WindowMan.FullyCoversAllDisplays() ? g_WindowMan.GetPrimaryWindowDisplayWidth() / g_WindowMan.GetResMultiplier() : g_WindowMan.GetResX();
@@ -60,9 +61,9 @@ SaveLoadMenuGUI::SaveLoadMenuGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiI
 	m_BackToMainButton->SetPositionAbs((rootBox->GetWidth() - m_BackToMainButton->GetWidth()) / 2, m_SaveGameMenuBox->GetYPos() + m_SaveGameMenuBox->GetHeight() + 10);
 
 	m_SaveGamesListBox = dynamic_cast<GUIListBox*>(m_GUIControlManager->GetControl("ListBoxSaveGames"));
-	m_SaveGamesListBox->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontConsoleMonospace.png"));
+	m_SaveGamesListBox->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
 	m_SaveGamesListBox->SetMouseScrolling(true);
-	m_SaveGamesListBox->SetScrollBarThickness(15);
+	m_SaveGamesListBox->SetScrollBarThickness(TouchUI::S(24.0F));
 	m_SaveGamesListBox->SetScrollBarPadding(2);
 	m_SaveGamesListBox->SetHighlightAsIfAlwaysFocused(true);
 
@@ -84,7 +85,62 @@ SaveLoadMenuGUI::SaveLoadMenuGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiI
 	m_WasSaving = false;
 	m_SavingBlinkTimer.SetRealTimeLimitS(1.5f);
 
+	LayoutTouch();
+
 	SwitchToConfirmDialogMode(ConfirmDialogMode::None);
+}
+
+void SaveLoadMenuGUI::LayoutTouch() {
+	GUICollectionBox* rootBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("root"));
+	rootBox->SetPositionAbs(TouchUI::X(0.0F), TouchUI::Y(0.0F), true);
+	rootBox->Resize(TouchUI::S(960.0F), TouchUI::S(600.0F));
+
+	m_SaveGameMenuBox->SetPositionAbs(TouchUI::X(20.0F), TouchUI::Y(12.0F), true);
+	m_SaveGameMenuBox->Resize(TouchUI::S(920.0F), TouchUI::S(496.0F));
+
+	auto place = [&](GUIControl* control, float x, float y, float w, float h) {
+		if (control) {
+			control->Move(TouchUI::X(x), TouchUI::Y(y));
+			control->Resize(TouchUI::S(w), TouchUI::S(h));
+		}
+	};
+	if (GUILabel* title = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelSaveGameMenuTitle"))) {
+		title->SetText("SAVE OR LOAD GAME");
+		place(title, 20, 18, 600, 44);
+	}
+	if (m_OrderByComboBox) {
+		place(m_OrderByComboBox, 660, 18, 240, 44);
+		m_OrderByComboBox->SetDropHeight(TouchUI::S(220.0F));
+	}
+	place(m_SaveGamesListBox, 36, 72, 888, 306);
+	if (GUILabel* saveNameLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("SaveGameNameLabel"))) {
+		place(saveNameLabel, 36, 392, 180, 42);
+	}
+	place(m_SaveGameName, 216, 390, 390, 44);
+	place(m_LoadButton, 618, 390, 140, 44);
+	place(m_CreateButton, 768, 390, 140, 44);
+	place(m_OverwriteButton, 768, 390, 140, 44);
+	place(m_DeleteButton, 768, 442, 140, 44);
+	place(m_DescriptionLabel, 36, 444, 700, 40);
+	if (m_DescriptionLabel) {
+		m_DescriptionLabel->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
+	}
+	m_BackToMainButton->Move((g_WindowMan.GetResX() - TouchUI::S(300.0F)) / 2, TouchUI::Y(522.0F));
+	m_BackToMainButton->Resize(TouchUI::S(300.0F), TouchUI::S(52.0F));
+
+	// Confirmation dialog.
+	const int dialogW = TouchUI::S(520.0F);
+	const int dialogH = TouchUI::S(240.0F);
+	const int dialogX = (g_WindowMan.GetResX() - dialogW) / 2;
+	const int dialogY = (g_WindowMan.GetResY() - dialogH) / 2;
+	m_ConfirmationBox->SetPositionAbs(dialogX, dialogY, true);
+	m_ConfirmationBox->Resize(dialogW, dialogH);
+	m_ConfirmationLabel->Move(dialogX + TouchUI::S(24.0F), dialogY + TouchUI::S(24.0F));
+	m_ConfirmationLabel->Resize(TouchUI::S(472.0F), TouchUI::S(110.0F));
+	m_ConfirmationButton->Move(dialogX + TouchUI::S(24.0F), dialogY + TouchUI::S(156.0F));
+	m_ConfirmationButton->Resize(TouchUI::S(220.0F), TouchUI::S(56.0F));
+	m_CancelButton->Move(dialogX + TouchUI::S(276.0F), dialogY + TouchUI::S(156.0F));
+	m_CancelButton->Resize(TouchUI::S(220.0F), TouchUI::S(56.0F));
 }
 
 void SaveLoadMenuGUI::PopulateSaveGamesList() {

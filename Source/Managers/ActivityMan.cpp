@@ -12,6 +12,7 @@
 #include "PostProcessMan.h"
 #include "MetaMan.h"
 #include "ThreadMan.h"
+#include "SimConfig.h"
 
 #include "GAScripted.h"
 #include "SLTerrain.h"
@@ -216,7 +217,7 @@ bool ActivityMan::SaveCurrentGame(const std::string& fileName) {
 
 			              SDL_Palette* palette = ContentFile::DefaultPaletteToSDL();
 			              SDL_SetSurfacePalette(image, palette);
-						  SDL_SetSurfaceColorKey(image, false, 0);
+			              SDL_SetSurfaceColorKey(image, false, 0);
 
 			              bool result = IMG_SavePNG_IO(image, stream, false);
 			              SDL_FlushIO(stream);
@@ -229,14 +230,14 @@ bool ActivityMan::SaveCurrentGame(const std::string& fileName) {
 				              return;
 			              }
 
-						  size_t i = &layerInfo - &(*sceneLayerInfos->begin());
+			              size_t i = &layerInfo - &(*sceneLayerInfos->begin());
 			              pngStreams[i] = stream;
 		              });
 
 		// Actually save to the zip (this bit isn't thread-safe)
 		for (int i = 0; i < pngStreams.size(); ++i) {
 			SDL_IOStream* stream = pngStreams[i];
-			
+
 			// Actually get the memory
 			void* buffer = SDL_GetPointerProperty(SDL_GetIOProperties(stream), SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER, nullptr);
 			size_t size = static_cast<size_t>(SDL_GetIOSize(stream));
@@ -492,6 +493,9 @@ int ActivityMan::StartActivity(Activity* activity) {
 	m_StartActivity.reset(activity);
 	m_Activity.reset(dynamic_cast<Activity*>(m_StartActivity->Clone()));
 
+	// Snapshot local settings in normal mode, or verify and apply a frozen/deterministic SimConfig before Activity::Start().
+	SimConfig::CaptureAndApplyAtActivityStart();
+
 	g_MusicMan.ResetMusicState();
 
 	m_Activity->SetupPlayers();
@@ -575,9 +579,10 @@ void ActivityMan::ResumeActivity() {
 		m_InActivity = true;
 		m_ActivityNeedsResume = false;
 
+		// Only local human players with a local screen (max 4) are attached to UInputMan's multimouse check.
 		std::vector<int> humanPlayers;
-		for (int player = 0; player < MaxPlayerCount; player++) {
-			if (m_Activity->PlayerHuman(player)) {
+		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			if (m_Activity->PlayerHuman(player) && !m_Activity->IsPlayerRemote(player) && m_Activity->ScreenOfPlayer(player) >= 0) {
 				humanPlayers.push_back(player);
 			}
 		}

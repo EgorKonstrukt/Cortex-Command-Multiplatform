@@ -25,6 +25,7 @@
 #include "Loadout.h"
 #include "SLTerrain.h"
 #include "PieMenu.h"
+#include "PlayerColorTable.h"
 
 #include "GUI.h"
 #include "GUIFont.h"
@@ -98,9 +99,12 @@ void GameActivity::Clear() {
 		m_Deliveries[team].clear();
 		m_TeamTech[team] = "";
 		m_TeamTechSwitchEnabled[team] = true;
+		m_TeamIsCPU[team] = false;
 		m_LandingZoneArea[team].Reset();
-		m_aLZCursor[team].clear();
-		m_aObjCursor[team].clear();
+	}
+	for (int marker = 0; marker < 4; ++marker) {
+		m_aLZCursor[marker].clear();
+		m_aObjCursor[marker].clear();
 	}
 
 	m_Objectives.clear();
@@ -119,16 +123,7 @@ int GameActivity::Create() {
 
 	//    m_Description = "Define and edit Areas on this Scene.";
 
-	// Load banners
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		m_pBannerRed[player] = new GUIBanner();
-		m_pBannerYellow[player] = new GUIBanner();
-	}
-
-	for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; ++team) {
-		m_TeamIsCPU[team] = false;
-	}
-
+	// Per-screen banners/GUIs are allocated in Start() only for active local humans with a screen (max 4).
 	return 0;
 }
 
@@ -145,13 +140,13 @@ int GameActivity::Create(const GameActivity& reference) {
 		m_pLastMarkedActor[player] = reference.m_pLastMarkedActor[player];
 		m_LandingZone[player] = reference.m_LandingZone[player];
 		m_AIReturnCraft[player] = reference.m_AIReturnCraft[player];
-		m_InventoryMenuGUI[player] = new InventoryMenuGUI;
-		m_pBuyGUI[player] = new BuyMenuGUI;
-		m_pEditorGUI[player] = new SceneEditorGUI;
+		m_InventoryMenuGUI[player] = nullptr;
+		m_pBuyGUI[player] = nullptr;
+		m_pEditorGUI[player] = nullptr;
 		m_LuaLockActor[player] = reference.m_LuaLockActor[player];
 		m_LuaLockActorMode[player] = reference.m_LuaLockActorMode[player];
-		m_pBannerRed[player] = new GUIBanner();
-		m_pBannerYellow[player] = new GUIBanner();
+		m_pBannerRed[player] = nullptr;
+		m_pBannerYellow[player] = nullptr;
 		m_ReadyToStart[player] = reference.m_ReadyToStart[player];
 		m_BrainLZWidth[player] = reference.m_BrainLZWidth[player];
 
@@ -215,23 +210,22 @@ int GameActivity::ReadProperty(const std::string_view& propName, Reader& reader)
 	MatchProperty("GoldSwitchEnabled", { reader >> m_GoldSwitchEnabled; });
 	MatchProperty("RequireClearPathToOrbitSwitchEnabled", { reader >> m_RequireClearPathToOrbitSwitchEnabled; });
 	MatchProperty("BuyMenuEnabled", { reader >> m_BuyMenuEnabled; });
-	MatchForwards("Team1Tech")
-	    MatchForwards("Team2Tech")
-	        MatchForwards("Team3Tech")
+	MatchForwards("Team1Tech") MatchForwards("Team2Tech") MatchForwards("Team3Tech") MatchForwards("Team4Tech") MatchForwards("Team5Tech") MatchForwards("Team6Tech") MatchForwards("Team7Tech") MatchForwards("Team8Tech")
+	    MatchForwards("Team9Tech") MatchForwards("Team10Tech") MatchForwards("Team11Tech") MatchForwards("Team12Tech") MatchForwards("Team13Tech") MatchForwards("Team14Tech") MatchForwards("Team15Tech")
+	        MatchProperty(
+	            "Team16Tech",
+	            for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
+		            if (propName == "Team" + std::to_string(team + 1) + "Tech") {
+			            std::string techName;
+			            reader >> techName;
+			            m_TeamTech[team] = techName;
+		            }
+	            });
+	MatchForwards("Team1TechSwitchEnabled") MatchForwards("Team2TechSwitchEnabled") MatchForwards("Team3TechSwitchEnabled") MatchForwards("Team4TechSwitchEnabled") MatchForwards("Team5TechSwitchEnabled") MatchForwards("Team6TechSwitchEnabled") MatchForwards("Team7TechSwitchEnabled")
+	    MatchForwards("Team8TechSwitchEnabled") MatchForwards("Team9TechSwitchEnabled") MatchForwards("Team10TechSwitchEnabled") MatchForwards("Team11TechSwitchEnabled") MatchForwards("Team12TechSwitchEnabled") MatchForwards("Team13TechSwitchEnabled") MatchForwards("Team14TechSwitchEnabled")
+	        MatchForwards("Team15TechSwitchEnabled")
 	            MatchProperty(
-	                "Team4Tech",
-	                for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
-		                if (propName == "Team" + std::to_string(team + 1) + "Tech") {
-			                std::string techName;
-			                reader >> techName;
-			                m_TeamTech[team] = techName;
-		                }
-	                });
-	MatchForwards("Team1TechSwitchEnabled")
-	    MatchForwards("Team2TechSwitchEnabled")
-	        MatchForwards("Team3TechSwitchEnabled")
-	            MatchProperty(
-	                "Team4TechSwitchEnabled",
+	                "Team16TechSwitchEnabled",
 	                for (int team = Teams::TeamOne; team < Teams::MaxTeamCount; team++) {
 		                if (propName == "Team" + std::to_string(team + 1) + "TechSwitchEnabled") {
 			                bool switchEnabled;
@@ -325,14 +319,14 @@ void GameActivity::SetCPUTeam(int team) {
 
 bool GameActivity::IsBuyGUIVisible(int which) const {
 	if (which == -1) {
-		for (short player = Players::PlayerOne; player < this->GetPlayerCount(); player++) {
-			if (this->GetBuyGUI(player)->IsVisible()) {
+		for (short player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+			if (m_pBuyGUI[player] && m_pBuyGUI[player]->IsVisible()) {
 				return true;
 			}
 		}
 		return false;
 	}
-	return this->GetBuyGUI(which)->IsVisible();
+	return which >= Players::PlayerOne && which < Players::MaxPlayerCount && m_pBuyGUI[which] && m_pBuyGUI[which]->IsVisible();
 }
 
 GameActivity::TouchCursorMode GameActivity::GetTouchCursorMode(int player) const {
@@ -366,13 +360,15 @@ bool GameActivity::LockControlledActor(Players player, bool lock, Controller::In
 
 bool GameActivity::SwitchToActor(Actor* pActor, int player, int team) {
 	// Computer players don't focus on any Actor
-	if (!m_IsHuman[player])
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount || !m_IsHuman[player])
 		return false;
 
 	if (pActor && pActor->GetPieMenu()) {
 		pActor->GetPieMenu()->DoDisableAnimation();
 	}
-	m_InventoryMenuGUI[player]->SetEnabled(false);
+	if (m_InventoryMenuGUI[player]) {
+		m_InventoryMenuGUI[player]->SetEnabled(false);
+	}
 
 	// Disable the AI command mode since it's connected to the current actor
 	if (m_ViewState[player] == ViewState::AISentryPoint || m_ViewState[player] == ViewState::AIPatrolPoints || m_ViewState[player] == ViewState::AIGoldDigPoint || m_ViewState[player] == ViewState::AIGoToPoint || m_ViewState[player] == ViewState::UnitSelectCircle)
@@ -382,7 +378,11 @@ bool GameActivity::SwitchToActor(Actor* pActor, int player, int team) {
 }
 
 void GameActivity::SwitchToNextActor(int player, int team, Actor* pSkip) {
-	m_InventoryMenuGUI[player]->SetEnabled(false);
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount)
+		return;
+	if (m_InventoryMenuGUI[player]) {
+		m_InventoryMenuGUI[player]->SetEnabled(false);
+	}
 
 	// Disable the AI command mode since it's connected to the current actor
 	if (m_ViewState[player] == ViewState::AISentryPoint || m_ViewState[player] == ViewState::AIPatrolPoints || m_ViewState[player] == ViewState::AIGoldDigPoint || m_ViewState[player] == ViewState::AIGoToPoint || m_ViewState[player] == ViewState::UnitSelectCircle)
@@ -396,7 +396,11 @@ void GameActivity::SwitchToNextActor(int player, int team, Actor* pSkip) {
 }
 
 void GameActivity::SwitchToPrevActor(int player, int team, Actor* pSkip) {
-	m_InventoryMenuGUI[player]->SetEnabled(false);
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount)
+		return;
+	if (m_InventoryMenuGUI[player]) {
+		m_InventoryMenuGUI[player]->SetEnabled(false);
+	}
 
 	// Disable the AI command mode since it's connected to the current actor
 	if (m_ViewState[player] == ViewState::AISentryPoint || m_ViewState[player] == ViewState::AIPatrolPoints || m_ViewState[player] == ViewState::AIGoldDigPoint || m_ViewState[player] == ViewState::AIGoToPoint || m_ViewState[player] == ViewState::UnitSelectCircle)
@@ -507,8 +511,11 @@ int GameActivity::SetOverridePurchaseList(const std::string& loadoutName, int pl
 }
 
 bool GameActivity::CreateDelivery(int player, int mode, Vector& waypoint, Actor* pTargetMO) {
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
+		return false;
+	}
 	int team = m_Team[player];
-	if (team == Teams::NoTeam)
+	if (team < Teams::TeamOne || team >= Teams::MaxTeamCount)
 		return false;
 
 	// Prepare the Craft, stuff everything into it and add it to the queue
@@ -530,6 +537,9 @@ bool GameActivity::CreateDelivery(int player, int mode, Vector& waypoint, Actor*
 	}
 	// Otherwise, use what's set in the buy GUI as usual
 	else {
+		if (!m_pBuyGUI[player]) {
+			return false;
+		}
 		m_pBuyGUI[player]->GetOrderList(purchaseList);
 		pDeliveryCraft = dynamic_cast<ACraft*>(m_pBuyGUI[player]->GetDeliveryCraftPreset()->Clone());
 		// If we don't have any loadout presets in the menu, save the current config for later
@@ -551,15 +561,16 @@ bool GameActivity::CreateDelivery(int player, int mode, Vector& waypoint, Actor*
 		// Start with counting the craft
 		float totalCost = 0;
 
-		if (m_pBuyGUI[player]->GetOnlyShowOwnedItems()) {
-			if (!m_pBuyGUI[player]->CommitPurchase(pDeliveryCraft->GetModuleAndPresetName())) {
-				if (m_pBuyGUI[player]->IsAlwaysAllowedItem(pDeliveryCraft->GetModuleAndPresetName()))
+		BuyMenuGUI* buyGUI = m_pBuyGUI[player];
+		if (buyGUI && buyGUI->GetOnlyShowOwnedItems()) {
+			if (!buyGUI->CommitPurchase(pDeliveryCraft->GetModuleAndPresetName())) {
+				if (buyGUI->IsAlwaysAllowedItem(pDeliveryCraft->GetModuleAndPresetName()))
 					totalCost = pDeliveryCraft->GetGoldValue(nativeModule, foreignCostMult, nativeCostMult);
 				else
 					return false;
 			}
 		} else {
-			if (!m_pBuyGUI[player]->CommitPurchase(pDeliveryCraft->GetModuleAndPresetName()))
+			if (!buyGUI || !buyGUI->CommitPurchase(pDeliveryCraft->GetModuleAndPresetName()))
 				totalCost = pDeliveryCraft->GetGoldValue(nativeModule, foreignCostMult, nativeCostMult);
 		}
 
@@ -572,15 +583,15 @@ bool GameActivity::CreateDelivery(int player, int mode, Vector& waypoint, Actor*
 			bool purchaseItem = true;
 
 			// Add to the total cost tally
-			if (m_pBuyGUI[player]->GetOnlyShowOwnedItems()) {
-				if (!m_pBuyGUI[player]->CommitPurchase((*itr)->GetModuleAndPresetName())) {
-					if (m_pBuyGUI[player]->IsAlwaysAllowedItem((*itr)->GetModuleAndPresetName()))
+			if (buyGUI && buyGUI->GetOnlyShowOwnedItems()) {
+				if (!buyGUI->CommitPurchase((*itr)->GetModuleAndPresetName())) {
+					if (buyGUI->IsAlwaysAllowedItem((*itr)->GetModuleAndPresetName()))
 						totalCost += (*itr)->GetGoldValue(nativeModule, foreignCostMult, nativeCostMult);
 					else
 						purchaseItem = false;
 				}
 			} else {
-				if (!m_pBuyGUI[player]->CommitPurchase((*itr)->GetModuleAndPresetName()))
+				if (!buyGUI || !buyGUI->CommitPurchase((*itr)->GetModuleAndPresetName()))
 					totalCost += (*itr)->GetGoldValue(nativeModule, foreignCostMult, nativeCostMult);
 			}
 
@@ -651,8 +662,8 @@ bool GameActivity::CreateDelivery(int player, int mode, Vector& waypoint, Actor*
 		// Deduct cost from team's funds
 		m_TeamFunds[team] -= totalCost;
 
-		// Go 'ding!', but only if player is human, or it may be confusing
-		if (PlayerHuman(player))
+		// Go 'ding!', but only if player is a local human, or it may be confusing
+		if (IsPlayerLocalHuman(player))
 			g_GUISound.ConfirmSound()->Play(player);
 
 		// Clear out the override purchase list, whether anything was in there or not, it should not override twice.
@@ -684,8 +695,15 @@ void GameActivity::SetupPlayers() {
 }
 
 int GameActivity::Start() {
-	// Set the split screen config before the Scene (and it SceneLayers, specifially) are loaded
-	uint8_t humanCount = GetHumanCount();
+	// Set the split screen config before the Scene (and it SceneLayers, specifially) are loaded.
+	// Only active local humans own a split-screen view; remote humans never allocate screens or GUIs.
+	int localHumanCount = 0;
+	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+		if (IsPlayerLocalHuman(player)) {
+			localHumanCount++;
+		}
+	}
+	const uint8_t humanCount = static_cast<uint8_t>(std::min(localHumanCount, static_cast<int>(c_MaxScreenCount)));
 	// Depending on the resolution aspect ratio, split first horizontally (if wide screen)
 	if (((float)g_WindowMan.GetResX() / (float)g_WindowMan.GetResY()) >= 1.6)
 		g_FrameMan.ResetSplitScreens(humanCount > 1, humanCount > 2);
@@ -736,106 +754,112 @@ int GameActivity::Start() {
 		if (!(m_IsActive[player] && m_IsHuman[player]))
 			continue;
 
-		// Set the team associations with each screen displayed
-		g_CameraMan.SetScreenTeam(m_Team[player], ScreenOfPlayer(player));
-		// And occlusion
-		g_CameraMan.SetScreenOcclusion(Vector(), ScreenOfPlayer(player));
+		const int playerScreen = ScreenOfPlayer(player);
+		const bool hasLocalScreen = IsPlayerLocalHuman(player) && playerScreen >= 0 && playerScreen < static_cast<int>(c_MaxScreenCount);
 
-		// Allocate and (re)create the Inventory Menu GUIs
-		if (m_InventoryMenuGUI[player]) {
-			m_InventoryMenuGUI[player]->Destroy();
-		} else {
-			m_InventoryMenuGUI[player] = new InventoryMenuGUI;
-		}
-		m_InventoryMenuGUI[player]->Create(&m_PlayerController[player]);
-
-		// Allocate and (re)create the Editor GUIs
-		if (m_pEditorGUI[player])
-			m_pEditorGUI[player]->Destroy();
-		else
-			m_pEditorGUI[player] = new SceneEditorGUI;
-		m_pEditorGUI[player]->Create(&m_PlayerController[player]);
 		m_ReadyToStart[player] = false;
 
-		// Allocate and (re)create the Buy GUIs
-		if (m_pBuyGUI[player])
-			m_pBuyGUI[player]->Destroy();
-		else
-			m_pBuyGUI[player] = new BuyMenuGUI;
-		m_pBuyGUI[player]->Create(&m_PlayerController[player]);
+		if (hasLocalScreen) {
+			// Set the team associations with each screen displayed
+			g_CameraMan.SetScreenTeam(m_Team[player], playerScreen);
+			// And occlusion
+			g_CameraMan.SetScreenOcclusion(Vector(), playerScreen);
 
-		// Load correct loadouts into buy menu if we're starting a non meta-game activity
-		if (m_pBuyGUI[player]->GetMetaPlayer() == Players::NoPlayer) {
-			int techModuleID = g_PresetMan.GetModuleID(GetTeamTech(GetTeamOfPlayer(player)));
+			// Allocate and (re)create the Inventory Menu GUIs
+			if (m_InventoryMenuGUI[player]) {
+				m_InventoryMenuGUI[player]->Destroy();
+			} else {
+				m_InventoryMenuGUI[player] = new InventoryMenuGUI;
+			}
+			m_InventoryMenuGUI[player]->Create(&m_PlayerController[player]);
 
-			m_pBuyGUI[player]->SetNativeTechModule(techModuleID);
-			m_pBuyGUI[player]->SetForeignCostMultiplier(1.0);
-			m_pBuyGUI[player]->LoadAllLoadoutsFromFile();
+			// Allocate and (re)create the Editor GUIs
+			if (m_pEditorGUI[player])
+				m_pEditorGUI[player]->Destroy();
+			else
+				m_pEditorGUI[player] = new SceneEditorGUI;
+			m_pEditorGUI[player]->Create(&m_PlayerController[player]);
 
-			// Change Editor GUI native tech module so it could load and show correct deployment prices
-			m_pEditorGUI[player]->SetNativeTechModule(techModuleID);
-		}
+			// Allocate and (re)create the Buy GUIs
+			if (m_pBuyGUI[player])
+				m_pBuyGUI[player]->Destroy();
+			else
+				m_pBuyGUI[player] = new BuyMenuGUI;
+			m_pBuyGUI[player]->Create(&m_PlayerController[player]);
 
-		////////////////////////////////////
-		// GUI split screen setup
-		// If there are split screens, set up the GUIs to draw and their mouses to point correctly
-		if (g_FrameMan.GetScreenCount() > 1) {
-			// Screen 1 Always upper left corner
-			if (ScreenOfPlayer(player) == 0) {
-				m_pEditorGUI[player]->SetPosOnScreen(0, 0);
-				m_pBuyGUI[player]->SetPosOnScreen(0, 0);
-			} else if (ScreenOfPlayer(player) == 1) {
-				// If both splits, or just Vsplit, then in upper right quadrant
-				if ((g_FrameMan.GetVSplit() && !g_FrameMan.GetHSplit()) || (g_FrameMan.GetVSplit() && g_FrameMan.GetVSplit())) {
-					m_pEditorGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, 0);
-					m_pBuyGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, 0);
+			// Load correct loadouts into buy menu if we're starting a non meta-game activity
+			if (m_pBuyGUI[player]->GetMetaPlayer() == Players::NoPlayer) {
+				int techModuleID = g_PresetMan.GetModuleID(GetTeamTech(GetTeamOfPlayer(player)));
+
+				m_pBuyGUI[player]->SetNativeTechModule(techModuleID);
+				m_pBuyGUI[player]->SetForeignCostMultiplier(1.0);
+				m_pBuyGUI[player]->LoadAllLoadoutsFromFile();
+
+				// Change Editor GUI native tech module so it could load and show correct deployment prices
+				m_pEditorGUI[player]->SetNativeTechModule(techModuleID);
+			}
+
+			////////////////////////////////////
+			// GUI split screen setup
+			// If there are split screens, set up the GUIs to draw and their mouses to point correctly
+			if (g_FrameMan.GetScreenCount() > 1) {
+				// Screen 1 Always upper left corner
+				if (playerScreen == 0) {
+					m_pEditorGUI[player]->SetPosOnScreen(0, 0);
+					m_pBuyGUI[player]->SetPosOnScreen(0, 0);
+				} else if (playerScreen == 1) {
+					// If both splits, or just Vsplit, then in upper right quadrant
+					if ((g_FrameMan.GetVSplit() && !g_FrameMan.GetHSplit()) || (g_FrameMan.GetVSplit() && g_FrameMan.GetVSplit())) {
+						m_pEditorGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, 0);
+						m_pBuyGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, 0);
+					}
+					// If only hsplit, then lower left quadrant
+					else {
+						m_pEditorGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
+						m_pBuyGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
+					}
 				}
-				// If only hsplit, then lower left quadrant
-				else {
+				// Screen 3 is lower left quadrant
+				else if (playerScreen == 2) {
 					m_pEditorGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
 					m_pBuyGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
 				}
+				// Screen 4 is lower right quadrant
+				else if (playerScreen == 3) {
+					m_pEditorGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, g_WindowMan.GetResY() / 2);
+					m_pBuyGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, g_WindowMan.GetResY() / 2);
+				}
 			}
-			// Screen 3 is lower left quadrant
-			else if (ScreenOfPlayer(player) == 2) {
-				m_pEditorGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
-				m_pBuyGUI[player]->SetPosOnScreen(0, g_WindowMan.GetResY() / 2);
+
+			// Allocate and (re)create the banners
+			if (m_pBannerRed[player])
+				m_pBannerRed[player]->Destroy();
+			else
+				m_pBannerRed[player] = new GUIBanner;
+			m_pBannerRed[player]->Create("Base.rte/GUIs/Fonts/BannerFontRedReg.png", "Base.rte/GUIs/Fonts/BannerFontRedBlur.png", 8);
+
+			// Allocate and (re)create the banners
+			if (m_pBannerYellow[player])
+				m_pBannerYellow[player]->Destroy();
+			else
+				m_pBannerYellow[player] = new GUIBanner;
+			m_pBannerYellow[player]->Create("Base.rte/GUIs/Fonts/BannerFontYellowReg.png", "Base.rte/GUIs/Fonts/BannerFontYellowBlur.png", 8);
+
+			// Resetting the banner repeat counter
+			m_BannerRepeats[player] = 0;
+
+			// Draw GO! game start notification, if it's a new game
+			if (m_ActivityState == ActivityState::NotStarted) {
+				m_pBannerYellow[player]->ShowText("GO!", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen), g_FrameMan.GetPlayerFrameBufferHeight(playerScreen)), 0.5, 1500, 500);
+				g_FrameMan.SetScreenText((player % 2 == 0) ? "Mine Gold and buy more firepower with the funds..." : "...then smash the competing brain to claim victory!", playerScreen, 0);
 			}
-			// Screen 4 is lower right quadrant
-			else if (ScreenOfPlayer(player) == 3) {
-				m_pEditorGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, g_WindowMan.GetResY() / 2);
-				m_pBuyGUI[player]->SetPosOnScreen(g_WindowMan.GetResX() / 2, g_WindowMan.GetResY() / 2);
-			}
-		}
-
-		// Allocate and (re)create the banners
-		if (m_pBannerRed[player])
-			m_pBannerRed[player]->Destroy();
-		else
-			m_pBannerRed[player] = new GUIBanner;
-		m_pBannerRed[player]->Create("Base.rte/GUIs/Fonts/BannerFontRedReg.png", "Base.rte/GUIs/Fonts/BannerFontRedBlur.png", 8);
-
-		// Allocate and (re)create the banners
-		if (m_pBannerYellow[player])
-			m_pBannerYellow[player]->Destroy();
-		else
-			m_pBannerYellow[player] = new GUIBanner;
-		m_pBannerYellow[player]->Create("Base.rte/GUIs/Fonts/BannerFontYellowReg.png", "Base.rte/GUIs/Fonts/BannerFontYellowBlur.png", 8);
-
-		// Resetting the banner repeat counter
-		m_BannerRepeats[player] = 0;
-
-		// Draw GO! game start notification, if it's a new game
-		if (m_ActivityState == ActivityState::NotStarted) {
-			m_pBannerYellow[player]->ShowText("GO!", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(player), g_FrameMan.GetPlayerFrameBufferHeight(player)), 0.5, 1500, 500);
-			g_FrameMan.SetScreenText((player % 2 == 0) ? "Mine Gold and buy more firepower with the funds..." : "...then smash the competing brain to claim victory!", ScreenOfPlayer(player), 0);
 		}
 
 		m_ActorCursor[player].Reset();
 		m_LandingZone[player].Reset();
 
 		// Set the initial landing zones to be above the respective brains, but not for the observer player in a three player game
-		if (m_Brain[player] && !(m_PlayerCount == 3 && ScreenOfPlayer(player) == 3)) {
+		if (m_Brain[player] && !(m_PlayerCount == 3 && playerScreen == 3)) {
 			// Also set the brain to be the selected actor at start
 			SwitchToActor(m_Brain[player], player, m_Team[player]);
 			m_ActorCursor[player] = m_Brain[player]->GetPos();
@@ -892,7 +916,12 @@ void GameActivity::End() {
 		if (!(m_IsActive[player] && m_IsHuman[player]))
 			continue;
 
-		g_CameraMan.SetScreenOcclusion(Vector(), ScreenOfPlayer(player));
+		if (IsPlayerLocalHuman(player)) {
+			const int playerScreen = ScreenOfPlayer(player);
+			if (playerScreen >= 0 && playerScreen < static_cast<int>(c_MaxScreenCount)) {
+				g_CameraMan.SetScreenOcclusion(Vector(), playerScreen);
+			}
+		}
 
 		if (m_Team[player] == m_WinnerTeam) {
 			playerWon = true;
@@ -949,7 +978,7 @@ void GameActivity::UpdateEditing() {
 	// Iterate through all human players
 
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		if (!(m_IsActive[player] && m_IsHuman[player]))
+		if (!IsPlayerLocalHuman(player))
 			continue;
 
 		m_pEditorGUI[player]->Update();
@@ -988,7 +1017,7 @@ void GameActivity::UpdateEditing() {
 	// Have all players flagged themselves as ready to start the game?
 	bool allReady = true;
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		if (!(m_IsActive[player] && m_IsHuman[player]))
+		if (!IsPlayerLocalHuman(player))
 			continue;
 		if (!m_ReadyToStart[player])
 			allReady = false;
@@ -998,7 +1027,7 @@ void GameActivity::UpdateEditing() {
 	if (allReady) {
 		// Make sure any players haven't moved or entombed their brains in the period after flagging themselves "done"
 		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-			if (!(m_IsActive[player] && m_IsHuman[player]))
+			if (!IsPlayerLocalHuman(player))
 				continue;
 			// See if a brain has been placed yet by this player - IN A VALID LOCATION
 			if (!m_pEditorGUI[player]->TestBrainResidence()) {
@@ -1019,7 +1048,7 @@ void GameActivity::UpdateEditing() {
 		if (allReady) {
 			// All resident brains are still in valid spots - place them into the simulation
 			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-				if (!(m_IsActive[player] && m_IsHuman[player]))
+				if (!IsPlayerLocalHuman(player))
 					continue;
 
 				// Place this player's resident brain into the simulation and set it as the player's assigned brain
@@ -1088,16 +1117,21 @@ void GameActivity::Update() {
 		if (!(m_IsActive[player] && m_IsHuman[player]))
 			continue;
 
+		const int playerScreen = ScreenOfPlayer(player);
+		const bool hasLocalScreen = IsPlayerLocalHuman(player) && playerScreen >= 0 && playerScreen < static_cast<int>(c_MaxScreenCount);
+
 		// The current player's team
 		int team = m_Team[player];
-		if (team == Teams::NoTeam)
+		if (team < Teams::TeamOne || team >= Teams::MaxTeamCount)
 			continue;
 
 		// Temporary hack to avoid teh buy menu buy button to be pressed immediately after selecting an LZ for a previous order
 		bool skipBuyUpdate = false;
 
-		// Set the team associations with each screen displayed
-		g_CameraMan.SetScreenTeam(team, ScreenOfPlayer(player));
+		// Set the team associations with each screen displayed. Remote humans have no local screen.
+		if (hasLocalScreen) {
+			g_CameraMan.SetScreenTeam(team, playerScreen);
+		}
 
 		//////////////////////////////////////////////////////
 		// Assure that Controlled Actor is a safe pointer
@@ -1164,11 +1198,12 @@ void GameActivity::Update() {
 
 		// Player-commanded actor switching
 		if (m_ViewState[player] != ViewState::Observe) {
+			const bool buyGuiVisible = m_pBuyGUI[player] && m_pBuyGUI[player]->IsVisible();
 			// Switch to brain actor directly if the player wants to
 			if (m_PlayerController[player].IsState(ACTOR_BRAIN) && m_ViewState[player] != ViewState::ActorSelect) {
 				SwitchToActor(m_Brain[player], player, team);
 				m_ViewState[player] = ViewState::Normal;
-			} else if (m_PlayerController[player].IsState(ACTOR_NEXT) && m_ViewState[player] != ViewState::ActorSelect && !m_pBuyGUI[player]->IsVisible() && !m_LuaLockActor[player]) {
+			} else if (m_PlayerController[player].IsState(ACTOR_NEXT) && m_ViewState[player] != ViewState::ActorSelect && !buyGuiVisible && !m_LuaLockActor[player]) {
 				// Switch to next actor if the player wants to. Don't do it while the buy menu is open
 				if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
 					m_ControlledActor[player]->GetPieMenu()->SetEnabled(false);
@@ -1176,20 +1211,24 @@ void GameActivity::Update() {
 
 				SwitchToNextActor(player, team);
 				m_ViewState[player] = ViewState::Normal;
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+				if (hasLocalScreen) {
+					g_FrameMan.ClearScreenText(playerScreen);
+				}
 			}
 			// Switch to prev actor if the player wants to. Don't do it while the buy menu is open
-			else if (m_PlayerController[player].IsState(ACTOR_PREV) && m_ViewState[player] != ViewState::ActorSelect && !m_pBuyGUI[player]->IsVisible()) {
+			else if (m_PlayerController[player].IsState(ACTOR_PREV) && m_ViewState[player] != ViewState::ActorSelect && !buyGuiVisible) {
 				if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
 					m_ControlledActor[player]->GetPieMenu()->SetEnabled(false);
 				}
 
 				SwitchToPrevActor(player, team);
 				m_ViewState[player] = ViewState::Normal;
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
-			} else if (m_ViewState[player] != ViewState::ActorSelect && !m_pBuyGUI[player]->IsVisible() && !m_LuaLockActor[player] && (m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP))) {
+				if (hasLocalScreen) {
+					g_FrameMan.ClearScreenText(playerScreen);
+				}
+			} else if (m_ViewState[player] != ViewState::ActorSelect && !buyGuiVisible && !m_LuaLockActor[player] && (m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP))) {
 				// Go into manual actor select mode if either actor switch buttons are held for a duration
-				if (m_ActorSelectTimer[player].IsPastRealMS(250)) {
+				if (m_ActorSelectTimer[player].IsPastSimMS(250)) {
 					// Set cursor to start at the head of controlled actor
 					if (m_ControlledActor[player]) {
 						// Give switched from actor an AI controller
@@ -1200,7 +1239,9 @@ void GameActivity::Update() {
 					}
 
 					m_ViewState[player] = ViewState::ActorSelect;
-					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+					if (hasLocalScreen) {
+						g_FrameMan.ClearScreenText(playerScreen);
+					}
 				}
 			} else {
 				m_ActorSelectTimer[player].Reset();
@@ -1208,404 +1249,406 @@ void GameActivity::Update() {
 		}
 
 		////////////////////////////////////
-		// Update sceneman scroll targets
+		// Update sceneman scroll targets (local screen only; remote humans keep simulation controller logic above)
 
-		if (m_ViewState[player] == ViewState::Observe) {
-			// If we're observing game over state, freeze the view for a bit so the player's input doesn't ruin the focus
-			if (!(m_ActivityState == ActivityState::Over && !m_GameOverTimer.IsPastRealMS(1000))) {
+		if (hasLocalScreen) {
+			if (m_ViewState[player] == ViewState::Observe) {
+				// If we're observing game over state, freeze the view for a bit so the player's input doesn't ruin the focus
+				if (!(m_ActivityState == ActivityState::Over && !m_GameOverTimer.IsPastSimMS(1000))) {
+					// Get cursor input
+					m_PlayerController[player].RelativeCursorMovement(m_ObservationTarget[player], 1.2f / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
+				}
+				// Set the view to the observation position
+				g_SceneMan.ForceBounds(m_ObservationTarget[player]);
+				g_CameraMan.SetScrollTarget(m_ObservationTarget[player], 0.1, ScreenOfPlayer(player));
+			}
+
+			///////////////////////////////////////////////////
+			// Manually selecting a new actor to switch to
+
+			else if (m_ViewState[player] == ViewState::ActorSelect) {
+				// Continuously display message
+				g_FrameMan.SetScreenText("Select a body to switch control to...", ScreenOfPlayer(player));
 				// Get cursor input
-				m_PlayerController[player].RelativeCursorMovement(m_ObservationTarget[player], 1.2f / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
-			}
-			// Set the view to the observation position
-			g_SceneMan.ForceBounds(m_ObservationTarget[player]);
-			g_CameraMan.SetScrollTarget(m_ObservationTarget[player], 0.1, ScreenOfPlayer(player));
-		}
+				m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
 
-		///////////////////////////////////////////////////
-		// Manually selecting a new actor to switch to
+				// Find the actor closest to the cursor, if any within the radius
+				Vector markedDistance;
+				Actor* pMarkedActor = g_MovableMan.GetClosestTeamActor(team, player, m_ActorCursor[player], g_SceneMan.GetSceneWidth(), markedDistance, true);
+				//            Actor *pMarkedActor = g_MovableMan.GetClosestTeamActor(team, player, m_ActorCursor[player], g_FrameMan.GetPlayerScreenWidth() / 4);
 
-		else if (m_ViewState[player] == ViewState::ActorSelect) {
-			// Continuously display message
-			g_FrameMan.SetScreenText("Select a body to switch control to...", ScreenOfPlayer(player));
-			// Get cursor input
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
-
-			// Find the actor closest to the cursor, if any within the radius
-			Vector markedDistance;
-			Actor* pMarkedActor = g_MovableMan.GetClosestTeamActor(team, player, m_ActorCursor[player], g_SceneMan.GetSceneWidth(), markedDistance, true);
-			//            Actor *pMarkedActor = g_MovableMan.GetClosestTeamActor(team, player, m_ActorCursor[player], g_FrameMan.GetPlayerScreenWidth() / 4);
-
-			// Player canceled selection of actor
-			if (m_PlayerController[player].IsState(PRESS_SECONDARY)) {
-				// Reset the mouse so the actor doesn't change aim because mouse has been moved
-				if (m_PlayerController[player].IsMouseControlled()) {
-					g_UInputMan.SetMouseValueMagnitude(0, player);
-				}
-
-				m_ViewState[player] = ViewState::Normal;
-				g_GUISound.UserErrorSound()->Play(player);
-				if (m_ControlledActor[player]) {
-					if (m_ControlledActor[player]->GetPieMenu()) {
-						m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
+				// Player canceled selection of actor
+				if (m_PlayerController[player].IsState(PRESS_SECONDARY)) {
+					// Reset the mouse so the actor doesn't change aim because mouse has been moved
+					if (m_PlayerController[player].IsMouseControlled()) {
+						g_UInputMan.SetMouseValueMagnitude(0, player);
 					}
-					m_ControlledActor[player]->SetControllerMode(Controller::CIM_PLAYER, player);
-				}
-				if (pMarkedActor && pMarkedActor->GetPieMenu()) {
-					pMarkedActor->GetPieMenu()->DoDisableAnimation();
-				}
-			}
-			// Player is done selecting new actor; switch to it if we have anything marked
-			else if (m_PlayerController[player].IsState(ACTOR_NEXT) || m_PlayerController[player].IsState(ACTOR_PREV) || m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
-				// Reset the mouse so the actor doesn't change aim because mouse has been moved
-				if (m_PlayerController[player].IsMouseControlled()) {
-					g_UInputMan.SetMouseValueMagnitude(0, player);
-				}
 
-				if (pMarkedActor) {
-					SwitchToActor(pMarkedActor, player, team);
-				} else {
+					m_ViewState[player] = ViewState::Normal;
 					g_GUISound.UserErrorSound()->Play(player);
+					if (m_ControlledActor[player]) {
+						if (m_ControlledActor[player]->GetPieMenu()) {
+							m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
+						}
+						m_ControlledActor[player]->SetControllerMode(Controller::CIM_PLAYER, player);
+					}
+					if (pMarkedActor && pMarkedActor->GetPieMenu()) {
+						pMarkedActor->GetPieMenu()->DoDisableAnimation();
+					}
 				}
+				// Player is done selecting new actor; switch to it if we have anything marked
+				else if (m_PlayerController[player].IsState(ACTOR_NEXT) || m_PlayerController[player].IsState(ACTOR_PREV) || m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
+					// Reset the mouse so the actor doesn't change aim because mouse has been moved
+					if (m_PlayerController[player].IsMouseControlled()) {
+						g_UInputMan.SetMouseValueMagnitude(0, player);
+					}
 
-				m_ViewState[player] = ViewState::Normal;
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
-				// Flash the same actor, jsut to show the control went back to him
-				if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
-					m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
-				}
-			} else if (pMarkedActor && pMarkedActor->GetPieMenu()) {
-				int quarterFrameBuffer = g_FrameMan.GetPlayerFrameBufferWidth(player) / 4;
-				if (markedDistance.MagnitudeIsGreaterThan(static_cast<float>(quarterFrameBuffer))) {
-					pMarkedActor->GetPieMenu()->Wobble();
-				} else {
-					pMarkedActor->GetPieMenu()->FreezeAtRadius(30);
-				}
-			}
-
-			// Set the view to the cursor pos
-			g_SceneMan.ForceBounds(m_ActorCursor[player]);
-			g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, ScreenOfPlayer(player));
-
-			if (m_pLastMarkedActor[player]) {
-				if (!g_MovableMan.ValidMO(m_pLastMarkedActor[player])) {
-					m_pLastMarkedActor[player] = nullptr;
-				} else if (m_pLastMarkedActor[player] != pMarkedActor && m_pLastMarkedActor[player]->GetPieMenu()) {
-					m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
-				}
-			}
-			if (pMarkedActor) {
-				m_pLastMarkedActor[player] = pMarkedActor;
-			}
-		}
-
-		///////////////////////////////////////////////////
-		// Selecting points on the scene for the AI to go to
-
-		else if (m_ViewState[player] == ViewState::AIGoToPoint) {
-			// Continuously display message
-			g_FrameMan.SetScreenText("Set waypoints for the AI to go to...", ScreenOfPlayer(player));
-			// Get cursor input
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
-
-			// If we are pointing to an actor to follow, then snap cursor to that actor's position
-			Actor* pTargetActor = 0;
-			Vector distance;
-			if (pTargetActor = g_MovableMan.GetClosestActor(m_ActorCursor[player], 40, distance, m_ControlledActor[player]); pTargetActor && pTargetActor->GetPieMenu()) {
-				if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
-					m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
-				}
-				pTargetActor->GetPieMenu()->FreezeAtRadius(15);
-				m_pLastMarkedActor[player] = pTargetActor;
-			} else if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
-				m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
-			}
-
-			// Set the view to the cursor pos
-			g_SceneMan.ForceBounds(m_ActorCursor[player]);
-			g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, ScreenOfPlayer(player));
-
-			// Draw the actor's waypoints
-			m_ControlledActor[player]->DrawWaypoints(true);
-
-			// Disable the actor's controller
-			m_ControlledActor[player]->GetController()->SetDisabled(true);
-
-			// Player is done setting waypoints
-			if (m_PlayerController[player].IsState(PRESS_SECONDARY) || m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP)) {
-				// Stop drawing the waypoints
-				//                m_ControlledActor[player]->DrawWaypoints(false);
-				// Give player control back to actor
-				m_ControlledActor[player]->GetController()->SetDisabled(false);
-				// Switch back to normal view
-				m_ViewState[player] = ViewState::Normal;
-				// Stop displaying the message
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
-				if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
-					m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
-				}
-			}
-			// Player set a new waypoint
-			else if (m_ControlledActor[player] && m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
-				// TODO: Sound?
-				// If we are pointing to an actor to follow, tehn give that kind of waypoint command
-				if (pTargetActor)
-					m_ControlledActor[player]->AddAIMOWaypoint(pTargetActor);
-				// Just pointing into somewhere in the scene, so give that command
-				else
-					m_ControlledActor[player]->AddAISceneWaypoint(m_ActorCursor[player]);
-
-				if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
-					m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
-				}
-			}
-		} else if (m_ViewState[player] == ViewState::UnitSelectCircle) {
-			// Continuously display message
-			g_FrameMan.SetScreenText("Select units to group...", ScreenOfPlayer(player));
-
-			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
-
-			Vector relativeToActor = m_ActorCursor[player] - m_ControlledActor[player]->GetPos();
-
-			float sceneWidth = static_cast<float>(g_SceneMan.GetSceneWidth());
-			float seamMinimum = 350.0F;
-
-			// Check if we crossed the seam
-			if (g_SceneMan.GetScene()->WrapsX()) {
-				float halfSceneWidth = sceneWidth * 0.5F;
-				if (relativeToActor.MagnitudeIsGreaterThan(std::max(halfSceneWidth, seamMinimum))) {
-					if (m_ActorCursor->m_X < halfSceneWidth) {
-						relativeToActor = m_ActorCursor[player] + Vector(sceneWidth, 0) - m_ControlledActor[player]->GetPos();
+					if (pMarkedActor) {
+						SwitchToActor(pMarkedActor, player, team);
 					} else {
-						relativeToActor = m_ActorCursor[player] - Vector(sceneWidth, 0) - m_ControlledActor[player]->GetPos();
-					}
-				}
-			}
-
-			// Limit selection range
-			relativeToActor = relativeToActor.CapMagnitude(seamMinimum);
-			m_ActorCursor[player] = m_ControlledActor[player]->GetPos() + relativeToActor;
-
-			bool wrapped;
-
-			// Set the view to the cursor pos
-			wrapped = g_SceneMan.ForceBounds(m_ActorCursor[player]);
-			// g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, wrapped, ScreenOfPlayer(player));
-
-			// Set the view to the actor pos
-			Vector scrollPos = Vector(m_ControlledActor[player]->GetPos());
-			g_SceneMan.ForceBounds(scrollPos);
-			g_CameraMan.SetScrollTarget(scrollPos, 0.1, ScreenOfPlayer(player));
-
-			// Disable the actor's controller
-			m_ControlledActor[player]->GetController()->SetDisabled(true);
-
-			// Player is done setting waypoints
-			if (m_PlayerController[player].IsState(PRESS_SECONDARY) || m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP)) {
-				// Give player control back to actor
-				m_ControlledActor[player]->GetController()->SetDisabled(false);
-				// Switch back to normal view
-				m_ViewState[player] = ViewState::Normal;
-				// Stop displaying the message
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
-			}
-			// Player set a new waypoint
-			else if (m_ControlledActor[player] && m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
-				//    m_ControlledActor[player]->AddAISceneWaypoint(m_ActorCursor[player]);
-				// Give player control back to actor
-				m_ControlledActor[player]->GetController()->SetDisabled(false);
-				// Switch back to normal view
-				m_ViewState[player] = ViewState::Normal;
-				// Stop displaying the message
-				g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
-
-				// Switch commander to sentry mode
-				m_ControlledActor[player]->SetAIMode(Actor::AIMODE_SENTRY);
-
-				// Detect nearby actors and attach them to commander
-				float sqrRadius = g_SceneMan.ShortestDistance(m_ActorCursor[player], m_ControlledActor[player]->GetPos(), true).GetSqrMagnitude();
-
-				Actor* pActor = 0;
-				Actor* pFirstActor = 0;
-
-				// Get the first one
-				pFirstActor = pActor = g_MovableMan.GetNextTeamActor(m_ControlledActor[player]->GetTeam());
-
-				do {
-					// Set up commander if actor is not player controlled and not brain
-					if (pActor && !pActor->GetController()->IsPlayerControlled() && !pActor->IsInGroup("Brains")) {
-						// If human, set appropriate AI mode
-						if (dynamic_cast<AHuman*>(pActor) || dynamic_cast<ACrab*>(pActor))
-							if (g_SceneMan.ShortestDistance(m_ControlledActor[player]->GetPos(), pActor->GetPos(), true).GetSqrMagnitude() < sqrRadius) {
-								pActor->FlashWhite();
-								pActor->ClearAIWaypoints();
-								pActor->SetAIMode(Actor::AIMODE_SQUAD);
-								pActor->AddAIMOWaypoint(m_ControlledActor[player]);
-								pActor->SetMovePathToUpdate();
-							}
+						g_GUISound.UserErrorSound()->Play(player);
 					}
 
-					// Next!
-					pActor = g_MovableMan.GetNextTeamActor(team, pActor);
-				} while (pActor && pActor != pFirstActor);
-			}
-		}
-		///////////////////////////////////////////////////
-		// Selecting LZ, a place for the craft to land
-
-		else if (m_ViewState[player] == ViewState::LandingZoneSelect) {
-			g_FrameMan.SetScreenText("Choose your landing zone... Hold UP or DOWN to place multiple orders", ScreenOfPlayer(player));
-
-			// Save the x pos so we can see which direction the user is moving it
-			float prevLZX = m_LandingZone[player].m_X;
-
-			// See if there's analog input
-			if (m_PlayerController[player].GetAnalogMove().m_X > 0.1)
-				m_LandingZone[player].m_X += m_PlayerController[player].GetAnalogMove().m_X * 8;
-			// Try the mouse
-			else if (!m_PlayerController[player].GetMouseMovement().IsZero())
-				m_LandingZone[player].m_X += m_PlayerController[player].GetMouseMovement().m_X / g_CameraMan.GetZoom(ScreenOfPlayer(player));
-			// Digital movement
-			else {
-				if (m_PlayerController[player].IsState(MOVE_RIGHT))
-					m_LandingZone[player].m_X += 8;
-				else if (m_PlayerController[player].IsState(MOVE_LEFT))
-					m_LandingZone[player].m_X -= 8;
-			}
-
-			// Limit the LZ selection to the special LZ Area:s both specified in the derived Activity and moving with the brain
-			if (!m_LandingZoneArea[m_Team[player]].HasNoArea()) {
-				// Add up the static LZ loaded from the Scene to the one(s) around the player's team's brains
-				Scene::Area totalLZ(m_LandingZoneArea[m_Team[player]]);
-				/* This whole concept kinda sucks - defensive AA robots are more fun way to go to prevent bumrushing the brain with craft
-				                for (int p = Players::PlayerOne; p < Players::MaxPlayerCount; ++p)
-				                {
-				                    if (!(m_IsActive[p] && m_IsHuman[p] && m_BrainLZWidth[p] > 0))
-				                        continue;
-				                    // Same team as this player and has a brain
-				                    if (m_Brain[p] && m_Team[p] == m_Team[player])
-				                    {
-				                        Box brainBox(Vector(0, 0), m_BrainLZWidth[p], 100);
-				                        // Center the brain LZ box aroud the player's brain
-				                        brainBox.SetCenter(m_Brain[p]->GetPos());
-				                        // Add it to the total LZ
-				                        totalLZ.AddBox(brainBox);
-				                    }
-				                }
-				*/
-				// Move the actual LZ cursor to within the valid LZ Area. We pass in 0 for direction so it doesn't try to wrap around on wrapping maps.
-				totalLZ.MovePointInsideX(m_LandingZone[player].m_X, 0);
-			}
-
-			// Interface for the craft AI post-delivery mode
-			if (m_PlayerController[player].IsState(PRESS_DOWN)) {
-				if (m_AIReturnCraft[player]) {
-					g_GUISound.SelectionChangeSound()->Play(player);
-				}
-
-				m_AIReturnCraft[player] = false;
-			} else if (m_PlayerController[player].IsState(PRESS_UP)) {
-				if (!m_AIReturnCraft[player]) {
-					g_GUISound.SelectionChangeSound()->Play(player);
-				}
-
-				m_AIReturnCraft[player] = true;
-			}
-
-			// Player canceled the order while selecting LZ - can't be done in pregame
-			if (m_PlayerController[player].IsState(PRESS_SECONDARY) && m_ActivityState != ActivityState::PreGame) {
-				// Switch back to normal view
-				m_ViewState[player] = ViewState::Normal;
-				// Play err sound to indicate cancellation
-				g_FrameMan.SetScreenText("Order canceled!", ScreenOfPlayer(player), 333);
-				m_MessageTimer[player].Reset();
-				g_GUISound.UserErrorSound()->Play(player);
-				// Flash the same actor, jsut to show the control went back to him
-				if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
-					m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
-				}
-			} else if (m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
-				m_LandingZone[player].m_Y = 0;
-				float lzOffsetY = 0;
-				// Holding up or down will allow the player to make multiple orders without exiting the delivery phase. TODO: this should probably have a cooldown?
-				if (!m_PlayerController[player].IsState(MOVE_UP) && !m_PlayerController[player].IsState(MOVE_DOWN)) {
-					m_LandingZone[player].m_Y = g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true);
-					if (!g_MovableMan.GetNextTeamActor(team)) {
-						m_ObservationTarget[player] = m_LandingZone[player];
-						m_ViewState[player] = ViewState::Observe;
-					} else {
-						m_ViewState[player] = ViewState::Normal;
-					}
+					m_ViewState[player] = ViewState::Normal;
 					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+					// Flash the same actor, jsut to show the control went back to him
 					if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
 						m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
 					}
+				} else if (pMarkedActor && pMarkedActor->GetPieMenu()) {
+					int quarterFrameBuffer = g_FrameMan.GetPlayerFrameBufferWidth(playerScreen) / 4;
+					if (markedDistance.MagnitudeIsGreaterThan(static_cast<float>(quarterFrameBuffer))) {
+						pMarkedActor->GetPieMenu()->Wobble();
+					} else {
+						pMarkedActor->GetPieMenu()->FreezeAtRadius(30);
+					}
+				}
 
-					CreateDelivery(player);
-				} else {
-					// Place the new marker above the cursor so that they don't intersect with each other.
-					lzOffsetY += m_AIReturnCraft[player] ? -32.0F : 32.0F;
-					if (g_SceneMan.GetTerrain()->GetOrbitDirection() == Directions::Down) {
-						lzOffsetY *= -1.0f;
+				// Set the view to the cursor pos
+				g_SceneMan.ForceBounds(m_ActorCursor[player]);
+				g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, ScreenOfPlayer(player));
+
+				if (m_pLastMarkedActor[player]) {
+					if (!g_MovableMan.ValidMO(m_pLastMarkedActor[player])) {
+						m_pLastMarkedActor[player] = nullptr;
+					} else if (m_pLastMarkedActor[player] != pMarkedActor && m_pLastMarkedActor[player]->GetPieMenu()) {
+						m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
+					}
+				}
+				if (pMarkedActor) {
+					m_pLastMarkedActor[player] = pMarkedActor;
+				}
+			}
+
+			///////////////////////////////////////////////////
+			// Selecting points on the scene for the AI to go to
+
+			else if (m_ViewState[player] == ViewState::AIGoToPoint) {
+				// Continuously display message
+				g_FrameMan.SetScreenText("Set waypoints for the AI to go to...", ScreenOfPlayer(player));
+				// Get cursor input
+				m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
+
+				// If we are pointing to an actor to follow, then snap cursor to that actor's position
+				Actor* pTargetActor = 0;
+				Vector distance;
+				if (pTargetActor = g_MovableMan.GetClosestActor(m_ActorCursor[player], 40, distance, m_ControlledActor[player]); pTargetActor && pTargetActor->GetPieMenu()) {
+					if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
+						m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
+					}
+					pTargetActor->GetPieMenu()->FreezeAtRadius(15);
+					m_pLastMarkedActor[player] = pTargetActor;
+				} else if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
+					m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
+				}
+
+				// Set the view to the cursor pos
+				g_SceneMan.ForceBounds(m_ActorCursor[player]);
+				g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, ScreenOfPlayer(player));
+
+				// Draw the actor's waypoints
+				m_ControlledActor[player]->DrawWaypoints(true);
+
+				// Disable the actor's controller
+				m_ControlledActor[player]->GetController()->SetDisabled(true);
+
+				// Player is done setting waypoints
+				if (m_PlayerController[player].IsState(PRESS_SECONDARY) || m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP)) {
+					// Stop drawing the waypoints
+					//                m_ControlledActor[player]->DrawWaypoints(false);
+					// Give player control back to actor
+					m_ControlledActor[player]->GetController()->SetDisabled(false);
+					// Switch back to normal view
+					m_ViewState[player] = ViewState::Normal;
+					// Stop displaying the message
+					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+					if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
+						m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
+					}
+				}
+				// Player set a new waypoint
+				else if (m_ControlledActor[player] && m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
+					// TODO: Sound?
+					// If we are pointing to an actor to follow, tehn give that kind of waypoint command
+					if (pTargetActor)
+						m_ControlledActor[player]->AddAIMOWaypoint(pTargetActor);
+					// Just pointing into somewhere in the scene, so give that command
+					else
+						m_ControlledActor[player]->AddAISceneWaypoint(m_ActorCursor[player]);
+
+					if (m_pLastMarkedActor[player] && m_pLastMarkedActor[player]->GetPieMenu()) {
+						m_pLastMarkedActor[player]->GetPieMenu()->SetAnimationModeToNormal();
+					}
+				}
+			} else if (m_ViewState[player] == ViewState::UnitSelectCircle) {
+				// Continuously display message
+				g_FrameMan.SetScreenText("Select units to group...", ScreenOfPlayer(player));
+
+				m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player], 1.0F / g_CameraMan.GetZoom(ScreenOfPlayer(player)));
+
+				Vector relativeToActor = m_ActorCursor[player] - m_ControlledActor[player]->GetPos();
+
+				float sceneWidth = static_cast<float>(g_SceneMan.GetSceneWidth());
+				float seamMinimum = 350.0F;
+
+				// Check if we crossed the seam
+				if (g_SceneMan.GetScene()->WrapsX()) {
+					float halfSceneWidth = sceneWidth * 0.5F;
+					if (relativeToActor.MagnitudeIsGreaterThan(std::max(halfSceneWidth, seamMinimum))) {
+						if (m_ActorCursor->m_X < halfSceneWidth) {
+							relativeToActor = m_ActorCursor[player] + Vector(sceneWidth, 0) - m_ControlledActor[player]->GetPos();
+						} else {
+							relativeToActor = m_ActorCursor[player] - Vector(sceneWidth, 0) - m_ControlledActor[player]->GetPos();
+						}
+					}
+				}
+
+				// Limit selection range
+				relativeToActor = relativeToActor.CapMagnitude(seamMinimum);
+				m_ActorCursor[player] = m_ControlledActor[player]->GetPos() + relativeToActor;
+
+				bool wrapped;
+
+				// Set the view to the cursor pos
+				wrapped = g_SceneMan.ForceBounds(m_ActorCursor[player]);
+				// g_CameraMan.SetScrollTarget(m_ActorCursor[player], 0.1, wrapped, ScreenOfPlayer(player));
+
+				// Set the view to the actor pos
+				Vector scrollPos = Vector(m_ControlledActor[player]->GetPos());
+				g_SceneMan.ForceBounds(scrollPos);
+				g_CameraMan.SetScrollTarget(scrollPos, 0.1, ScreenOfPlayer(player));
+
+				// Disable the actor's controller
+				m_ControlledActor[player]->GetController()->SetDisabled(true);
+
+				// Player is done setting waypoints
+				if (m_PlayerController[player].IsState(PRESS_SECONDARY) || m_PlayerController[player].IsState(ACTOR_NEXT_PREP) || m_PlayerController[player].IsState(ACTOR_PREV_PREP)) {
+					// Give player control back to actor
+					m_ControlledActor[player]->GetController()->SetDisabled(false);
+					// Switch back to normal view
+					m_ViewState[player] = ViewState::Normal;
+					// Stop displaying the message
+					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+				}
+				// Player set a new waypoint
+				else if (m_ControlledActor[player] && m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
+					//    m_ControlledActor[player]->AddAISceneWaypoint(m_ActorCursor[player]);
+					// Give player control back to actor
+					m_ControlledActor[player]->GetController()->SetDisabled(false);
+					// Switch back to normal view
+					m_ViewState[player] = ViewState::Normal;
+					// Stop displaying the message
+					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+
+					// Switch commander to sentry mode
+					m_ControlledActor[player]->SetAIMode(Actor::AIMODE_SENTRY);
+
+					// Detect nearby actors and attach them to commander
+					float sqrRadius = g_SceneMan.ShortestDistance(m_ActorCursor[player], m_ControlledActor[player]->GetPos(), true).GetSqrMagnitude();
+
+					Actor* pActor = 0;
+					Actor* pFirstActor = 0;
+
+					// Get the first one
+					pFirstActor = pActor = g_MovableMan.GetNextTeamActor(m_ControlledActor[player]->GetTeam());
+
+					do {
+						// Set up commander if actor is not player controlled and not brain
+						if (pActor && !pActor->GetController()->IsPlayerControlled() && !pActor->IsInGroup("Brains")) {
+							// If human, set appropriate AI mode
+							if (dynamic_cast<AHuman*>(pActor) || dynamic_cast<ACrab*>(pActor))
+								if (g_SceneMan.ShortestDistance(m_ControlledActor[player]->GetPos(), pActor->GetPos(), true).GetSqrMagnitude() < sqrRadius) {
+									pActor->FlashWhite();
+									pActor->ClearAIWaypoints();
+									pActor->SetAIMode(Actor::AIMODE_SQUAD);
+									pActor->AddAIMOWaypoint(m_ControlledActor[player]);
+									pActor->SetMovePathToUpdate();
+								}
+						}
+
+						// Next!
+						pActor = g_MovableMan.GetNextTeamActor(team, pActor);
+					} while (pActor && pActor != pFirstActor);
+				}
+			}
+			///////////////////////////////////////////////////
+			// Selecting LZ, a place for the craft to land
+
+			else if (m_ViewState[player] == ViewState::LandingZoneSelect) {
+				g_FrameMan.SetScreenText("Choose your landing zone... Hold UP or DOWN to place multiple orders", ScreenOfPlayer(player));
+
+				// Save the x pos so we can see which direction the user is moving it
+				float prevLZX = m_LandingZone[player].m_X;
+
+				// See if there's analog input
+				if (m_PlayerController[player].GetAnalogMove().m_X > 0.1)
+					m_LandingZone[player].m_X += m_PlayerController[player].GetAnalogMove().m_X * 8;
+				// Try the mouse
+				else if (!m_PlayerController[player].GetMouseMovement().IsZero())
+					m_LandingZone[player].m_X += m_PlayerController[player].GetMouseMovement().m_X / g_CameraMan.GetZoom(ScreenOfPlayer(player));
+				// Digital movement
+				else {
+					if (m_PlayerController[player].IsState(MOVE_RIGHT))
+						m_LandingZone[player].m_X += 8;
+					else if (m_PlayerController[player].IsState(MOVE_LEFT))
+						m_LandingZone[player].m_X -= 8;
+				}
+
+				// Limit the LZ selection to the special LZ Area:s both specified in the derived Activity and moving with the brain
+				if (!m_LandingZoneArea[m_Team[player]].HasNoArea()) {
+					// Add up the static LZ loaded from the Scene to the one(s) around the player's team's brains
+					Scene::Area totalLZ(m_LandingZoneArea[m_Team[player]]);
+					/* This whole concept kinda sucks - defensive AA robots are more fun way to go to prevent bumrushing the brain with craft
+					                for (int p = Players::PlayerOne; p < Players::MaxPlayerCount; ++p)
+					                {
+					                    if (!(m_IsActive[p] && m_IsHuman[p] && m_BrainLZWidth[p] > 0))
+					                        continue;
+					                    // Same team as this player and has a brain
+					                    if (m_Brain[p] && m_Team[p] == m_Team[player])
+					                    {
+					                        Box brainBox(Vector(0, 0), m_BrainLZWidth[p], 100);
+					                        // Center the brain LZ box aroud the player's brain
+					                        brainBox.SetCenter(m_Brain[p]->GetPos());
+					                        // Add it to the total LZ
+					                        totalLZ.AddBox(brainBox);
+					                    }
+					                }
+					*/
+					// Move the actual LZ cursor to within the valid LZ Area. We pass in 0 for direction so it doesn't try to wrap around on wrapping maps.
+					totalLZ.MovePointInsideX(m_LandingZone[player].m_X, 0);
+				}
+
+				// Interface for the craft AI post-delivery mode
+				if (m_PlayerController[player].IsState(PRESS_DOWN)) {
+					if (m_AIReturnCraft[player]) {
+						g_GUISound.SelectionChangeSound()->Play(player);
 					}
 
-					m_LandingZone[player].m_Y = g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true) + lzOffsetY;
+					m_AIReturnCraft[player] = false;
+				} else if (m_PlayerController[player].IsState(PRESS_UP)) {
+					if (!m_AIReturnCraft[player]) {
+						g_GUISound.SelectionChangeSound()->Play(player);
+					}
 
-					if (m_pBuyGUI[player]->GetTotalOrderCost() > GetTeamFunds(team)) {
-						g_GUISound.UserErrorSound()->Play(player);
-						m_FundsChanged[team] = true;
+					m_AIReturnCraft[player] = true;
+				}
+
+				// Player canceled the order while selecting LZ - can't be done in pregame
+				if (m_PlayerController[player].IsState(PRESS_SECONDARY) && m_ActivityState != ActivityState::PreGame) {
+					// Switch back to normal view
+					m_ViewState[player] = ViewState::Normal;
+					// Play err sound to indicate cancellation
+					g_FrameMan.SetScreenText("Order canceled!", ScreenOfPlayer(player), 333);
+					m_MessageTimer[player].Reset();
+					g_GUISound.UserErrorSound()->Play(player);
+					// Flash the same actor, jsut to show the control went back to him
+					if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
+						m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
+					}
+				} else if (m_PlayerController[player].IsState(PRESS_FACEBUTTON) || m_PlayerController[player].IsState(PRESS_PRIMARY)) {
+					m_LandingZone[player].m_Y = 0;
+					float lzOffsetY = 0;
+					// Holding up or down will allow the player to make multiple orders without exiting the delivery phase. TODO: this should probably have a cooldown?
+					if (!m_PlayerController[player].IsState(MOVE_UP) && !m_PlayerController[player].IsState(MOVE_DOWN)) {
+						m_LandingZone[player].m_Y = g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true);
 						if (!g_MovableMan.GetNextTeamActor(team)) {
 							m_ObservationTarget[player] = m_LandingZone[player];
 							m_ViewState[player] = ViewState::Observe;
 						} else {
 							m_ViewState[player] = ViewState::Normal;
 						}
-					} else {
+						g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+						if (m_ControlledActor[player] && m_ControlledActor[player]->GetPieMenu()) {
+							m_ControlledActor[player]->GetPieMenu()->DoDisableAnimation();
+						}
+
 						CreateDelivery(player);
-						m_Deliveries[team].rbegin()->multiOrderYOffset = lzOffsetY;
+					} else {
+						// Place the new marker above the cursor so that they don't intersect with each other.
+						lzOffsetY += m_AIReturnCraft[player] ? -32.0F : 32.0F;
+						if (g_SceneMan.GetTerrain()->GetOrbitDirection() == Directions::Down) {
+							lzOffsetY *= -1.0f;
+						}
+
+						m_LandingZone[player].m_Y = g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true) + lzOffsetY;
+
+						if (m_pBuyGUI[player]->GetTotalOrderCost() > GetTeamFunds(team)) {
+							g_GUISound.UserErrorSound()->Play(player);
+							m_FundsChanged[team] = true;
+							if (!g_MovableMan.GetNextTeamActor(team)) {
+								m_ObservationTarget[player] = m_LandingZone[player];
+								m_ViewState[player] = ViewState::Observe;
+							} else {
+								m_ViewState[player] = ViewState::Normal;
+							}
+						} else {
+							CreateDelivery(player);
+							m_Deliveries[team].rbegin()->multiOrderYOffset = lzOffsetY;
+						}
 					}
+					// Revert the Y offset so that the cursor doesn't flinch.
+					m_LandingZone[player].m_Y -= lzOffsetY;
 				}
-				// Revert the Y offset so that the cursor doesn't flinch.
-				m_LandingZone[player].m_Y -= lzOffsetY;
+
+				g_SceneMan.ForceBounds(m_LandingZone[player]);
+
+				// Interpolate the LZ altitude to the height of the highest terrain point at the player-chosen X
+				float prevHeight = m_LandingZone[player].m_Y;
+
+				float viewOffset = g_FrameMan.GetPlayerScreenHeight() / 4;
+				m_LandingZone[player].m_Y = 0.0f;
+				if (g_SceneMan.GetTerrain() && g_SceneMan.GetTerrain()->GetOrbitDirection() == Directions::Down) {
+					m_LandingZone[player].m_Y = g_SceneMan.GetSceneHeight();
+					viewOffset *= -1;
+				}
+
+				m_LandingZone[player].m_Y = prevHeight + ((g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true) - prevHeight) * 0.2);
+
+				// Set the view to a little above the LZ position
+				Vector viewTarget(m_LandingZone[player].m_X, m_LandingZone[player].m_Y - viewOffset);
+				g_CameraMan.SetScrollTarget(viewTarget, 0.1, ScreenOfPlayer(player));
 			}
 
-			g_SceneMan.ForceBounds(m_LandingZone[player]);
+			////////////////////////////
+			// Deathwatching
 
-			// Interpolate the LZ altitude to the height of the highest terrain point at the player-chosen X
-			float prevHeight = m_LandingZone[player].m_Y;
-
-			float viewOffset = g_FrameMan.GetPlayerScreenHeight() / 4;
-			m_LandingZone[player].m_Y = 0.0f;
-			if (g_SceneMan.GetTerrain() && g_SceneMan.GetTerrain()->GetOrbitDirection() == Directions::Down) {
-				m_LandingZone[player].m_Y = g_SceneMan.GetSceneHeight();
-				viewOffset *= -1;
+			else if (m_ViewState[player] == ViewState::DeathWatch) {
+				// Continuously deathwatch message
+				g_FrameMan.SetScreenText("Lost control of remote body!", ScreenOfPlayer(player));
+				// Don't move anything, just stay put watching the death funnies
+				g_CameraMan.SetScrollTarget(m_DeathViewTarget[player], 0.1, ScreenOfPlayer(player));
 			}
 
-			m_LandingZone[player].m_Y = prevHeight + ((g_SceneMan.FindAltitude(m_LandingZone[player], g_SceneMan.GetSceneHeight(), 10, true) - prevHeight) * 0.2);
-
-			// Set the view to a little above the LZ position
-			Vector viewTarget(m_LandingZone[player].m_X, m_LandingZone[player].m_Y - viewOffset);
-			g_CameraMan.SetScrollTarget(viewTarget, 0.1, ScreenOfPlayer(player));
+			////////////////////////////////////////////////////
+			// Normal scrolling to view the currently controlled Actor
+			// But only if we're not editing something, because editor will scroll the screen himself
+			// and double scrolling will cause CC gitch when we'll cross the seam
+			else if (m_ControlledActor[player] && m_ActivityState != ActivityState::Editing && m_ActivityState != ActivityState::PreGame) {
+				g_CameraMan.SetScrollTarget(m_ControlledActor[player]->GetViewPoint(), 0.1, ScreenOfPlayer(player));
+			}
 		}
 
-		////////////////////////////
-		// Deathwatching
-
-		else if (m_ViewState[player] == ViewState::DeathWatch) {
-			// Continuously deathwatch message
-			g_FrameMan.SetScreenText("Lost control of remote body!", ScreenOfPlayer(player));
-			// Don't move anything, just stay put watching the death funnies
-			g_CameraMan.SetScrollTarget(m_DeathViewTarget[player], 0.1, ScreenOfPlayer(player));
-		}
-
-		////////////////////////////////////////////////////
-		// Normal scrolling to view the currently controlled Actor
-		// But only if we're not editing something, because editor will scroll the screen himself
-		// and double scrolling will cause CC gitch when we'll cross the seam
-		else if (m_ControlledActor[player] && m_ActivityState != ActivityState::Editing && m_ActivityState != ActivityState::PreGame) {
-			g_CameraMan.SetScrollTarget(m_ControlledActor[player]->GetViewPoint(), 0.1, ScreenOfPlayer(player));
-		}
-
-		if (m_ControlledActor[player] && m_ViewState[player] != ViewState::DeathWatch && m_ViewState[player] != ViewState::ActorSelect && m_ViewState[player] != ViewState::AIGoToPoint && m_ViewState[player] != ViewState::UnitSelectCircle) {
+		if (hasLocalScreen && m_ControlledActor[player] && m_ViewState[player] != ViewState::DeathWatch && m_ViewState[player] != ViewState::ActorSelect && m_ViewState[player] != ViewState::AIGoToPoint && m_ViewState[player] != ViewState::UnitSelectCircle) {
 			PieMenu* controlledActorPieMenu = m_ControlledActor[player]->GetPieMenu();
 			if (controlledActorPieMenu && m_ControlledActor[player]->GetController()->IsState(PIE_MENU_ACTIVE)) {
 				if (!m_BuyMenuEnabled && controlledActorPieMenu->IsEnabling()) {
@@ -1691,7 +1734,7 @@ void GameActivity::Update() {
 		// Update Buy Menu GUIs
 
 		// Enable or disable the Buy Menus if the brain is selected, Skip if an LZ selection button press was just performed
-		if (!skipBuyUpdate) {
+		if (hasLocalScreen && !skipBuyUpdate && m_pBuyGUI[player]) {
 			//            m_pBuyGUI[player]->SetEnabled(m_ControlledActor[player] == m_Brain[player] && m_ViewState[player] != ViewState::LandingZoneSelect && m_ActivityState != ActivityState::Over);
 			m_pBuyGUI[player]->Update();
 		}
@@ -1699,13 +1742,9 @@ void GameActivity::Update() {
 		// Mouse wheel camera zoom, smoothly glided to by CameraMan.
 		// In the normal view the plain wheel switches weapons, so zooming there needs Ctrl held (weapon switching is suppressed while Ctrl is held, see Controller).
 		// In observe/select views there is no weapon to switch, so the plain wheel zooms directly. Buy/inventory menus keep their wheel for scrolling.
-		if (m_IsActive[player] && m_IsHuman[player] && m_PlayerController[player].IsMouseControlled()
-		    && (m_ActivityState == ActivityState::Running || m_ActivityState == ActivityState::PreGame)
-		    && !m_pBuyGUI[player]->IsEnabled() && !m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel() && !m_LuaLockActor[player]
-		    && (g_UInputMan.FlagCtrlState() || m_ViewState[player] != ViewState::Normal)) {
+		if (hasLocalScreen && m_IsActive[player] && m_IsHuman[player] && m_PlayerController[player].IsMouseControlled() && (m_ActivityState == ActivityState::Running || m_ActivityState == ActivityState::PreGame) && !(m_pBuyGUI[player] && m_pBuyGUI[player]->IsEnabled()) && !(m_InventoryMenuGUI[player] && m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel()) && !m_LuaLockActor[player] && (g_UInputMan.FlagCtrlStateForPlayer(player) || m_ViewState[player] != ViewState::Normal)) {
 			float wheelDelta = g_UInputMan.MouseWheelMovedPreciseByPlayer(player);
 			if (wheelDelta != 0.0F) {
-				const int playerScreen = ScreenOfPlayer(player);
 				const float screenWidth = static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen));
 				const float screenHeight = static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(playerScreen));
 				Vector anchorScreen(screenWidth * 0.5F, screenHeight * 0.5F);
@@ -1733,10 +1772,12 @@ void GameActivity::Update() {
 		}
 
 		// Trap the mouse if we're in gameplay and not in menus
-		g_UInputMan.TrapMousePos(!m_pBuyGUI[player]->IsEnabled() && !m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel() && !m_LuaLockActor[player], player);
+		if (hasLocalScreen) {
+			g_UInputMan.TrapMousePos(!(m_pBuyGUI[player] && m_pBuyGUI[player]->IsEnabled()) && !(m_InventoryMenuGUI[player] && m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel()) && !m_LuaLockActor[player], player);
+		}
 
 		// Start LZ picking mode if a purchase was made
-		if (m_pBuyGUI[player]->PurchaseMade()) {
+		if (hasLocalScreen && m_pBuyGUI[player] && m_pBuyGUI[player]->PurchaseMade()) {
 			m_LZCursorWidth[player] = std::min(m_pBuyGUI[player]->GetDeliveryWidth(), g_FrameMan.GetPlayerScreenWidth() - 24);
 			m_pBuyGUI[player]->SetEnabled(false);
 			//            SwitchToPrevActor(player, team, m_Brain[player]);
@@ -1753,10 +1794,10 @@ void GameActivity::Update() {
 		}
 
 		// After a while of game over, change messages to the final one for everyone
-		if (m_ActivityState == ActivityState::Over && m_GameOverTimer.IsPastRealMS(m_GameOverPeriod)) {
-			g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
+		if (hasLocalScreen && m_ActivityState == ActivityState::Over && m_GameOverTimer.IsPastSimMS(m_GameOverPeriod)) {
+			g_FrameMan.ClearScreenText(playerScreen);
 			// g_FrameMan.SetScreenText("Press [Esc] to leave the battlefield", ScreenOfPlayer(player), 750);
-			g_FrameMan.SetScreenText("Press [SPACE] or [START] to continue!", ScreenOfPlayer(player), 750);
+			g_FrameMan.SetScreenText("Press [SPACE] or [START] to continue!", playerScreen, 750);
 
 			// Actually end on space
 			if (g_UInputMan.AnyStartPress()) {
@@ -1769,10 +1810,12 @@ void GameActivity::Update() {
 		// Enable/disable controlled actors' AI as appropriate when in menus
 
 		if (m_ControlledActor[player] && m_ControlledActor[player]->GetController()->GetPlayerRaw() == player) {
+			const bool buyMenuVisible = m_pBuyGUI[player] && m_pBuyGUI[player]->IsVisible();
+			const bool inventoryEnabled = m_InventoryMenuGUI[player] && m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel();
 			// Don't disable when pie menu is active; it is done inside the Controller Update
-			if (m_pBuyGUI[player]->IsVisible() || m_ViewState[player] == ViewState::ActorSelect || m_ViewState[player] == ViewState::LandingZoneSelect || m_ViewState[player] == ViewState::Observe) {
+			if (buyMenuVisible || m_ViewState[player] == ViewState::ActorSelect || m_ViewState[player] == ViewState::LandingZoneSelect || m_ViewState[player] == ViewState::Observe) {
 				m_ControlledActor[player]->GetController()->SetInputMode(Controller::CIM_AI);
-			} else if (m_InventoryMenuGUI[player]->IsEnabledAndNotCarousel()) {
+			} else if (inventoryEnabled) {
 				m_ControlledActor[player]->GetController()->SetInputMode(Controller::CIM_DISABLED);
 			} else if (m_LuaLockActor[player]) {
 				m_ControlledActor[player]->GetController()->SetInputMode(m_LuaLockActorMode[player]);
@@ -1784,35 +1827,37 @@ void GameActivity::Update() {
 		///////////////////////////////////////
 		// Configure banners to show when important things happen, like the game over or death of brain
 
-		if (IsOver()) {
-			// Override previous messages
-			if (m_pBannerRed[player]->IsVisible() && m_pBannerRed[player]->GetBannerText() != "FAIL")
-				m_pBannerRed[player]->HideText(2500, 0);
-			if (m_pBannerYellow[player]->IsVisible() && m_pBannerYellow[player]->GetBannerText() != "WIN")
-				m_pBannerYellow[player]->HideText(2500, 0);
+		if (hasLocalScreen && m_pBannerRed[player] && m_pBannerYellow[player]) {
+			if (IsOver()) {
+				// Override previous messages
+				if (m_pBannerRed[player]->IsVisible() && m_pBannerRed[player]->GetBannerText() != "FAIL")
+					m_pBannerRed[player]->HideText(2500, 0);
+				if (m_pBannerYellow[player]->IsVisible() && m_pBannerYellow[player]->GetBannerText() != "WIN")
+					m_pBannerYellow[player]->HideText(2500, 0);
 
-			// Player on a winning team
-			if (GetWinnerTeam() == m_Team[player] && !m_pBannerYellow[player]->IsVisible())
-				m_pBannerYellow[player]->ShowText("WIN", GUIBanner::FLYBYRIGHTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(player), g_FrameMan.GetPlayerFrameBufferHeight(player)), 0.5, 1500, 400);
+				// Player on a winning team
+				if (GetWinnerTeam() == m_Team[player] && !m_pBannerYellow[player]->IsVisible())
+					m_pBannerYellow[player]->ShowText("WIN", GUIBanner::FLYBYRIGHTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen), g_FrameMan.GetPlayerFrameBufferHeight(playerScreen)), 0.5, 1500, 400);
 
-			// Loser player
-			if (GetWinnerTeam() != m_Team[player] && !m_pBannerRed[player]->IsVisible())
-				m_pBannerRed[player]->ShowText("FAIL", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(player), g_FrameMan.GetPlayerFrameBufferHeight(player)), 0.5, 1500, 400);
+				// Loser player
+				if (GetWinnerTeam() != m_Team[player] && !m_pBannerRed[player]->IsVisible())
+					m_pBannerRed[player]->ShowText("FAIL", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen), g_FrameMan.GetPlayerFrameBufferHeight(playerScreen)), 0.5, 1500, 400);
+			}
+			// If a player had a brain that is now dead, but his team is not yet done, show the dead banner on his screen
+			else if (m_ActivityState != ActivityState::Editing && m_ActivityState != ActivityState::Starting && m_HadBrain[player] && !m_Brain[player] && !m_pBannerRed[player]->IsVisible()) {
+				// If repeated too many times, just let the banner stop at showing and not cycle
+				if (m_BannerRepeats[player]++ < 6)
+					m_pBannerRed[player]->ShowText("DEAD", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen), g_FrameMan.GetPlayerFrameBufferHeight(playerScreen)), 0.5, 1500, 400);
+				else
+					m_pBannerRed[player]->ShowText("DEAD", GUIBanner::FLYBYLEFTWARD, -1, Vector(g_FrameMan.GetPlayerFrameBufferWidth(playerScreen), g_FrameMan.GetPlayerFrameBufferHeight(playerScreen)), 0.5, 1500, 400);
+			}
+
+			///////////////////////////////////////
+			// Update message banners
+
+			m_pBannerRed[player]->Update();
+			m_pBannerYellow[player]->Update();
 		}
-		// If a player had a brain that is now dead, but his team is not yet done, show the dead banner on his screen
-		else if (m_ActivityState != ActivityState::Editing && m_ActivityState != ActivityState::Starting && m_HadBrain[player] && !m_Brain[player] && !m_pBannerRed[player]->IsVisible()) {
-			// If repeated too many times, just let the banner stop at showing and not cycle
-			if (m_BannerRepeats[player]++ < 6)
-				m_pBannerRed[player]->ShowText("DEAD", GUIBanner::FLYBYLEFTWARD, 1000, Vector(g_FrameMan.GetPlayerFrameBufferWidth(player), g_FrameMan.GetPlayerFrameBufferHeight(player)), 0.5, 1500, 400);
-			else
-				m_pBannerRed[player]->ShowText("DEAD", GUIBanner::FLYBYLEFTWARD, -1, Vector(g_FrameMan.GetPlayerFrameBufferWidth(player), g_FrameMan.GetPlayerFrameBufferHeight(player)), 0.5, 1500, 400);
-		}
-
-		///////////////////////////////////////
-		// Update message banners
-
-		m_pBannerRed[player]->Update();
-		m_pBannerYellow[player]->Update();
 	}
 
 	///////////////////////////////////////////
@@ -1836,7 +1881,9 @@ void GameActivity::Update() {
 			if (m_MessageTimer[player].IsPastSimMS(1000)) {
 				char message[512];
 				std::snprintf(message, sizeof(message), "Next delivery in %i secs", ((int)m_Deliveries[team].front().delay - (int)m_Deliveries[team].front().timer.GetElapsedSimTimeMS()) / 1000);
-				g_FrameMan.SetScreenText(message, ScreenOfPlayer(player));
+				if (const int screenId = ScreenOfPlayer(player); screenId >= 0 && screenId < static_cast<int>(c_MaxScreenCount)) {
+					g_FrameMan.SetScreenText(message, screenId);
+				}
 				m_MessageTimer[player].Reset();
 			}
 		}
@@ -1847,7 +1894,9 @@ void GameActivity::Update() {
 			ACraft* pDeliveryCraft = m_Deliveries[team].front().pCraft;
 			int player = m_Deliveries[team].front().orderedByPlayer;
 			if (pDeliveryCraft) {
-				g_FrameMan.SetScreenText("Your order has arrived!", ScreenOfPlayer(player), 333);
+				if (const int screenId = ScreenOfPlayer(player); screenId >= 0 && screenId < static_cast<int>(c_MaxScreenCount)) {
+					g_FrameMan.SetScreenText("Your order has arrived!", screenId, 333);
+				}
 				m_MessageTimer[player].Reset();
 
 				pDeliveryCraft->ResetAllTimers();
@@ -1918,17 +1967,17 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	int frame = ((int)m_CursorTimer.GetElapsedSimTimeMS() % 1000) / 250;
 	Vector landZone;
 
-	// Iterate through all players, drawing each currently used LZ cursor.
+	// Iterate through all local players, drawing each currently used LZ cursor.
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		if (!(m_IsActive[player] && m_IsHuman[player]))
+		if (!IsPlayerLocalHuman(player))
 			continue;
 
 		if (m_ViewState[player] == ViewState::LandingZoneSelect) {
 			int halfWidth = std::max(m_LZCursorWidth[player] / 2, 36);
 			team = m_Team[player];
-			if (team == Teams::NoTeam)
+			if (team < Teams::TeamOne || team >= Teams::MaxTeamCount)
 				continue;
-			cursor = team;
+			cursor = PlayerColorTable::GetMarkerIndexForTeam(team);
 			Vector landZoneLogical = m_LandingZone[player] - targetPos;
 			landZone = g_CameraMan.ApplyZoomToScreenPos(landZoneLogical, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
 			// Cursor
@@ -1959,7 +2008,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 		if (!m_TeamActive[team])
 			continue;
 		char str[64];
-		cursor = team;
+		cursor = PlayerColorTable::GetMarkerIndexForTeam(team);
 		for (std::deque<Delivery>::iterator itr = m_Deliveries[team].begin(); itr != m_Deliveries[team].end(); ++itr) {
 			int halfWidth = 24;
 			Vector landZoneLogical = itr->landingZone - targetPos;
@@ -2018,7 +2067,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	// THis is the max distance that is possible between a point inside the scene, but outside the screen box, and the screen box's outer edge closest to the point (taking wrapping into account)
 	float maxOffScreenSceneWidth = g_SceneMan.SceneWrapsX() ? ((sceneWidth / 2) - halfScreenWidth) : (sceneWidth - visibleFrameSize.GetX());
 	// These handle arranging the left and right stacks of arrows, so they don't pile up on top of each other
-	cursor = team;
+	cursor = PlayerColorTable::GetMarkerIndexForTeam(team);
 	float leftStackY = static_cast<float>(pTargetBitmap->h) / 2 - m_aObjCursor[cursor][frame]->h * 2;
 	float rightStackY = leftStackY;
 
@@ -2099,10 +2148,10 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	    g_FrameMan.GetLargeFont()->DrawAligned(&pBitmapInt, MIN(pTargetBitmap->w - 4, pTargetBitmap->w - 4 + g_CameraMan.GetScreenOcclusion(which).m_X), yTextPos, str, GUIFont::Right);
 	*/
 	// Show the player's controller scheme icon in the upper right corner of his screen, but only for a minute
-	if (m_GameTimer.GetElapsedRealTimeS() < 30) {
+	if (m_GameTimer.GetElapsedSimTimeS() < 30) {
 		// TODO: Only blink if there hasn't been any input on a controller since start of game??
 		// Blink them at first, but only if there's more than one human player
-		if (m_GameTimer.GetElapsedRealTimeS() > 4 || m_GameTimer.AlternateReal(150) || GetHumanCount() < 2) {
+		if (m_GameTimer.GetElapsedSimTimeS() > 4 || m_GameTimer.AlternateSim(150) || GetHumanCount() < 2) {
 			pIcon = g_UInputMan.GetSchemeIcon(PoS);
 			if (pIcon) {
 				draw_sprite(pTargetBitmap, pIcon->GetBitmaps8()[0], MIN(pTargetBitmap->w - pIcon->GetBitmaps8()[0]->w - 2, pTargetBitmap->w - pIcon->GetBitmaps8()[0]->w - 2 + g_CameraMan.GetScreenOcclusion(which).m_X), yTextPos);
@@ -2132,7 +2181,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	// Draw actor picking crosshairs if applicable
 	if (m_ViewState[PoS] == ViewState::ActorSelect && m_IsActive[PoS] && m_IsHuman[PoS]) {
 		Vector center = g_CameraMan.ApplyZoomToScreenPos(m_ActorCursor[PoS] - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
-		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
+		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateSim(150) ? 6 : 8, g_YellowGlowColor);
 		// Add pixel glow area around it, in scene coordinates
 		g_PostProcessMan.RegisterGlowArea(m_ActorCursor[PoS], 10);
 		/* Crosshairs
@@ -2146,7 +2195,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	// AI point commands cursor
 	else if (m_ViewState[PoS] == ViewState::AIGoToPoint) {
 		Vector center = g_CameraMan.ApplyZoomToScreenPos(m_ActorCursor[PoS] - targetPos, Vector(static_cast<float>(pTargetBitmap->w), static_cast<float>(pTargetBitmap->h)), which);
-		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
+		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateSim(150) ? 6 : 8, g_YellowGlowColor);
 		circlefill(pTargetBitmap, center.m_X, center.m_Y, 2, g_YellowGlowColor);
 		//            putpixel(pTargetBitmap, center.m_X, center.m_Y, g_YellowGlowColor);
 		// Add pixel glow area around it, in scene coordinates
@@ -2209,7 +2258,7 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 
 			float radius = g_SceneMan.ShortestDistance(m_ActorCursor[PoS], m_ControlledActor[PoS]->GetPos(), true).GetMagnitude();
 
-			circle(pTargetBitmap, cursorDrawPos.m_X, cursorDrawPos.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
+			circle(pTargetBitmap, cursorDrawPos.m_X, cursorDrawPos.m_Y, m_CursorTimer.AlternateSim(150) ? 6 : 8, g_YellowGlowColor);
 			circlefill(pTargetBitmap, cursorDrawPos.m_X, cursorDrawPos.m_Y, 2, g_YellowGlowColor);
 
 			Vector unwrappedPos;
@@ -2274,8 +2323,12 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 		m_pEditorGUI[PoS]->Draw(pTargetBitmap, targetPos);
 
 	// Draw Banners
-	m_pBannerRed[PoS]->Draw(pTargetBitmap);
-	m_pBannerYellow[PoS]->Draw(pTargetBitmap);
+	if (m_pBannerRed[PoS]) {
+		m_pBannerRed[PoS]->Draw(pTargetBitmap);
+	}
+	if (m_pBannerYellow[PoS]) {
+		m_pBannerYellow[PoS]->Draw(pTargetBitmap);
+	}
 }
 
 void GameActivity::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
@@ -2286,16 +2339,17 @@ void GameActivity::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
 	int cursor = 0;
 	Vector landZone;
 
-	// Iterate through all players, drawing each currently used LZ cursor.
+	// Iterate through all local players, drawing each currently used LZ cursor.
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
-		if (!(m_IsActive[player] && m_IsHuman[player]))
+		if (!IsPlayerLocalHuman(player))
 			continue;
 
 		if (m_ViewState[player] == ViewState::LandingZoneSelect) {
 			int halfWidth = std::max(m_LZCursorWidth[player] / 2, 36);
 			int team = m_Team[player];
-			if (team == Teams::NoTeam)
+			if (team < Teams::TeamOne || team >= Teams::MaxTeamCount)
 				continue;
+			cursor = PlayerColorTable::GetMarkerIndexForTeam(team);
 			landZone = m_LandingZone[player] - targetPos;
 			// Cursor
 			draw_sprite(pTargetBitmap, m_aLZCursor[cursor][frame], landZone.m_X - halfWidth, landZone.m_Y - 48);
@@ -2324,6 +2378,7 @@ void GameActivity::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
 		if (!m_TeamActive[team])
 			continue;
 		char str[64];
+		cursor = PlayerColorTable::GetMarkerIndexForTeam(team);
 		for (std::deque<Delivery>::iterator itr = m_Deliveries[team].begin(); itr != m_Deliveries[team].end(); ++itr) {
 			int halfWidth = 24;
 			landZone = itr->landingZone - targetPos;

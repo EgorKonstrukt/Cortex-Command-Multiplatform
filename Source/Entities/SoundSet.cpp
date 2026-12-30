@@ -98,7 +98,7 @@ SoundData SoundSet::ReadAndGetSoundData(Reader& reader) {
 	SoundData soundData;
 
 	/// <summary>
-	/// Internal lambda function to load an audio file by path in as a ContentFile, which in turn loads it into FMOD, then returns SoundData for it in the outParam outSoundData.
+	/// Internal lambda function to load an audio file by path in as a ContentFile, which in turn loads it as an AudioClip, then returns SoundData for it in the outParam outSoundData.
 	/// </summary>
 	/// <param name="soundPath">The path to the sound file.</param>
 	auto readSoundFromPath = [&soundData, &reader](const std::string& soundPath) {
@@ -107,7 +107,7 @@ SoundData SoundSet::ReadAndGetSoundData(Reader& reader) {
 		/// As Serializable::Create(&reader) isn't being used here, we need to set our formatted reader position manually.
 		soundFile.SetFormattedReaderPosition("in file " + reader.GetCurrentFilePath() + " on line " + reader.GetCurrentFileLine());
 
-		FMOD::Sound* soundObject = soundFile.GetAsSound();
+		AudioClip* soundObject = soundFile.GetAsSound();
 		if (g_AudioMan.IsAudioEnabled() && !soundObject) {
 			reader.ReportError(std::string("Failed to load the sound from the file"));
 		}
@@ -171,7 +171,7 @@ void SoundSet::SaveSoundSelectionCycleMode(Writer& writer, SoundSelectionCycleMo
 
 void SoundSet::AddSound(const std::string& soundFilePath, const Vector& offset, float minimumAudibleDistance, float attenuationStartDistance, bool abortGameForInvalidSound) {
 	ContentFile soundFile(soundFilePath.c_str());
-	FMOD::Sound* soundObject = soundFile.GetAsSound(abortGameForInvalidSound, false);
+	AudioClip* soundObject = soundFile.GetAsSound(abortGameForInvalidSound, false);
 	if (!soundObject) {
 		return;
 	}
@@ -223,7 +223,7 @@ void SoundSet::GetFlattenedSoundData(std::vector<SoundData*>& flattenedSoundData
 	}
 }
 
-const SoundData* SoundSet::FindSoundData(const FMOD::Sound* sound) const {
+const SoundData* SoundSet::FindSoundData(const AudioClip* sound) const {
 	for (const SoundData& soundData: m_SoundData) {
 		if (soundData.SoundObject == sound) {
 			return &soundData;

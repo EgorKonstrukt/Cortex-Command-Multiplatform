@@ -1,5 +1,6 @@
 #include "GUI.h"
 #include "GUISlider.h"
+#include "UIAnimation.h"
 
 using namespace RTE;
 
@@ -225,14 +226,41 @@ void GUISlider::Draw(GUIScreen* Screen) {
 	int X = 0;
 	int Y = 0;
 
+	const bool largeTouchSlider = m_Orientation == Horizontal && m_Height >= 26;
+
 	if (m_Orientation == Horizontal) {
 		Y = m_Height / 2 - m_DrawBitmap->GetHeight() / 2;
 	} else {
 		X = m_Width / 2 - m_DrawBitmap->GetWidth() / 2;
 	}
 
+	// Procedural knob animation: springy scale-in on appearance, smooth growth while grabbed and an idle pulse.
+	const double now = UIAnimation::NowSeconds();
+	if (m_AnimLastSeen < 0.0 || now - m_AnimLastSeen > 0.18) {
+		m_AnimLastTime = static_cast<float>(now);
+		m_AnimPress = 0.0F;
+		m_AnimPrevGrabbed = m_KnobGrabbed;
+		m_AnimAppearStart = now + static_cast<double>(static_cast<float>((m_Y % 160 + 160) % 160) * 0.0005F);
+	}
+	m_AnimLastSeen = now;
+	const float deltaTime = UIAnimation::FrameDelta(m_AnimLastTime);
+	if (m_KnobGrabbed && !m_AnimPrevGrabbed) {
+		m_AnimGrabStart = now;
+	}
+	m_AnimPrevGrabbed = m_KnobGrabbed;
+	m_AnimPress = UIAnimation::ExpSmooth(m_AnimPress, m_KnobGrabbed ? 1.0F : 0.0F, 22.0F, deltaTime);
+	const float appear = UIAnimation::EaseOutCubic(static_cast<float>((now - m_AnimAppearStart) / 0.30));
+	const float pressPop = 1.0F + 0.10F * UIAnimation::EaseOutBack(UIAnimation::Clamp01(static_cast<float>((now - m_AnimGrabStart) / 0.25F))) * m_AnimPress;
+	const float knobScale = (0.70F + 0.30F * appear) * (1.0F + 0.14F * m_AnimPress) * (0.99F + 0.01F * UIAnimation::Pulse(static_cast<float>(now), 3.0F));
+
 	// Draw the base
-	Screen->DrawBitmap(m_DrawBitmap, m_X + X, m_Y + Y, nullptr);
+	if (largeTouchSlider) {
+		const int trackHeight = std::max(m_DrawBitmap->GetHeight(), m_Height / 3);
+		const int trackY = m_Height / 2 - trackHeight / 2;
+		m_DrawBitmap->DrawTransScaled(Screen->GetBitmap(), m_X, m_Y + trackY, m_Width, trackHeight);
+	} else {
+		Screen->DrawBitmap(m_DrawBitmap, m_X + X, m_Y + Y, nullptr);
+	}
 
 	// Draw the indicator
 	if (!m_KnobImage) {
@@ -246,7 +274,26 @@ void GUISlider::Draw(GUIScreen* Screen) {
 		Half = m_DrawBitmap->GetWidth() / 2;
 	}
 	if (m_Orientation == Horizontal) {
-		m_KnobImage->DrawTrans(Screen->GetBitmap(), m_X + m_KnobPosition, m_Y + Y + Half - m_KnobImage->GetHeight() / 2, nullptr);
+		if (largeTouchSlider) {
+			const int baseKnobHeight = std::max(m_KnobImage->GetHeight(), std::min(m_Height - 2, 34));
+			const int knobHeight = std::max(4, static_cast<int>(std::lround(static_cast<float>(baseKnobHeight) * knobScale * pressPop * 0.92F)));
+			const int knobWidth = std::max(m_KnobImage->GetWidth(), static_cast<int>(static_cast<float>(knobHeight) * 0.45F));
+			const int knobCenterX = m_X + m_KnobPosition + m_KnobSize / 2;
+			const int knobCenterY = m_Y + m_Height / 2;
+			m_KnobImage->DrawTransScaled(Screen->GetBitmap(), knobCenterX - knobWidth / 2, knobCenterY - knobHeight / 2, knobWidth, knobHeight);
+		} else {
+			const int baseW = m_KnobImage->GetWidth();
+			const int baseH = m_KnobImage->GetHeight();
+			const int drawW = std::max(2, static_cast<int>(std::lround(static_cast<float>(baseW) * knobScale * pressPop)));
+			const int drawH = std::max(2, static_cast<int>(std::lround(static_cast<float>(baseH) * knobScale * pressPop)));
+			const int centerX = m_X + m_KnobPosition + baseW / 2;
+			const int centerY = m_Y + Y + Half;
+			if (drawW == baseW && drawH == baseH) {
+				m_KnobImage->DrawTrans(Screen->GetBitmap(), m_X + m_KnobPosition, m_Y + Y + Half - baseH / 2, nullptr);
+			} else {
+				m_KnobImage->DrawTransScaled(Screen->GetBitmap(), centerX - drawW / 2, centerY - drawH / 2, drawW, drawH);
+			}
+		}
 	} else {
 		m_KnobImage->DrawTrans(Screen->GetBitmap(), m_X + X + Half - m_KnobImage->GetWidth() / 2, m_Y + m_KnobPosition, nullptr);
 	}

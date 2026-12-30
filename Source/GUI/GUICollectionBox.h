@@ -116,6 +116,7 @@ namespace RTE {
 		int m_DrawType;
 		unsigned long m_DrawColor;
 		GUIBitmap* m_DrawBitmap;
+		bool m_UsingCustomImage; //!< True when m_DrawBitmap was replaced with a caller-supplied image via SetDrawImage rather than a skin panel bitmap.
 
 		/// Create the button bitmap to draw.
 		void BuildBitmap();

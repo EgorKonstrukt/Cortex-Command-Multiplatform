@@ -15,7 +15,7 @@ SettingsInputGUI::SettingsInputGUI(GUIControlManager* parentControlManager) :
     m_GUIControlManager(parentControlManager) {
 	m_InputSettingsBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxInputSettings"));
 
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		std::string playerNum = std::to_string(player + 1);
 
 		m_PlayerInputSettingsBoxes[player].SelectedDeviceLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelP" + playerNum + "SelectedDevice"));
@@ -36,7 +36,7 @@ SettingsInputGUI::SettingsInputGUI(GUIControlManager* parentControlManager) :
 		m_PlayerInputSettingsBoxes[player].KeyboardSelectButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonP" + playerNum + "KeyboardSelect"));
 		m_PlayerInputSettingsBoxes[player].MouseSelectButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonP" + playerNum + "MouseSelect"));
 	}
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		UpdatePlayerSelectedDeviceLabel(player);
 		ShowOrHidePlayerInputDeviceSensitivityControls(player);
 	}
@@ -69,7 +69,7 @@ void SettingsInputGUI::CloseActiveDialogBox() {
 void SettingsInputGUI::ResetPlayerInputSettings(int player) {
 	if (m_PlayerInputSettingsBoxes.at(player).ResetControlsButton->GetText() == "Reset") {
 		// Only one player's reset button can be pending confirmation at a time, so cancel any other pending confirmations.
-		for (int otherPlayer = Players::PlayerOne; otherPlayer < Players::MaxPlayerCount; ++otherPlayer) {
+		for (int otherPlayer = Players::PlayerOne; otherPlayer < c_MaxLocalPlayerCount; ++otherPlayer) {
 			if (otherPlayer != player) {
 				m_PlayerInputSettingsBoxes.at(otherPlayer).ResetControlsButton->SetText("Reset");
 			}
@@ -172,7 +172,7 @@ void SettingsInputGUI::ShowOrHidePlayerInputDeviceSensitivityControls(int player
 }
 
 void SettingsInputGUI::UpdateMouseKeyboardSelectControls() {
-	for (int player = 0; player < MaxPlayerCount; player++) {
+	for (int player = 0; player < static_cast<int>(c_MaxLocalPlayerCount); player++) {
 		bool showControls = g_UInputMan.CheckMultiMouseKeyboardEnabled() && g_UInputMan.GetControlScheme(player)->GetDevice() == InputDevice::DEVICE_MOUSE_KEYB;
 		m_PlayerInputSettingsBoxes.at(player).KeyboardMouseSelectBox->SetVisible(showControls);
 		m_PlayerInputSettingsBoxes.at(player).KeyboardMouseSelectBox->SetEnabled(showControls);
@@ -185,7 +185,7 @@ void SettingsInputGUI::UpdatePlayerInputSensitivityControlValues(int player) {
 			break;
 		case InputDevice::DEVICE_MOUSE_KEYB:
 			// Mouse sensitivity is shared between all players.
-			for (int otherPlayer = Players::PlayerOne; otherPlayer < Players::MaxPlayerCount; ++otherPlayer) {
+			for (int otherPlayer = Players::PlayerOne; otherPlayer < c_MaxLocalPlayerCount; ++otherPlayer) {
 				if (g_UInputMan.GetControlScheme(otherPlayer)->GetDevice() == InputDevice::DEVICE_MOUSE_KEYB) {
 					m_PlayerInputSettingsBoxes.at(otherPlayer).SensitivitySlider->SetValue(static_cast<int>(g_UInputMan.GetMouseSensitivity() * 100));
 					m_PlayerInputSettingsBoxes.at(otherPlayer).SensitivityLabel->SetText("Mouse Sensitivity: " + std::to_string(m_PlayerInputSettingsBoxes.at(otherPlayer).SensitivitySlider->GetValue()));
@@ -273,7 +273,7 @@ void SettingsInputGUI::HandleInputEvents(GUIEvent& guiEvent) {
 		m_InputMappingConfigMenu->HandleInputEvents(guiEvent);
 		return;
 	}
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
 		if (guiEvent.GetType() == GUIEvent::Command) {
 			if (guiEvent.GetControl() == m_PlayerInputSettingsBoxes[player].NextDeviceButton) {
 				g_GUISound.ButtonPressSound()->Play();

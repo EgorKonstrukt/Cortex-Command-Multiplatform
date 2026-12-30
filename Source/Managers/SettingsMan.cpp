@@ -10,6 +10,7 @@
 #include "UInputMan.h"
 #include "System.h"
 #include "DeterminismChecker.h"
+#include "SimConfig.h"
 
 using namespace RTE;
 
@@ -37,6 +38,10 @@ void SettingsMan::Clear() {
 	m_TouchStickDeadzone = 0.14F;
 	m_TouchAutoFire = true;
 	m_TouchLeftHanded = false;
+	m_UIFrostedGlass = true;
+	m_UIMenuScale = 1.0F;
+	m_UIMenuScaleChanged = false;
+	m_ReopenSettingsAfterUIReload = false;
 
 	m_NetworkServerAddress = "127.0.0.1:8000";
 	m_PlayerNetworkName = "Dummy";
@@ -113,6 +118,8 @@ int SettingsMan::Initialize() {
 }
 
 void SettingsMan::UpdateSettingsFile() const {
+	// Never persist frozen match/deterministic SimConfig values into the user's Settings.ini.
+	SimConfig::PersistenceGuard persistenceGuard;
 	Writer settingsWriter(m_SettingsPath);
 	g_SettingsMan.Save(settingsWriter);
 }
@@ -176,6 +183,8 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("TouchStickDeadzone", { reader >> m_TouchStickDeadzone; SetTouchStickDeadzone(m_TouchStickDeadzone); });
 	MatchProperty("TouchAutoFire", { reader >> m_TouchAutoFire; });
 	MatchProperty("TouchLeftHanded", { reader >> m_TouchLeftHanded; });
+	MatchProperty("UIFrostedGlass", { reader >> m_UIFrostedGlass; });
+	MatchProperty("UIMenuScale", { reader >> m_UIMenuScale; SetUIMenuScale(m_UIMenuScale); m_UIMenuScaleChanged = false; });
 	MatchProperty("ScreenShakeStrength", { reader >> g_CameraMan.m_ScreenShakeStrength; });
 	MatchProperty("ScreenShakeDecay", { reader >> g_CameraMan.m_ScreenShakeDecay; });
 	MatchProperty("MaxScreenShakeTime", { reader >> g_CameraMan.m_MaxScreenShakeTime; });
@@ -231,7 +240,8 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("ForceDisableMultimouse", { reader >> g_UInputMan.m_ForceDisableMultiMouseKeyboard; });
 	MatchProperty("MouseSensitivity", { reader >> g_UInputMan.m_MouseSensitivity; });
 	MatchForwards("Player1Scheme") MatchForwards("Player2Scheme") MatchForwards("Player3Scheme") MatchProperty("Player4Scheme", {
-		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+		// Offline input schemes are capped at the 4 local screens; logical slots 5-16 are remote/lockstep driven.
+		for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 			std::string playerNum = std::to_string(player + 1);
 			if (propName == "Player" + playerNum + "Scheme") {
 				g_UInputMan.m_ControlScheme[player].Reset();
@@ -309,6 +319,8 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("TouchStickDeadzone", m_TouchStickDeadzone);
 	writer.NewPropertyWithValue("TouchAutoFire", m_TouchAutoFire);
 	writer.NewPropertyWithValue("TouchLeftHanded", m_TouchLeftHanded);
+	writer.NewPropertyWithValue("UIFrostedGlass", m_UIFrostedGlass);
+	writer.NewPropertyWithValue("UIMenuScale", m_UIMenuScale);
 
 	writer.NewLine(false, 2);
 	writer.NewDivider(false);
@@ -435,7 +447,7 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewLineString("// Input Devices:  0 = Keyboard Only, 1 = Mouse + Keyboard, 2 = Gamepad One, 3 = Gamepad Two, , 4 = Gamepad Three, 5 = Gamepad Four");
 	writer.NewLineString("// Scheme Presets: 0 = No Preset, 1 = Arrow Keys, 2 = WASD Keys, 3 = Mouse + WASD Keys, 4 = Generic DPad, 5 = Generic Dual Analog, 6 = SNES, 7 = DualShock 4, 8 = XBox 360");
 
-	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; player++) {
+	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; player++) {
 		std::string playerNum = std::to_string(player + 1);
 		writer.NewLine(false, 2);
 		writer.NewDivider(false);

@@ -2,6 +2,7 @@
 
 #include "SoundSet.h"
 #include "SettingsMan.h"
+#include "Audio/AudioClip.h"
 
 using namespace RTE;
 
@@ -31,6 +32,11 @@ SoundContainer::~SoundContainer() {
 }
 
 void SoundContainer::Clear() {
+	if (!m_PlayingChannels.empty()) {
+		// Detach any channels still pointing at this container before dropping the bookkeeping so
+		// they never keep a dangling userData pointer.
+		g_AudioMan.DetachSoundContainerPlayingChannels(this);
+	}
 	m_TopLevelSoundSet = std::make_shared<SoundSet>();
 	m_TopLevelSoundSet->Destroy();
 
@@ -232,8 +238,7 @@ float SoundContainer::GetLength(LengthOfSoundType type) const {
 
 	float lengthMilliseconds = 0.0f;
 	for (const SoundData* selectedSoundData: flattenedSoundData) {
-		unsigned int length;
-		selectedSoundData->SoundObject->getLength(&length, FMOD_TIMEUNIT_MS);
+		const double length = (selectedSoundData && selectedSoundData->SoundObject) ? selectedSoundData->SoundObject->GetLengthInMilliseconds() : 0.0;
 		lengthMilliseconds = std::max(lengthMilliseconds, static_cast<float>(length));
 	}
 
@@ -255,7 +260,7 @@ std::vector<std::size_t> SoundContainer::GetSelectedSoundHashes() const {
 	return soundHashes;
 }
 
-const SoundData* SoundContainer::GetSoundDataForSound(const FMOD::Sound* sound) const {
+const SoundData* SoundContainer::GetSoundDataForSound(const AudioClip* sound) const {
 	return m_TopLevelSoundSet->FindSoundData(sound);
 }
 
@@ -331,28 +336,26 @@ void SoundContainer::FadeOut(int fadeOutTime) {
 	}
 }
 
-FMOD_RESULT SoundContainer::UpdateSoundProperties() {
-	FMOD_RESULT result = FMOD_OK;
+bool SoundContainer::UpdateSoundProperties() {
+	bool result = true;
 
 	std::vector<SoundData*> flattenedSoundData;
 	m_TopLevelSoundSet->GetFlattenedSoundData(flattenedSoundData, false);
 	for (SoundData* soundData: flattenedSoundData) {
-		FMOD_MODE soundMode = (m_Loops == 0) ? FMOD_LOOP_OFF : FMOD_LOOP_NORMAL;
-		if (m_Immobile) {
-			soundMode |= FMOD_2D;
-			m_AttenuationStartDistance = c_SoundMaxAudibleDistance;
-		} else if (g_AudioMan.GetSoundPanningEffectStrength() == 1.0F) {
-			soundMode |= FMOD_3D_INVERSEROLLOFF;
-		} else {
-			soundMode |= FMOD_3D_CUSTOMROLLOFF;
+		if (!soundData) {
+			result = false;
+			continue;
 		}
-
-		result = (result == FMOD_OK) ? soundData->SoundObject->setMode(soundMode) : result;
-		result = (result == FMOD_OK) ? soundData->SoundObject->setLoopCount(m_Loops) : result;
+		if (m_Immobile) {
+			m_AttenuationStartDistance = c_SoundMaxAudibleDistance;
+		}
+		if (!soundData->SoundObject || !soundData->SoundObject->IsLoaded()) {
+			result = false;
+			continue;
+		}
 		m_AttenuationStartDistance = std::clamp(m_AttenuationStartDistance, 0.0F, static_cast<float>(c_SoundMaxAudibleDistance) - soundData->MinimumAudibleDistance);
-		result = (result == FMOD_OK) ? soundData->SoundObject->set3DMinMaxDistance(soundData->MinimumAudibleDistance + m_AttenuationStartDistance, c_SoundMaxAudibleDistance) : result;
 	}
-	m_SoundPropertiesUpToDate = result == FMOD_OK;
+	m_SoundPropertiesUpToDate = result;
 
 	return result;
 }

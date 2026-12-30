@@ -18,6 +18,7 @@
 #include "GUIButton.h"
 
 #include "AllegroTools.h"
+#include "TouchUI.h"
 
 using namespace RTE;
 
@@ -49,7 +50,7 @@ void PauseMenuGUI::Clear() {
 
 void PauseMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuScreenSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuScreenSkin.ini");
+	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuScreenSkin.ini");
 	m_GUIControlManager->Load("Base.rte/GUIs/PauseMenuGUI.ini");
 
 	int rootBoxMaxWidth = g_WindowMan.FullyCoversAllDisplays() ? g_WindowMan.GetPrimaryWindowDisplayWidth() / g_WindowMan.GetResMultiplier() : g_WindowMan.GetResX();
@@ -66,15 +67,10 @@ void PauseMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_PauseMenuButtons[PauseMenuButton::ResumeButton] = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonResume"));
 
 	for (size_t pauseMenuButton = 0; pauseMenuButton < m_PauseMenuButtons.size(); ++pauseMenuButton) {
-		std::string buttonText = m_PauseMenuButtons[pauseMenuButton]->GetText();
-
-		std::transform(buttonText.begin(), buttonText.end(), buttonText.begin(), ::toupper);
+		const std::string buttonText = m_PauseMenuButtons[pauseMenuButton]->GetText();
 		m_ButtonHoveredText[pauseMenuButton] = buttonText;
-		std::transform(buttonText.begin(), buttonText.end(), buttonText.begin(), ::tolower);
 		m_ButtonUnhoveredText[pauseMenuButton] = buttonText;
-
 		m_PauseMenuButtons[pauseMenuButton]->SetText(m_ButtonUnhoveredText[pauseMenuButton]);
-		m_PauseMenuButtons[pauseMenuButton]->CenterInParent(true, false);
 	}
 
 	if (m_BackdropBitmap) {
@@ -88,24 +84,81 @@ void PauseMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_SaveLoadMenu = std::make_unique<SaveLoadMenuGUI>(guiScreen, guiInput, true);
 	m_SettingsMenu = std::make_unique<SettingsGUI>(guiScreen, guiInput, true);
 	m_ModManagerMenu = std::make_unique<ModManagerGUI>(guiScreen, guiInput, true);
+	LayoutTouchPauseMenu();
+}
+
+void PauseMenuGUI::LayoutTouchPauseMenu() {
+	if (!m_PauseMenuBox || !m_GUIControlManager) {
+		return;
+	}
+	m_PauseMenuBox->SetPositionAbs(0, 0, true);
+	m_PauseMenuBox->SetSize(g_WindowMan.GetResX(), g_WindowMan.GetResY());
+
+	const std::array<PauseMenuButton, 5> order = {
+	    PauseMenuButton::ResumeButton,
+	    PauseMenuButton::SettingsButton,
+	    PauseMenuButton::SaveOrLoadGameButton,
+	    PauseMenuButton::ModManagerButton,
+	    PauseMenuButton::BackToMainButton,
+	};
+	int visibleCount = 0;
+	for (const PauseMenuButton button: order) {
+		GUIButton* control = m_PauseMenuButtons[button];
+		if (control && control->GetVisible() && control->GetEnabled()) {
+			visibleCount++;
+		}
+	}
+	const int buttonWidth = TouchUI::S(440.0F);
+	const int buttonHeight = TouchUI::S(62.0F);
+	const int gap = TouchUI::S(12.0F);
+	const int totalHeight = visibleCount * buttonHeight + std::max(0, visibleCount - 1) * gap;
+	int y = (g_WindowMan.GetResY() - totalHeight) / 2;
+	const int x = (g_WindowMan.GetResX() - buttonWidth) / 2;
+	for (const PauseMenuButton button: order) {
+		GUIButton* control = m_PauseMenuButtons[button];
+		if (!control || !control->GetVisible() || !control->GetEnabled()) {
+			continue;
+		}
+		control->SetPositionAbs(x, y);
+		control->Resize(buttonWidth, buttonHeight);
+		control->SetText(m_ButtonUnhoveredText[button]);
+		y += buttonHeight + gap;
+	}
 }
 
 void PauseMenuGUI::SetBackButtonTargetName(const std::string& menuName) {
-	std::string newButtonText = "Back to " + menuName + " Menu";
-
-	std::transform(newButtonText.begin(), newButtonText.end(), newButtonText.begin(), ::toupper);
+	const std::string newButtonText = "Back to " + menuName + " Menu";
 	m_ButtonHoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
-	std::transform(newButtonText.begin(), newButtonText.end(), newButtonText.begin(), ::tolower);
 	m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
+	m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->SetText(newButtonText);
+	LayoutTouchPauseMenu();
+}
 
-	int newButtonWidth = m_GUIControlManager->GetSkin()->GetFont("FontMainMenu.png")->CalculateWidth(newButtonText) + 50;
+void PauseMenuGUI::PlayPauseEntrance() {
+	if (!m_PauseMenuBox) {
+		return;
+	}
+	m_GroupTransition.SnapToBase();
+	m_GroupTransition.Clear();
+	m_GroupTransition.Add(m_PauseMenuBox);
+	m_GroupTransition.StartShow(Vector(32.0F, 0.0F), 0.30F, true);
+}
 
-	m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->SetSize(newButtonWidth, m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->GetHeight());
-	m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->SetText(m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton]);
-	m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->CenterInParent(true, false);
+void PauseMenuGUI::BeginExitTransition(PauseMenuUpdateResult result) {
+	if (!m_PauseMenuBox) {
+		m_UpdateResult = result;
+		return;
+	}
+	m_PendingResult = result;
+	m_HasPendingResult = true;
+	m_GroupTransition.SnapToBase();
+	m_GroupTransition.Clear();
+	m_GroupTransition.Add(m_PauseMenuBox);
+	m_GroupTransition.StartHide(Vector(-30.0F, 0.0F), 0.14F);
 }
 
 void PauseMenuGUI::EnableOrDisablePauseMenuFeatures() {
+	PlayPauseEntrance();
 	bool disableModManager = true;
 
 	if (const Activity* activity = g_ActivityMan.GetActivity(); activity) {
@@ -118,10 +171,7 @@ void PauseMenuGUI::EnableOrDisablePauseMenuFeatures() {
 		modManagerButton->SetEnabled(!disableModManager);
 		modManagerButton->SetVisible(!disableModManager);
 
-		int yOffset = m_PauseMenuButtons[PauseMenuButton::ModManagerButton]->GetHeight();
-
-		m_PauseMenuButtons[PauseMenuButton::ResumeButton]->MoveRelative(0, yOffset * (disableModManager ? -1 : 1));
-		m_PauseMenuBox->MoveRelative(0, yOffset / 2 * -1);
+		LayoutTouchPauseMenu();
 
 		m_ModManagerButtonDisabled = disableModManager;
 	}
@@ -146,6 +196,21 @@ PauseMenuGUI::PauseMenuUpdateResult PauseMenuGUI::Update() {
 		return m_UpdateResult;
 	}
 
+	const float deltaTime = RTE::UIAnimation::FrameDelta(m_AnimLastTime);
+	m_GroupTransition.Update(deltaTime);
+	if (m_HasPendingResult) {
+		if (!m_GroupTransition.IsActive()) {
+			m_UpdateResult = m_PendingResult;
+			m_HasPendingResult = false;
+			m_GroupTransition.SnapToBase();
+			return m_UpdateResult;
+		}
+		return m_UpdateResult;
+	}
+	if (m_GroupTransition.IsHiding()) {
+		return m_UpdateResult;
+	}
+
 	bool backToMainScreen = false;
 
 	switch (m_ActiveMenuScreen) {
@@ -167,6 +232,12 @@ PauseMenuGUI::PauseMenuUpdateResult PauseMenuGUI::Update() {
 			break;
 	}
 	HandleBackNavigation(backToMainScreen);
+
+	if (m_UpdateResult != PauseMenuUpdateResult::NoEvent) {
+		const PauseMenuUpdateResult result = m_UpdateResult;
+		m_UpdateResult = PauseMenuUpdateResult::NoEvent;
+		BeginExitTransition(result);
+	}
 
 	return m_UpdateResult;
 }
@@ -244,11 +315,7 @@ void PauseMenuGUI::UpdateHoveredButton(const GUIButton* hoveredButton) {
 }
 
 void PauseMenuGUI::BlinkResumeButton() {
-	if (m_HoveredButton && m_HoveredButton == m_PauseMenuButtons[PauseMenuButton::ResumeButton]) {
-		m_PauseMenuButtons[PauseMenuButton::ResumeButton]->SetText(m_ResumeButtonBlinkTimer.AlternateReal(500) ? m_ButtonHoveredText[PauseMenuButton::ResumeButton] : "]" + m_ButtonHoveredText[PauseMenuButton::ResumeButton] + "[");
-	} else {
-		m_PauseMenuButtons[PauseMenuButton::ResumeButton]->SetText(m_ResumeButtonBlinkTimer.AlternateReal(500) ? m_ButtonUnhoveredText[PauseMenuButton::ResumeButton] : ">" + m_ButtonUnhoveredText[PauseMenuButton::ResumeButton] + "<");
-	}
+	m_PauseMenuButtons[PauseMenuButton::ResumeButton]->SetText(m_ButtonUnhoveredText[PauseMenuButton::ResumeButton]);
 }
 
 void PauseMenuGUI::Draw() {

@@ -47,6 +47,10 @@ namespace RTE {
 #pragma endregion
 
 	private:
+		/// Applies the touch-first Android layout.
+		void LayoutTouch();
+
+	private:
 		enum class ConfirmDialogMode {
 			None,
 			ConfirmOverwrite,

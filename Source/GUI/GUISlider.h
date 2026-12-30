@@ -154,6 +154,14 @@ namespace RTE {
 		int m_EndThickness;
 		int m_OldValue;
 
+		// Procedural knob animation state.
+		float m_AnimPress{0.0F};
+		float m_AnimLastTime{0.0F};
+		double m_AnimLastSeen{-1.0};
+		double m_AnimAppearStart{0.0};
+		double m_AnimGrabStart{0.0};
+		bool m_AnimPrevGrabbed{false};
+
 		/// Create the slider bitmap to draw.
 		void BuildBitmap();
 

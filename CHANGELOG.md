@@ -6,8 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-31
+
 <details><summary><b>Added</b></summary>
 
+- Open-source audio backend (card 12): vendored miniaudio 0.11.26 (public domain / MIT-0) and stb_vorbis 1.25 (public domain / MIT) under `external/sources/` with license texts in `Licences/`; new `Source/System/Audio/` layer (`AudioEngine`, `AudioClip`, `AudioChannel`, `AudioDsp`, `AudioVoiceManager`) implementing SFX/UI/Music buses, master volume/mute, global pitch include flags, channel volume/pitch/pan/mute/pause/loop/priority, manual 3D attenuation/panning with multi-listener support, fades and END callback dispatch, shared decoded clip cache, 128 real / 1024 virtual voice accounting, and WAV/FLAC/OGG/MP3 decoding; `ContentFile`, `SoundSet`, `SoundContainer`, and `AudioMan` rewired to opaque handles with public APIs/INI/Lua semantics preserved. First pass keeps DSP parameter objects for the SFX compressor, master limiter, music muffle lowpass, and per-channel distance lowpass while custom node-graph DSP processing remains a follow-up. `-headless -selftest` now exercises offline audio init/decode/buses/voice manager/fades/END/DSP setup.
+- Linux x86_64 release artifact (`CortexCommand-Linux-<version>.tar.gz`) produced by the `linux` job in `multiplatform-release.yml`, containing `CortexCommand`, filtered `Data/`, and `LICENSE`; the job smoke-runs the staged binary with `xvfb-run -a ./CortexCommand -headless -selftest` before creating the tar and verifies required/forbidden entries (including no proprietary audio artifacts) and the executable bit; included in sorted `SHA256SUMS.txt` and the GitHub Release.
+- Fail-closed self-hosted F-Droid binary repository publishing (`fdroid` job deployed via GitHub Pages Actions): separate `FDROID_REPO_*` signing keystore, robust prerelease skip policy, pinned `fdroidserver==2.4.6` in a temporary virtualenv (no Docker), preflight APK/site size guard (900 MiB APK / 950 MiB site budgets under the ~1 GiB Pages limit; the ~488 MB APK exceeds GitHub's 100 MB git file limit), fresh single-release repository per release (no archive; older APKs remain GitHub Release assets), `jarsigner -verify` (exit 0 required with `entry.jar` reporting `jar verified.`; known benign self-signed-key/no-timestamp/POSIX-attribute/`internal inconsistencies`/`JarInputStream` warnings tolerated; the OpenJDK 21 weak-algorithm notice accepted only for legacy `index.jar`/`index-v1.jar`; any unsigned result, error, or unknown warning fails) plus `.github/scripts/verify_fdroid_repo.py` index/version/hash/signer/metadata/Pages-layout verification, and `fdroid/`, `fastlane/metadata/android/`, `docs/fdroid/` repository assets and documentation. The former proprietary audio blocker was removed by card 12; official F-Droid still requires a source build recipe and owner approval.
 - Pathfinding and navigation overhaul, including jetpack/jump-aware pathfinding.  
 	Actors will now choose their path depending on how high they can jump, instead of always taking the shortest flying path. This will reduce instances of the AI getting stuck while trying to take paths that are impossible for them.  
 	Improvements to both `ACrab` and `AHuman` navigation. `ACrab`s are now aware of how to pathfind and navigate using their jetpack, and will use it where applicable. Actors are better at using their jetpack, and will use automovers if their jetpack is not sufficient to reach a destination.  
@@ -177,6 +182,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 <details><summary><b>Changed</b></summary>
 
+- Replaced the proprietary FMOD audio backend with vendored open-source miniaudio + stb_vorbis across Windows, Linux, macOS, and Android; removed FMOD headers/libraries/`fmod.jar` from build files, Meson options/rpaths, Android Gradle, build/packaging scripts, release workflows, credits, and the title-screen intro splash (the DataRealms logo intro now transitions directly into the slideshow). Build/packaging no longer requires an external audio DLL/shared library, and official F-Droid is no longer blocked by proprietary audio (source build recipe still required).
+
 - Improved navigation, making running and fast walkpaths much more consistent.
 
 - Increased fog-of-war resolution in all vanilla activities, and conquest, from 20x20 to 4x4.  
@@ -269,6 +276,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Fixed a crash on launch that could occur depending on what Microsoft Visual C++ Redistributable the user has installed.
 
+- Fixed miniaudio audio backend issues: SFX/UI/Music bus groups and channels are non-spatialized so listener movement cannot silence buses; headless mode now advances channels with deterministic 60 Hz software timing and retires channels instead of skipping `AudioMan::Update`, while the standalone selftest keeps offline PCM rendering (`renderOffline=true`) and headless software-timed channels create no native miniaudio sound nodes; virtual voices advance, fade, end and release their voice slots; clip sample rates and the engine's fixed stereo 48 kHz mix are configured consistently; bus pause is tracked separately from channel pause; ended sounds are not restarted when unpaused; channel audibility excludes master/bus mute and volume so muted music is not dropped; failed multi-sound playback rolls back already-started channels; missing/alternative-extension audio loads no longer cache null or leak duplicate clips; and the Android build cleans stale `jniLibs` (including old `libfmod*.so`) before copying current libraries.
+
 - Fixed an issue where palette index 255 was incorrectly showing as black.
 
 - Fixed instances of `CameraMan:GetScrollTarget()` and `CameraMan:SetScrollTarget()` supplying a player index instead of a screen index. This could prevent the functions from working properly, or at all, when playing as a player other than 1, potentially screwing up camera effects.
@@ -332,6 +341,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 </details>
 
 <details><summary><b>Removed</b></summary>
+
+- Removed the proprietary FMOD audio dependency, its splash screen and credits attribution, `fmod.dll`/`libfmod*`/`fmod.jar` packaging requirements, and FMOD build-system wiring (card 12).
 
 - Removed multiplayer. The existing multiplayer implementation was terrible and broken, and can be done better with multiple keyboard+mouse support plus an external client like Parsec or Steam Remote Play Together. In future, we will investigate whether it's feasible to build in a proper and more capable multiplayer solution.
 

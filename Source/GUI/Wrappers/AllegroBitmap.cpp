@@ -339,12 +339,173 @@ void AllegroBitmap::DrawTransScaled(GUIBitmap* destBitmap, int destX, int destY,
 	stretch_sprite(destination->GetBitmap(), sourceBitmap, physicalDestX, physicalDestY, physicalWidth, physicalHeight);
 }
 
+void AllegroBitmap::DrawTransScaledRect(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect) {
+	if (!m_Bitmap) {
+		return;
+	}
+	AllegroBitmap* destination = dynamic_cast<AllegroBitmap*>(destBitmap);
+	RTEAssert(destination && destination->GetBitmap(), "Null destination bitmap passed when trying to draw AllegroBitmap");
+	if (!destination || !destination->GetBitmap()) {
+		return;
+	}
+
+	const float destinationScale = destination->GetScale();
+	int sourceLeft = 0;
+	int sourceTop = 0;
+	int sourceRight = GetWidth();
+	int sourceBottom = GetHeight();
+	if (srcPosAndSizeRect) {
+		sourceLeft = srcPosAndSizeRect->left;
+		sourceTop = srcPosAndSizeRect->top;
+		sourceRight = srcPosAndSizeRect->right;
+		sourceBottom = srcPosAndSizeRect->bottom;
+	}
+	const int physicalSourceX = ToPhysical(sourceLeft, m_Scale);
+	const int physicalSourceY = ToPhysical(sourceTop, m_Scale);
+	const int physicalSourceWidth = ToPhysical(sourceRight - sourceLeft, m_Scale);
+	const int physicalSourceHeight = ToPhysical(sourceBottom - sourceTop, m_Scale);
+	const int physicalDestX = ToPhysical(destX, destinationScale);
+	const int physicalDestY = ToPhysical(destY, destinationScale);
+	const int physicalDestWidth = ToPhysical(width, destinationScale);
+	const int physicalDestHeight = ToPhysical(height, destinationScale);
+	if (physicalSourceWidth <= 0 || physicalSourceHeight <= 0 || physicalDestWidth <= 0 || physicalDestHeight <= 0) {
+		return;
+	}
+
+	destination->InvalidateConvertedBitmap();
+	BITMAP* sourceBitmap = GetBitmapForColorDepth(bitmap_color_depth(destination->GetBitmap()));
+	masked_stretch_blit(sourceBitmap, destination->GetBitmap(), physicalSourceX, physicalSourceY, physicalSourceWidth, physicalSourceHeight, physicalDestX, physicalDestY, physicalDestWidth, physicalDestHeight);
+}
+
 void AllegroBitmap::DrawLine(int x1, int y1, int x2, int y2, unsigned long color) {
 	if (!m_Bitmap) {
 		return;
 	}
 	InvalidateConvertedBitmap();
 	line(m_Bitmap, ToPhysical(x1, m_Scale), ToPhysical(y1, m_Scale), ToPhysical(x2, m_Scale), ToPhysical(y2, m_Scale), color);
+}
+
+void AllegroBitmap::MarkColorAsGlass(unsigned long color, unsigned char alpha) {
+	if (!m_Bitmap || bitmap_color_depth(m_Bitmap) != 32 || alpha == 0 || alpha == 255) {
+		return;
+	}
+	InvalidateConvertedBitmap();
+	const uint32_t rgb = static_cast<uint32_t>(color) & 0x00FFFFFFu;
+	const uint32_t marked = (static_cast<uint32_t>(alpha) << 24) | rgb;
+	for (int y = 0; y < m_Bitmap->h; ++y) {
+		uint32_t* row = reinterpret_cast<uint32_t*>(m_Bitmap->line[y]);
+		for (int x = 0; x < m_Bitmap->w; ++x) {
+			if ((row[x] & 0x00FFFFFFu) == rgb) {
+				row[x] = marked;
+			}
+		}
+	}
+}
+
+void AllegroBitmap::DrawGlassRectangle(int posX, int posY, int width, int height, unsigned long color, unsigned char alpha) {
+	if (!m_Bitmap || bitmap_color_depth(m_Bitmap) != 32 || alpha == 0 || alpha == 255) {
+		DrawRectangle(posX, posY, width, height, color, true);
+		return;
+	}
+	const int physicalX = ToPhysical(posX, m_Scale);
+	const int physicalY = ToPhysical(posY, m_Scale);
+	const int physicalWidth = ToPhysical(width, m_Scale);
+	const int physicalHeight = ToPhysical(height, m_Scale);
+	const int x1 = std::clamp(physicalX, 0, m_Bitmap->w);
+	const int y1 = std::clamp(physicalY, 0, m_Bitmap->h);
+	const int x2 = std::clamp(physicalX + physicalWidth, 0, m_Bitmap->w);
+	const int y2 = std::clamp(physicalY + physicalHeight, 0, m_Bitmap->h);
+	if (x1 >= x2 || y1 >= y2) {
+		return;
+	}
+	InvalidateConvertedBitmap();
+	const uint32_t marked = (static_cast<uint32_t>(alpha) << 24) | (static_cast<uint32_t>(color) & 0x00FFFFFFu);
+	for (int y = y1; y < y2; ++y) {
+		uint32_t* row = reinterpret_cast<uint32_t*>(m_Bitmap->line[y]);
+		for (int x = x1; x < x2; ++x) {
+			row[x] = marked;
+		}
+	}
+}
+
+void AllegroBitmap::DrawTransScaledRectFaded(GUIBitmap* destBitmap, int destX, int destY, int width, int height, GUIRect* srcPosAndSizeRect, float opacity) {
+	if (!m_Bitmap) {
+		return;
+	}
+	opacity = std::clamp(opacity, 0.0F, 1.0F);
+	if (opacity >= 0.996F) {
+		DrawTransScaledRect(destBitmap, destX, destY, width, height, srcPosAndSizeRect);
+		return;
+	}
+	if (opacity <= 0.004F) {
+		return;
+	}
+	AllegroBitmap* destination = dynamic_cast<AllegroBitmap*>(destBitmap);
+	if (!destination || !destination->GetBitmap()) {
+		return;
+	}
+	BITMAP* destinationBitmap = destination->GetBitmap();
+	BITMAP* sourceBitmap = GetBitmapForColorDepth(bitmap_color_depth(destinationBitmap));
+	if (!sourceBitmap || bitmap_color_depth(sourceBitmap) != 32 || bitmap_color_depth(destinationBitmap) != 32) {
+		DrawTransScaledRect(destBitmap, destX, destY, width, height, srcPosAndSizeRect);
+		return;
+	}
+
+	int sourceLeft = 0;
+	int sourceTop = 0;
+	int sourceRight = GetWidth();
+	int sourceBottom = GetHeight();
+	if (srcPosAndSizeRect) {
+		sourceLeft = srcPosAndSizeRect->left;
+		sourceTop = srcPosAndSizeRect->top;
+		sourceRight = srcPosAndSizeRect->right;
+		sourceBottom = srcPosAndSizeRect->bottom;
+	}
+	const int physicalSourceX = ToPhysical(sourceLeft, m_Scale);
+	const int physicalSourceY = ToPhysical(sourceTop, m_Scale);
+	const int physicalSourceWidth = std::max(1, ToPhysical(sourceRight - sourceLeft, m_Scale));
+	const int physicalSourceHeight = std::max(1, ToPhysical(sourceBottom - sourceTop, m_Scale));
+
+	const float destinationScale = destination->GetScale();
+	const int physicalDestX = ToPhysical(destX, destinationScale);
+	const int physicalDestY = ToPhysical(destY, destinationScale);
+	const int physicalDestWidth = ToPhysical(width, destinationScale);
+	const int physicalDestHeight = ToPhysical(height, destinationScale);
+	if (physicalDestWidth <= 0 || physicalDestHeight <= 0) {
+		return;
+	}
+
+	const uint32_t opaqueAlpha = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(opacity * 255.0F)), 1, 254));
+	const int startX = std::clamp(physicalDestX, 0, destinationBitmap->w);
+	const int endX = std::clamp(physicalDestX + physicalDestWidth, 0, destinationBitmap->w);
+	const int startY = std::clamp(physicalDestY, 0, destinationBitmap->h);
+	const int endY = std::clamp(physicalDestY + physicalDestHeight, 0, destinationBitmap->h);
+	if (startX >= endX || startY >= endY) {
+		return;
+	}
+	destination->InvalidateConvertedBitmap();
+	for (int y = startY; y < endY; ++y) {
+		const int sampleY = std::clamp(physicalSourceY + ((y - physicalDestY) * physicalSourceHeight) / physicalDestHeight, 0, sourceBitmap->h - 1);
+		const uint32_t* sourceRow = reinterpret_cast<const uint32_t*>(sourceBitmap->line[sampleY]);
+		uint32_t* destRow = reinterpret_cast<uint32_t*>(destinationBitmap->line[y]);
+		for (int x = startX; x < endX; ++x) {
+			const int sampleX = std::clamp(physicalSourceX + ((x - physicalDestX) * physicalSourceWidth) / physicalDestWidth, 0, sourceBitmap->w - 1);
+			const uint32_t pixel = sourceRow[sampleX];
+			if (pixel == 0) {
+				continue;
+			}
+			const uint32_t sourceAlpha = (pixel >> 24) & 0xFFU;
+			const uint32_t rgb = pixel & 0x00FFFFFFU;
+			uint32_t fadedAlpha = opaqueAlpha;
+			if (sourceAlpha > 0 && sourceAlpha < 255) {
+				// Frosted glass marker: scale its marker alpha so panels fade more transparently in sync.
+				fadedAlpha = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(static_cast<float>(sourceAlpha) * opacity)), 1, 254));
+			} else if (sourceAlpha == 0 && rgb == 0) {
+				continue;
+			}
+			destRow[x] = (fadedAlpha << 24) | rgb;
+		}
+	}
 }
 
 void AllegroBitmap::DrawRectangle(int posX, int posY, int width, int height, unsigned long color, bool filled) {

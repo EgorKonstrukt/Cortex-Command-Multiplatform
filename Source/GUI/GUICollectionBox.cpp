@@ -12,6 +12,7 @@ GUICollectionBox::GUICollectionBox(GUIManager* Manager, GUIControlManager* Contr
 	m_DrawType = Color;
 	m_DrawColor = 0;
 	m_DrawBitmap = nullptr;
+	m_UsingCustomImage = false;
 
 	m_IsContainer = true; // We are a container
 }
@@ -95,6 +96,7 @@ void GUICollectionBox::BuildBitmap() {
 
 	// Create a new bitmap.
 	m_DrawBitmap = m_Skin->CreateBitmap(m_Width, m_Height);
+	m_UsingCustomImage = false;
 
 	// Create the button image
 	m_Skin->BuildStandardRect(m_DrawBitmap, "CollectionBox_Panel", 0, 0, m_Width, m_Height);
@@ -103,17 +105,39 @@ void GUICollectionBox::BuildBitmap() {
 void GUICollectionBox::Draw(GUIScreen* Screen) {
 	if (m_DrawBackground) {
 		if (m_DrawType == Color) {
-			Screen->GetBitmap()->DrawRectangle(m_X, m_Y, m_Width, m_Height, m_Skin->ConvertColor(m_DrawColor, Screen->GetBitmap()->GetColorDepth()), true);
+			const int colorDepth = Screen->GetBitmap()->GetColorDepth();
+			Screen->GetBitmap()->DrawRectangle(m_X, m_Y, m_Width, m_Height, m_Skin->ConvertColor(m_DrawColor, colorDepth), true);
+			if (m_DrawColor > 255 && m_Width >= 40 && m_Height >= 24) {
+				Screen->GetBitmap()->DrawRectangle(m_X, m_Y, m_Width, m_Height, m_Skin->ConvertColor(makecol(24, 28, 55), colorDepth), false);
+			}
 		} else if (m_DrawType == Image) {
 			if (m_DrawBitmap && m_DrawBackground) {
+				const int colorDepth = Screen->GetBitmap()->GetColorDepth();
+				// Caller-supplied icon images (e.g. activity-config player cells) keep a flat color backdrop so the cell grid
+				// stays visually aligned and consistent instead of leaving a floating icon in a gap.
+				const bool hasColorBackdrop = m_UsingCustomImage && m_DrawColor > 255;
+				if (hasColorBackdrop) {
+					Screen->GetBitmap()->DrawRectangle(m_X, m_Y, m_Width, m_Height, m_Skin->ConvertColor(m_DrawColor, colorDepth), true);
+				}
 				// Setup the clipping
 				Screen->GetBitmap()->SetClipRect(GetRect());
-
-				// Draw the image
-				m_DrawBitmap->DrawTrans(Screen->GetBitmap(), m_X, m_Y, 0);
+				// Unified layouts resize icon and preview boxes; scale the image to fit while keeping aspect ratio.
+				const int bitmapWidth = m_DrawBitmap->GetWidth();
+				const int bitmapHeight = m_DrawBitmap->GetHeight();
+				if (bitmapWidth > 0 && bitmapHeight > 0 && (bitmapWidth != m_Width || bitmapHeight != m_Height)) {
+					const float scale = std::min(static_cast<float>(m_Width) / static_cast<float>(bitmapWidth), static_cast<float>(m_Height) / static_cast<float>(bitmapHeight));
+					const int destWidth = std::max(1, static_cast<int>(std::lround(static_cast<float>(bitmapWidth) * scale)));
+					const int destHeight = std::max(1, static_cast<int>(std::lround(static_cast<float>(bitmapHeight) * scale)));
+					m_DrawBitmap->DrawTransScaled(Screen->GetBitmap(), m_X + (m_Width - destWidth) / 2, m_Y + (m_Height - destHeight) / 2, destWidth, destHeight);
+				} else {
+					m_DrawBitmap->DrawTrans(Screen->GetBitmap(), m_X, m_Y, 0);
+				}
 
 				// Get rid of clipping
 				Screen->GetBitmap()->SetClipRect(0);
+				if (hasColorBackdrop) {
+					Screen->GetBitmap()->DrawRectangle(m_X, m_Y, m_Width, m_Height, m_Skin->ConvertColor(makecol(24, 28, 55), colorDepth), false);
+				}
 			}
 		} else if (m_DrawType == Panel && m_DrawBackground) {
 			if (m_DrawBitmap) {
@@ -225,6 +249,7 @@ void GUICollectionBox::SetDrawImage(GUIBitmap* Bitmap) {
 	delete m_DrawBitmap;
 
 	m_DrawBitmap = Bitmap;
+	m_UsingCustomImage = true;
 }
 
 void GUICollectionBox::SetDrawBackground(bool DrawBack) {

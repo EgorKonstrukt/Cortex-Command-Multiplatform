@@ -15,6 +15,7 @@ Run this from the game's working directory. For example:
     python Tools/determinism_test.py --seeds 0 1 2 3
     python Tools/determinism_test.py --activity GAScripted "AI Battle" "Ketanot Hills" --until-over
     python Tools/determinism_test.py --seeds 0 1 2 3 4 5 6 7 --jobs 4
+    python Tools/determinism_test.py --seeds 0 1 2 --updates 1500 --verify-windowed --jobs 2 --scripted-inputs
 """
 
 import argparse
@@ -22,6 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -50,6 +52,94 @@ def write_test_settings(path):
     path.write_text("\n".join(lines) + "\n")
 
 
+# Input element bit positions from InputElements in Source/System/Constants.h.
+INPUT_L_LEFT = 2
+INPUT_L_RIGHT = 3
+INPUT_L_UP = 0
+INPUT_FIRE = 10
+INPUT_AIM = 11
+INPUT_JUMP = 14
+MAX_ELEMENT_MASK = (1 << 34) - 1
+
+
+def next_lcg(state):
+    """Deterministic 32-bit linear congruential generator used for script generation."""
+    state = (1664525 * state + 1013904223) & 0xFFFFFFFF
+    return state
+
+
+def generate_input_script(path, seed, scenario_name, updates):
+    """Generates a bounded, deterministic InputScript file for one scenario and seed."""
+    state = (zlib.crc32(scenario_name.encode("utf-8")) ^ ((seed + 1) * 2654435761)) & 0xFFFFFFFF
+    max_ticks = max(1, min(updates if updates is not None else 2000, 4000))
+    lines = [
+        "# Determinism test generated input script v1",
+        f"# scenario {scenario_name} seed {seed} ticks {max_ticks}",
+    ]
+    previous = {}
+    for tick in range(1, max_ticks + 1):
+        for slot in (0, 1):
+            state = next_lcg(state)
+            held = 0
+            if slot == 0 or (tick + slot) % 3 == 0:
+                phase = (tick + slot * 7) % 180
+                if 12 <= phase < 72 and phase % 4 != 0:
+                    held |= 1 << INPUT_L_RIGHT
+                elif 96 <= phase < 132:
+                    held |= 1 << INPUT_L_LEFT
+                if phase % 60 >= 20 and phase % 60 < 26:
+                    held |= 1 << INPUT_FIRE
+                if phase % 45 >= 5 and phase % 45 < 8:
+                    held |= 1 << INPUT_AIM
+                if phase % 90 == 10:
+                    held |= 1 << INPUT_JUMP
+                if slot == 1 and (state & 0x3F) == 1:
+                    held |= 1 << INPUT_L_UP
+            held &= MAX_ELEMENT_MASK
+            prev = previous.get(slot, 0)
+            pressed = held & ~prev
+            released = prev & ~held
+            previous[slot] = held
+
+            mouse_held = 0
+            mouse_pressed = 0
+            mouse_released = 0
+            previous_mouse = (tick // 30 + slot) % 4 == 1
+            if previous_mouse:
+                mouse_held = 1 << 1  # MOUSE_LEFT
+                if not ((tick - 1) // 30 + slot) % 4 == 1:
+                    mouse_pressed = mouse_held
+            elif ((tick - 1) // 30 + slot) % 4 == 1:
+                mouse_released = 1 << 1
+
+            move_x = 32767 if (held & (1 << INPUT_L_RIGHT)) else (-32767 if (held & (1 << INPUT_L_LEFT)) else 0)
+            move_y = 32767 if (held & (1 << INPUT_L_UP)) else 0
+            # Exercise the full int16 quantized analog range so sharp-aim thresholds are covered, not just a narrow band.
+            aim_x = int(state % 65535) - 32767
+            aim_y = int((state >> 16) % 65535) - 32767
+            cursor_state = next_lcg((state ^ ((tick * 0x9E3779B1) & 0xFFFFFFFF)) & 0xFFFFFFFF)
+            cursor_x = int(cursor_state % 65535) - 32767
+            cursor_y = int((cursor_state >> 16) % 65535) - 32767
+            delta_x = int((state >> 5) % 65) - 32
+            delta_y = int((state >> 13) % 65) - 32
+            abs_x = 480 + int((state >> 17) % 160) - 80
+            abs_y = 270 + int((state >> 21) % 120) - 60
+            mods = 16 if (tick // 90 + slot) % 5 == 0 else 0  # Shift
+
+            lines.append(
+                f"tick {tick} slot {slot}"
+                f" held={held} pressed={pressed} released={released}"
+                f" move={move_x},{move_y} aim={aim_x},{aim_y}"
+                f" cursor={cursor_x},{cursor_y} mdelta={delta_x},{delta_y}"
+                f" abs={abs_x},{abs_y}"
+                f" buttons={mouse_held},{mouse_pressed},{mouse_released}"
+                f" wheel={int((state >> 25) % 5) - 2} mods={mods} device=1 aimspeed=256"
+            )
+        if (tick % 120) == 0:
+            state = next_lcg(state)
+    path.write_text("\n".join(lines) + "\n")
+
+
 def run_game(exe, scenario_args, checker_args, headless, settings, timeout):
     """Runs the game through one scenario. Returns whether it finished properly, and what it reported if not."""
     args = [exe, *scenario_args, *checker_args]
@@ -73,10 +163,30 @@ def test_scenario(name, scenario_args, options, trace_dir):
     settings = trace_dir / (file_name + ".Settings.ini")
     write_test_settings(settings)
 
+    script_path = None
+    if options.input_script:
+        script_path = Path(options.input_script).resolve()
+        if not script_path.is_file():
+            print(f"{name}: FAILED, the input script '{script_path}' does not exist")
+            return False
+    elif options.scripted_inputs:
+        script_path = trace_dir / (file_name + ".inputscript")
+        seed = 0
+        if "-seed" in scenario_args:
+            seed_index = scenario_args.index("-seed")
+            if seed_index + 1 < len(scenario_args):
+                seed = int(scenario_args[seed_index + 1])
+        generate_input_script(script_path, seed, name, options.updates)
+        print(f"{name}: using generated input script {script_path.name}", flush=True)
+
+    run_args = list(scenario_args)
+    if script_path is not None:
+        run_args += ["-input-script", str(script_path)]
+
     mode = "windowed" if options.windowed else "headless"
 
     print(f"{name}: recording, {mode}...", flush=True)
-    finished, report = run_game(options.exe, scenario_args, ["-determinism-record", str(trace)], mode == "headless", settings, options.timeout)
+    finished, report = run_game(options.exe, run_args, ["-determinism-record", str(trace)], mode == "headless", settings, options.timeout)
     if not finished:
         print(f"{name}: FAILED, the recording run didn't finish properly\n{report}")
         return False
@@ -89,7 +199,7 @@ def test_scenario(name, scenario_args, options, trace_dir):
     verify_runs = [mode] * options.runs + (["windowed"] if options.verify_windowed else [])
     for run, mode in enumerate(verify_runs, start=1):
         print(f"{name}: verifying, {mode} run {run} of {len(verify_runs)}...", flush=True)
-        finished, report = run_game(options.exe, scenario_args, ["-determinism-verify", str(trace)], mode == "headless", settings, options.timeout)
+        finished, report = run_game(options.exe, run_args, ["-determinism-verify", str(trace)], mode == "headless", settings, options.timeout)
         if not finished:
             print(f"{name}: FAILED\n{report}")
             return False
@@ -112,6 +222,8 @@ def main():
     parser.add_argument("--activity", action="append", default=[], nargs=3, metavar=("TYPE", "ACTIVITY", "SCENE"), help="an Activity and Scene to run, can be given several times")
     parser.add_argument("--trace-dir", type=Path, help="where to keep the recorded traces, instead of a temporary directory")
     parser.add_argument("--timeout", type=int, default=1800, help="how many seconds a single run can take before it is given up on (default: %(default)s)")
+    parser.add_argument("--scripted-inputs", action="store_true", help="generate a deterministic -input-script per scenario/seed in the trace directory")
+    parser.add_argument("--input-script", type=Path, help="use this InputScript file for every scenario/seed instead of generating one with --scripted-inputs")
     options = parser.parse_args()
     options.exe = str(Path(options.exe).resolve())
 

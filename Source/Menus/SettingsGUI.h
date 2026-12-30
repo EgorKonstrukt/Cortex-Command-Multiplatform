@@ -5,9 +5,11 @@
 #include "SettingsInputGUI.h"
 #include "SettingsGameplayGUI.h"
 #include "SettingsMiscGUI.h"
+#include "UIGroupAnimation.h"
 
 #include <array>
 #include <memory>
+#include <vector>
 
 namespace RTE {
 
@@ -16,6 +18,12 @@ namespace RTE {
 	class GUIControlManager;
 	class GUIButton;
 	class GUITab;
+	class GUICollectionBox;
+	class GUIComboBox;
+	class GUICheckbox;
+	class GUISlider;
+	class GUILabel;
+	struct GUIEvent;
 
 	/// Handling for the settings menu screen composition and sub-menu interaction.
 	class SettingsGUI {
@@ -75,6 +83,72 @@ namespace RTE {
 		GUICollectionBox* m_SettingsTabberBox;
 		GUIButton* m_BackToMainButton;
 		std::array<GUITab*, SettingsMenuScreen::SettingsMenuCount> m_SettingsMenuTabs;
+
+		struct AndroidResolutionOption {
+			int Width{0};
+			int Height{0};
+			int Scale{2};
+		};
+
+		bool m_AndroidPauseSettings{false};
+		bool m_DesktopUIScalePendingApply{false};
+		std::vector<AndroidResolutionOption> m_AndroidResolutionOptions;
+		GUICollectionBox* m_AndroidDisplayBox{nullptr};
+		GUICollectionBox* m_AndroidControlsBox{nullptr};
+		GUIComboBox* m_AndroidResolutionCombo{nullptr};
+		GUICheckbox* m_AndroidFrostedGlassCheckbox{nullptr};
+		GUISlider* m_UIScaleSlider{nullptr};
+		GUILabel* m_UIScaleValueLabel{nullptr};
+		GUICheckbox* m_AndroidTouchAutoFire{nullptr};
+		GUICheckbox* m_AndroidTouchLeftHanded{nullptr};
+		GUISlider* m_AndroidTouchScaleSlider{nullptr};
+		GUISlider* m_AndroidTouchOpacitySlider{nullptr};
+		GUISlider* m_AndroidTouchAimSlider{nullptr};
+		GUISlider* m_AndroidTouchDeadzoneSlider{nullptr};
+		GUILabel* m_AndroidTouchScaleLabel{nullptr};
+		GUILabel* m_AndroidTouchOpacityLabel{nullptr};
+		GUILabel* m_AndroidTouchAimLabel{nullptr};
+		GUILabel* m_AndroidTouchDeadzoneLabel{nullptr};
+		GUIButton* m_AndroidResetControlsButton{nullptr};
+
+		// Procedural tab transition state.
+		GUICollectionBox* m_AndroidActiveContentBox{nullptr};
+		RTE::UIAnimation::GroupTransition m_AndroidTabOutTransition;
+		RTE::UIAnimation::GroupTransition m_AndroidTabInTransition;
+		bool m_AndroidTabSwitchPending{false};
+		SettingsMenuScreen m_AndroidPendingTab{VideoSettingsMenu};
+		int m_AndroidContentBaseX{0};
+		int m_AndroidContentBaseY{0};
+		int m_AndroidTabSlideDirection{1};
+		float m_AndroidAnimLastTime{0.0F};
+
+		/// Gets the content panel for a settings tab.
+		GUICollectionBox* GetAndroidContentBox(SettingsMenuScreen screen) const;
+
+		/// Applies a settings tab immediately, resetting any running transition.
+		void ApplyAndroidTabImmediate(SettingsMenuScreen activeMenu);
+
+		/// Finishes the tab hide phase and starts the new panel's entrance animation.
+		void CompleteAndroidTabSwitch();
+
+		/// Advances the settings tab transition animations.
+		void UpdateAndroidTabTransition(float deltaTime);
+
+		/// Builds the unified CCCP glass layout for the settings menu (desktop and Android).
+		void BuildAndroidTouchSettings();
+
+		/// Lays out a settings tab panel and its controls.
+		void LayoutAndroidSettingsPanel(GUIEvent* unused = nullptr);
+
+		/// Applies visibility of the custom tabs for the active settings screen.
+		void UpdateAndroidTabVisibility();
+
+		/// Refreshes slider value labels on the controls/display tabs.
+		void UpdateAndroidTouchValueLabels();
+
+		/// Handles events from the unified custom settings controls.
+		/// @return True if the event was consumed by a custom control.
+		bool HandleAndroidTouchEvent(GUIEvent& guiEvent);
 
 #pragma region Settings Menu Handling
 		/// Disables the settings menu tabber and back buttons. This is used when a settings sub-menu dialog box is active.

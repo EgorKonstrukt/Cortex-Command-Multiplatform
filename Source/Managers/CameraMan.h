@@ -42,7 +42,7 @@ namespace RTE {
 		/// Gets the offset (scroll position) of the terrain.
 		/// @param screenId Which screen you want to get the offset of.
 		/// @return The offset for the given screen.
-		Vector GetOffset(int screenId = 0) const { return m_Screens[screenId].Offset; }
+		Vector GetOffset(int screenId = 0) const { return (screenId >= 0 && screenId < c_MaxScreenCount) ? m_Screens[screenId].Offset : Vector(); }
 
 		/// Sets the offset (scroll position) of the terrain.
 		/// @param offset The new offset value.
@@ -51,7 +51,7 @@ namespace RTE {
 
 		/// Gets the difference in current offset and that of the Update() before.
 		/// @return The delta offset in pixels.
-		Vector GetDeltaOffset(int screenId = 0) const { return m_Screens[screenId].DeltaOffset; }
+		Vector GetDeltaOffset(int screenId = 0) const { return (screenId >= 0 && screenId < c_MaxScreenCount) ? m_Screens[screenId].DeltaOffset : Vector(); }
 
 		/// Gets the offset (scroll position) of the terrain, without taking wrapping into account.
 		/// @param screenId Which screen you want to get the offset of.
@@ -67,24 +67,32 @@ namespace RTE {
 		/// Gets the team associated with a specific screen.
 		/// @param screenId Which screen you want to get the team of.
 		/// @return The team associated with the screen.
-		int GetScreenTeam(int screenId = 0) const { return m_Screens[screenId].ScreenTeam; }
+		int GetScreenTeam(int screenId = 0) const { return (screenId >= 0 && screenId < c_MaxScreenCount) ? m_Screens[screenId].ScreenTeam : -1; }
 
 		/// Sets the team associated with a specific screen.
 		/// @param team The team to set the screen to.
 		/// @param screenId Which screen you want to set the team of.
-		void SetScreenTeam(int team, int screenId = 0) { m_Screens[screenId].ScreenTeam = team; }
+		void SetScreenTeam(int team, int screenId = 0) {
+			if (screenId >= 0 && screenId < c_MaxScreenCount) {
+				m_Screens[screenId].ScreenTeam = team;
+			}
+		}
 
 		/// Gets the amount that a specific screen is occluded by a GUI panel or something of the sort.
 		/// This will affect how the scroll target translates into the offset of the screen, in order to keep the target centered on the screen.
 		/// @param screenId Which screen you want to get the team of.
 		/// @return A vector indicating the screen occlusion amount.
-		Vector& GetScreenOcclusion(int screenId = 0) { return m_Screens[screenId].ScreenOcclusion; }
+		Vector& GetScreenOcclusion(int screenId = 0) { return (screenId >= 0 && screenId < c_MaxScreenCount) ? m_Screens[screenId].ScreenOcclusion : m_InvalidScreenOcclusion; }
 
 		/// Sets the amount that a specific screen is occluded by a GUI panel or something of the sort.
 		/// This will affect how the scroll target translates into the offset of the screen, in order to keep the target centered on the screen.
 		/// @param occlusion The amount of occlusion of the screen.
 		/// @param screenId Which screen you want to set the occlusion of.
-		void SetScreenOcclusion(const Vector& occlusion, int screenId = 0) { m_Screens[screenId].ScreenOcclusion = occlusion; }
+		void SetScreenOcclusion(const Vector& occlusion, int screenId = 0) {
+			if (screenId >= 0 && screenId < c_MaxScreenCount) {
+				m_Screens[screenId].ScreenOcclusion = occlusion;
+			}
+		}
 
 		/// Gets the currently set scroll target, i.e. where the center of the specific screen is trying to line up with.
 		/// @param screenId Which screen to get the target for.
@@ -205,17 +213,29 @@ namespace RTE {
 		/// Increases the magnitude of screen shake.
 		/// @param magnitude The amount of screen shake to add.
 		/// @param screenId Which screen you want to add screen-shake to.
-		void AddScreenShake(float magnitude, int screenId = 0) { m_Screens[screenId].ScreenShakeMagnitude += magnitude; }
+		void AddScreenShake(float magnitude, int screenId = 0) {
+			if (screenId >= 0 && screenId < c_MaxScreenCount) {
+				m_Screens[screenId].ScreenShakeMagnitude += magnitude;
+			}
+		}
 
 		/// Sets the magnitude of screen shake.
 		/// @param magnitude The amount of screen shake.
 		/// @param screenId Which screen you want to set screen-shake for.
-		void SetScreenShake(float magnitude, int screenId = 0) { m_Screens[screenId].ScreenShakeMagnitude = magnitude; }
+		void SetScreenShake(float magnitude, int screenId = 0) {
+			if (screenId >= 0 && screenId < c_MaxScreenCount) {
+				m_Screens[screenId].ScreenShakeMagnitude = magnitude;
+			}
+		}
 
 		/// Applies screen shake to be at least magnitude.
 		/// @param magnitude The amount of screen shake.
 		/// @param screenId Which screen you want to set screen-shake for.
-		void ApplyScreenShake(float magnitude, int screenId = 0) { m_Screens[screenId].ScreenShakeMagnitude = std::max(magnitude, m_Screens[screenId].ScreenShakeMagnitude); }
+		void ApplyScreenShake(float magnitude, int screenId = 0) {
+			if (screenId >= 0 && screenId < c_MaxScreenCount) {
+				m_Screens[screenId].ScreenShakeMagnitude = std::max(magnitude, m_Screens[screenId].ScreenShakeMagnitude);
+			}
+		}
 #pragma endregion
 
 #pragma region Concrete Methods
@@ -259,6 +279,7 @@ namespace RTE {
 		float m_DefaultShakeFromRecoilMaximum; //!< The maximum amount of screen shake recoil can cause, when screen shake is auto-calculated. This is ignored by per-firearm shake settings.
 
 		std::array<Screen, c_MaxScreenCount> m_Screens; //!< Array with the Screen of each player.
+		Vector m_InvalidScreenOcclusion; //!< Empty fallback returned by GetScreenOcclusion for invalid screen indices.
 
 		/// Clamps a zoom value to the allowed range for the given screen, taking the scene size into account so the view cannot zoom out beyond the scene.
 		/// @param zoom The zoom value to clamp.

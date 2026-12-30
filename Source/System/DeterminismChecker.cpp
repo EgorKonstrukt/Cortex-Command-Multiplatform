@@ -89,52 +89,83 @@ void DeterminismChecker::CheckpointSimState(std::string_view label) {
 }
 
 void DeterminismChecker::CheckpointSimState(std::string_view label, bool checkSceneLayers) {
-	Checkpoint(std::format("{} - RNG", label), g_RandomGenerator.PeekNext());
-
-	Checkpoint(std::format("{} - Master Lua state RNG", label), g_LuaMan.GetMasterScriptState().GetRandomGenerator().PeekNext());
-	const LuaStatesArray& luaStates = g_LuaMan.GetThreadedScriptStates();
-	for (size_t i = 0; i < luaStates.size(); ++i) {
-		Checkpoint(std::format("{} - Lua state {} RNG", label, i), luaStates[i].GetRandomGenerator().PeekNext());
-	}
-
-	StateHasher movableObjectsHasher;
-	g_MovableMan.HashState(movableObjectsHasher);
-	Checkpoint(std::format("{} - MovableObjects", label), movableObjectsHasher.GetHash());
-
-	if (const Activity* activity = g_ActivityMan.GetActivity()) {
-		StateHasher activityHasher;
-		activityHasher.Add(activity->GetActivityState());
-		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
-			activityHasher.Add(activity->GetTeamFunds(team));
-		}
-		Checkpoint(std::format("{} - Activity", label), activityHasher.GetHash());
-	}
-
-	if (checkSceneLayers) {
-		CheckpointSceneLayers(label);
-	}
+	Checkpoint(label, ComputeSimStateHash(checkSceneLayers));
 }
 
-void DeterminismChecker::CheckpointSceneLayers(std::string_view label) {
+uint64_t DeterminismChecker::ComputeSimStateHash(bool includeSceneLayers) {
+	StateHasher hasher;
+
+	hasher.Add(g_RandomGenerator.PeekNext());
+
+	hasher.Add(g_LuaMan.GetMasterScriptState().GetRandomGenerator().PeekNext());
+	const LuaStatesArray& luaStates = g_LuaMan.GetThreadedScriptStates();
+	hasher.Add(static_cast<uint32_t>(luaStates.size()));
+	for (size_t i = 0; i < luaStates.size(); ++i) {
+		hasher.Add(static_cast<uint32_t>(i));
+		hasher.Add(luaStates[i].GetRandomGenerator().PeekNext());
+	}
+
+	g_MovableMan.HashState(hasher);
+
+	const Activity* activity = g_ActivityMan.GetActivity();
+	hasher.Add(activity != nullptr);
+	if (activity) {
+		hasher.Add(activity->GetActivityState());
+		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+			hasher.Add(activity->GetTeamFunds(team));
+		}
+		// Player roster (frozen match config): active/human/remote flags, team and local screen.
+		// Presentation-only color is intentionally excluded from simulation state.
+		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+			hasher.Add(static_cast<int32_t>(activity->PlayerActive(player)));
+			hasher.Add(static_cast<int32_t>(activity->PlayerHuman(player)));
+			hasher.Add(static_cast<int32_t>(activity->IsPlayerRemote(player)));
+			hasher.Add(static_cast<int32_t>(activity->GetTeamOfPlayer(player)));
+			hasher.Add(static_cast<int32_t>(activity->ScreenOfPlayer(player)));
+		}
+	}
+
+	if (includeSceneLayers) {
+		HashSceneLayers(hasher);
+	}
+
+	return hasher.GetHash();
+}
+
+void DeterminismChecker::HashSceneLayers(StateHasher& hasher) {
 	Scene* scene = g_SceneMan.GetScene();
+	hasher.Add(scene != nullptr);
 	if (!scene) {
 		return;
 	}
 
-	auto hashBitmap = [](BITMAP* bitmap) {
-		StateHasher hasher;
-		size_t bytesPerLine = static_cast<size_t>(bitmap->w) * (bitmap_color_depth(bitmap) / 8);
+	auto hashBitmap = [&hasher](BITMAP* bitmap) {
+		hasher.Add(bitmap != nullptr);
+		if (!bitmap) {
+			return;
+		}
+		hasher.Add(static_cast<int32_t>(bitmap->w));
+		hasher.Add(static_cast<int32_t>(bitmap->h));
+		const size_t bytesPerLine = static_cast<size_t>(bitmap->w) * (bitmap_color_depth(bitmap) / 8);
 		for (int y = 0; y < bitmap->h; ++y) {
 			hasher.AddBytes(bitmap->line[y], bytesPerLine);
 		}
-		return hasher.GetHash();
 	};
 
-	Checkpoint(std::format("{} - Terrain material", label), hashBitmap(scene->GetTerrain()->GetMaterialBitmap()));
+	hashBitmap(scene->GetTerrain() ? scene->GetTerrain()->GetMaterialBitmap() : nullptr);
 
+	// Only existing (lazily allocated) per-team unseen layers are hashed; absent layers contribute nothing.
+	uint32_t existingUnseenLayerCount = 0;
+	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		if (scene->GetUnseenLayer(team) != nullptr) {
+			existingUnseenLayerCount++;
+		}
+	}
+	hasher.Add(existingUnseenLayerCount);
 	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
 		if (const SceneLayer* unseenLayer = scene->GetUnseenLayer(team)) {
-			Checkpoint(std::format("{} - Team {} unseen layer", label, team + 1), hashBitmap(unseenLayer->GetBitmap()));
+			hasher.Add(static_cast<int32_t>(team));
+			hashBitmap(unseenLayer->GetBitmap());
 		}
 	}
 }

@@ -33,8 +33,9 @@ Reader::Reader(const std::string& fileName, bool overwrites, const ProgressCallb
 	Create(fileName, overwrites, progressCallback, failOK);
 }
 
-Reader::Reader(std::unique_ptr<std::istream>&& stream, const std::string& fileName, bool overwrites, const ProgressCallback& progressCallback, bool failOK) {
+Reader::Reader(std::unique_ptr<std::istream>&& stream, const std::string& fileName, bool overwrites, const ProgressCallback& progressCallback, bool failOK, bool nonModulePath) {
 	Clear();
+	m_NonModulePath = nonModulePath;
 	Create(std::move(stream), fileName, overwrites, progressCallback, failOK);
 }
 
@@ -42,7 +43,7 @@ int Reader::Create(const std::string& fileName, bool overwrites, const ProgressC
 	if (fileName.empty()) {
 		return -1;
 	}
-	
+
 	if (m_NonModulePath) {
 		m_FilePath = std::filesystem::path(fileName).generic_string();
 		// Associate non-module paths with Base to prevent implosions when dealing with creating Entities.
@@ -56,7 +57,7 @@ int Reader::Create(const std::string& fileName, bool overwrites, const ProgressC
 		m_DataModuleName = g_PresetMan.GetModuleNameFromPath(m_FilePath);
 		m_DataModuleID = g_PresetMan.GetModuleID(m_DataModuleName);
 	}
-	
+
 	return Create(std::make_unique<std::ifstream>(m_FilePath), fileName, overwrites, progressCallback, failOK);
 }
 

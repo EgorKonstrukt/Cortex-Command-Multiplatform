@@ -149,6 +149,13 @@ namespace RTE {
 		std::unique_ptr<GUIBitmap> m_Icon;
 		std::unique_ptr<GUIRect> m_BorderSizes;
 
+		// Procedural animation state.
+		float m_AnimHover{0.0F};
+		float m_AnimPress{0.0F};
+		float m_AnimLastTime{0.0F};
+		double m_AnimLastSeen{-1.0};
+		double m_AnimAppearStart{0.0};
+
 		/// Create the button bitmap to draw.
 		void BuildBitmap();
 	};

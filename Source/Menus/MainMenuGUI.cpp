@@ -8,6 +8,7 @@
 #include "ConsoleMan.h"
 
 #include "GameVersion.h"
+#include "TouchUI.h"
 
 #include "GUI.h"
 #include "AllegroScreen.h"
@@ -54,17 +55,17 @@ void MainMenuGUI::Clear() {
 
 void MainMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_MainMenuScreenGUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_MainMenuScreenGUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuScreenSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuScreenSkin.ini");
+	RTEAssert(m_MainMenuScreenGUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load the unified main menu skin");
 	m_MainMenuScreenGUIControlManager->Load("Base.rte/GUIs/MainMenuGUI.ini");
 
 	m_SubMenuScreenGUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_SubMenuScreenGUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuSubMenuSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
+	RTEAssert(m_SubMenuScreenGUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
 	m_SubMenuScreenGUIControlManager->Load("Base.rte/GUIs/MainMenuSubMenuGUI.ini");
 
 	m_RootBoxMaxWidth = g_WindowMan.FullyCoversAllDisplays() ? g_WindowMan.GetPrimaryWindowDisplayWidth() / g_WindowMan.GetResMultiplier() : g_WindowMan.GetResX();
 
 	GUICollectionBox* mainScreenRootBox = dynamic_cast<GUICollectionBox*>(m_MainMenuScreenGUIControlManager->GetControl("root"));
-	mainScreenRootBox->Resize(m_RootBoxMaxWidth, mainScreenRootBox->GetHeight());
+	mainScreenRootBox->Resize(m_RootBoxMaxWidth, g_WindowMan.GetResY());
 
 	GUICollectionBox* subMenuScreenRootBox = dynamic_cast<GUICollectionBox*>(m_SubMenuScreenGUIControlManager->GetControl("root"));
 	subMenuScreenRootBox->Resize(m_RootBoxMaxWidth, g_WindowMan.GetResY());
@@ -82,8 +83,9 @@ void MainMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_SettingsMenu = std::make_unique<SettingsGUI>(guiScreen, guiInput);
 	m_ModManagerMenu = std::make_unique<ModManagerGUI>(guiScreen, guiInput);
 
-	// Set the active screen to the settings screen otherwise we're at the main screen after reinitializing.
-	SetActiveMenuScreen(g_WindowMan.ResolutionChanged() ? MenuScreen::SettingsScreen : MenuScreen::MainScreen, false);
+	// Reopen the settings screen after resolution/UI scale changes; otherwise start at the main screen.
+	const bool reopenSettings = g_WindowMan.ResolutionChanged() || g_SettingsMan.ConsumeReopenSettingsAfterUIReload();
+	SetActiveMenuScreen(reopenSettings ? MenuScreen::SettingsScreen : MenuScreen::MainScreen, false);
 }
 
 void MainMenuGUI::CreateMainScreen() {
@@ -100,29 +102,79 @@ void MainMenuGUI::CreateMainScreen() {
 	m_MainMenuButtons[MenuButton::QuitButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonQuit"));
 	m_MainMenuButtons[MenuButton::ResumeButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonResume"));
 
-#ifdef __ANDROID__
-	// Game editors are desktop tools; hide them on touch devices and close the gap in the main menu.
-	m_MainMenuButtons[MenuButton::EditorsButton]->SetVisible(false);
-	m_MainMenuButtons[MenuButton::EditorsButton]->SetEnabled(false);
-	m_MainMenuButtons[MenuButton::CreditsButton]->MoveRelative(0, -20);
-	m_MainMenuButtons[MenuButton::QuitButton]->MoveRelative(0, -20);
-	m_MainMenuButtons[MenuButton::ResumeButton]->MoveRelative(0, -20);
-#endif
-
-	for (int mainScreenButton = MenuButton::MetaGameButton; mainScreenButton <= MenuButton::ResumeButton; ++mainScreenButton) {
-		m_MainMenuButtons.at(mainScreenButton)->CenterInParent(true, false);
-		std::string buttonText = m_MainMenuButtons.at(mainScreenButton)->GetText();
-		std::transform(buttonText.begin(), buttonText.end(), buttonText.begin(), ::toupper);
-		m_MainScreenButtonHoveredText.at(mainScreenButton) = buttonText;
-		std::transform(buttonText.begin(), buttonText.end(), buttonText.begin(), ::tolower);
-		m_MainScreenButtonUnhoveredText.at(mainScreenButton) = buttonText;
-
-		m_MainMenuButtons.at(mainScreenButton)->SetText(m_MainScreenButtonUnhoveredText.at(mainScreenButton));
+	if (UI::IsTouchInterface()) {
+		// Game editors are desktop tools; hide them on touch devices.
+		m_MainMenuButtons[MenuButton::EditorsButton]->SetVisible(false);
+		m_MainMenuButtons[MenuButton::EditorsButton]->SetEnabled(false);
 	}
-
+	for (int mainScreenButton = MenuButton::MetaGameButton; mainScreenButton <= MenuButton::ResumeButton; ++mainScreenButton) {
+		const std::string buttonText = m_MainMenuButtons.at(mainScreenButton)->GetText();
+		m_MainScreenButtonHoveredText.at(mainScreenButton) = buttonText;
+		m_MainScreenButtonUnhoveredText.at(mainScreenButton) = buttonText;
+		m_MainMenuButtons.at(mainScreenButton)->SetText(buttonText);
+	}
 	m_VersionLabel = dynamic_cast<GUILabel*>(m_MainMenuScreenGUIControlManager->GetControl("VersionLabel"));
 	m_VersionLabel->SetText("Community Project\nv" + c_GameVersion.str());
-	m_VersionLabel->SetPositionAbs(10, g_WindowMan.GetResY() - m_VersionLabel->GetTextHeight() - 5);
+	m_VersionLabel->SetFont(m_MainMenuScreenGUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
+	LayoutTouchMainScreen();
+}
+
+void MainMenuGUI::LayoutTouchMainScreen() {
+	GUICollectionBox* mainScreen = m_MainMenuScreens[MenuScreen::MainScreen];
+	if (!mainScreen) {
+		return;
+	}
+	mainScreen->SetPositionAbs(0, 0, true);
+	mainScreen->SetSize(g_WindowMan.GetResX(), g_WindowMan.GetResY());
+
+	std::vector<MenuButton> order = {
+	    MenuButton::ResumeButton,
+	    MenuButton::MetaGameButton,
+	    MenuButton::ScenarioButton,
+	    MenuButton::SaveOrLoadGameButton,
+	    MenuButton::SettingsButton,
+	    MenuButton::ModManagerButton,
+	    MenuButton::CreditsButton,
+	};
+	if (!UI::IsTouchInterface()) {
+		order.push_back(MenuButton::EditorsButton);
+	}
+	order.push_back(MenuButton::QuitButton);
+	int visibleCount = 0;
+	for (const MenuButton button: order) {
+		GUIButton* control = m_MainMenuButtons[button];
+		if (control && control->GetVisible() && control->GetEnabled()) {
+			visibleCount++;
+		}
+	}
+	if (visibleCount <= 0) {
+		return;
+	}
+	// Centered column under the original full-size logo. Buttons dynamically shrink slightly if Resume + all desktop buttons are visible.
+	const int buttonWidth = TouchUI::S(380.0F);
+	const int topLimit = TouchUI::Y(128.0F);
+	const int bottomLimit = TouchUI::Y(592.0F);
+	const int gap = TouchUI::S(visibleCount > 8 ? 6.0F : 8.0F);
+	const int availableHeight = std::max(1, bottomLimit - topLimit);
+	const int buttonHeight = std::min(TouchUI::S(46.0F), std::max(TouchUI::S(28.0F), (availableHeight - gap * (visibleCount - 1)) / visibleCount));
+	const int totalHeight = visibleCount * buttonHeight + std::max(0, visibleCount - 1) * gap;
+	int y = std::max(topLimit, topLimit + ((bottomLimit - topLimit) - totalHeight) / 2);
+	const int x = (g_WindowMan.GetResX() - buttonWidth) / 2;
+	for (const MenuButton button: order) {
+		GUIButton* control = m_MainMenuButtons[button];
+		if (!control || !control->GetVisible() || !control->GetEnabled()) {
+			continue;
+		}
+		control->SetPositionAbs(x, y);
+		control->Resize(buttonWidth, buttonHeight);
+		control->SetText(m_MainScreenButtonUnhoveredText[button]);
+		y += buttonHeight + gap;
+	}
+
+	if (m_VersionLabel) {
+		m_VersionLabel->SetPositionAbs(TouchUI::X(16.0F), TouchUI::Y(546.0F));
+		m_VersionLabel->Resize(TouchUI::S(300.0F), TouchUI::S(46.0F));
+	}
 }
 
 void MainMenuGUI::CreateMetaGameNoticeScreen() {
@@ -131,6 +183,17 @@ void MainMenuGUI::CreateMetaGameNoticeScreen() {
 
 	m_MainMenuButtons[MenuButton::PlayTutorialButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("ButtonTutorial"));
 	m_MainMenuButtons[MenuButton::MetaGameContinueButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("ButtonContinue"));
+	m_MainMenuScreens[MenuScreen::MetaGameNoticeScreen]->SetPositionAbs(TouchUI::X(60.0F), TouchUI::Y(16.0F), true);
+	m_MainMenuScreens[MenuScreen::MetaGameNoticeScreen]->Resize(TouchUI::S(840.0F), TouchUI::S(568.0F));
+	if (GUILabel* metaLabel = dynamic_cast<GUILabel*>(m_SubMenuScreenGUIControlManager->GetControl("MetaLabel"))) {
+		metaLabel->SetPositionAbs(TouchUI::X(78.0F), TouchUI::Y(26.0F));
+		metaLabel->Resize(TouchUI::S(804.0F), TouchUI::S(336.0F));
+		metaLabel->SetFont(m_SubMenuScreenGUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
+	}
+	m_MainMenuButtons[MenuButton::PlayTutorialButton]->SetPositionAbs(TouchUI::X(300.0F), TouchUI::Y(380.0F));
+	m_MainMenuButtons[MenuButton::PlayTutorialButton]->Resize(TouchUI::S(360.0F), TouchUI::S(54.0F));
+	m_MainMenuButtons[MenuButton::MetaGameContinueButton]->SetPositionAbs(TouchUI::X(300.0F), TouchUI::Y(444.0F));
+	m_MainMenuButtons[MenuButton::MetaGameContinueButton]->Resize(TouchUI::S(360.0F), TouchUI::S(54.0F));
 }
 
 void MainMenuGUI::CreateEditorsScreen() {
@@ -142,6 +205,25 @@ void MainMenuGUI::CreateEditorsScreen() {
 	m_MainMenuButtons[MenuButton::AssemblyEditorButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("ButtonAssemblyEditor"));
 	m_MainMenuButtons[MenuButton::GibEditorButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("ButtonGibPlacement"));
 	m_MainMenuButtons[MenuButton::ActorEditorButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("ButtonActorEditor"));
+
+	// Unified glass panel layout for the desktop editor chooser.
+	m_MainMenuScreens[MenuScreen::EditorScreen]->SetPositionAbs(TouchUI::X(170.0F), TouchUI::Y(150.0F), true);
+	m_MainMenuScreens[MenuScreen::EditorScreen]->Resize(TouchUI::S(620.0F), TouchUI::S(330.0F));
+	const std::array<MenuButton, 5> editorButtons = {
+	    MenuButton::SceneEditorButton,
+	    MenuButton::AreaEditorButton,
+	    MenuButton::AssemblyEditorButton,
+	    MenuButton::GibEditorButton,
+	    MenuButton::ActorEditorButton,
+	};
+	int editorY = TouchUI::Y(188.0F);
+	for (const MenuButton button: editorButtons) {
+		if (GUIButton* control = m_MainMenuButtons[button]) {
+			control->SetPositionAbs(TouchUI::X(300.0F), editorY);
+			control->Resize(TouchUI::S(360.0F), TouchUI::S(42.0F));
+			editorY += TouchUI::S(50.0F);
+		}
+	}
 }
 
 void MainMenuGUI::CreateCreditsScreen() {
@@ -166,6 +248,13 @@ void MainMenuGUI::CreateCreditsScreen() {
 		}
 	}
 	m_CreditsTextLabel->SetText(s_CreditsText);
+	m_MainMenuScreens[MenuScreen::CreditsScreen]->SetPositionAbs(TouchUI::X(40.0F), TouchUI::Y(54.0F), true);
+	m_MainMenuScreens[MenuScreen::CreditsScreen]->Resize(TouchUI::S(880.0F), TouchUI::S(466.0F));
+	m_CreditsScrollPanel->SetPositionAbs(TouchUI::X(40.0F), TouchUI::Y(54.0F));
+	m_CreditsScrollPanel->Resize(TouchUI::S(880.0F), TouchUI::S(430.0F));
+	m_CreditsTextLabel->SetPositionAbs(TouchUI::X(40.0F), TouchUI::Y(62.0F));
+	m_CreditsTextLabel->Resize(TouchUI::S(880.0F), m_CreditsTextLabel->GetHeight());
+	m_CreditsTextLabel->SetFont(m_SubMenuScreenGUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
 	m_CreditsTextLabel->ResizeHeightToFit();
 }
 
@@ -175,9 +264,36 @@ void MainMenuGUI::CreateQuitScreen() {
 
 	m_MainMenuButtons[MenuButton::QuitConfirmButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("QuitConfirmButton"));
 	m_MainMenuButtons[MenuButton::QuitCancelButton] = dynamic_cast<GUIButton*>(m_SubMenuScreenGUIControlManager->GetControl("QuitCancelButton"));
+	GUICollectionBox* quitBox = m_MainMenuScreens[MenuScreen::QuitScreen];
+	quitBox->Resize(TouchUI::S(560.0F), TouchUI::S(250.0F));
+	quitBox->CenterInParent(true, true);
+	const int quitX = quitBox->GetXPos();
+	const int quitY = quitBox->GetYPos();
+	if (GUILabel* quitLabel = dynamic_cast<GUILabel*>(m_SubMenuScreenGUIControlManager->GetControl("QuitConfirmLabel"))) {
+		quitLabel->SetPositionAbs(quitX + TouchUI::S(24.0F), quitY + TouchUI::S(24.0F));
+		quitLabel->Resize(TouchUI::S(512.0F), TouchUI::S(104.0F));
+	}
+	m_MainMenuButtons[MenuButton::QuitConfirmButton]->SetPositionAbs(quitX + TouchUI::S(24.0F), quitY + TouchUI::S(156.0F));
+	m_MainMenuButtons[MenuButton::QuitConfirmButton]->Resize(TouchUI::S(240.0F), TouchUI::S(60.0F));
+	m_MainMenuButtons[MenuButton::QuitCancelButton]->SetPositionAbs(quitX + TouchUI::S(296.0F), quitY + TouchUI::S(156.0F));
+	m_MainMenuButtons[MenuButton::QuitCancelButton]->Resize(TouchUI::S(240.0F), TouchUI::S(60.0F));
+}
+
+void MainMenuGUI::PlayGroupEntrance(GUICollectionBox* box, float offsetX, float duration) {
+	if (!box) {
+		return;
+	}
+	m_ScreenTransition.SnapToBase();
+	m_ScreenTransition.Clear();
+	m_ScreenTransition.Add(box);
+	m_ScreenTransition.StartShow(Vector(offsetX, 0.0F), duration, true);
 }
 
 void MainMenuGUI::HideAllScreens() {
+	if (m_ScreenTransition.IsActive()) {
+		m_ScreenTransition.SnapToBase();
+		m_ScreenTransition.Clear();
+	}
 	for (GUICollectionBox* menuScreen: m_MainMenuScreens) {
 		if (menuScreen) {
 			menuScreen->SetVisible(false);
@@ -206,12 +322,13 @@ void MainMenuGUI::SetActiveMenuScreen(MenuScreen screenToShow, bool playButtonPr
 void MainMenuGUI::ShowMainScreen() {
 	m_VersionLabel->SetVisible(true);
 
-	m_MainMenuScreens[MenuScreen::MainScreen]->Resize(300, 196);
 	m_MainMenuScreens[MenuScreen::MainScreen]->SetVisible(true);
 
 	m_MainMenuButtons[MenuButton::BackToMainButton]->SetVisible(false);
 	m_MainMenuButtons[MenuButton::ResumeButton]->SetVisible(false);
 
+	LayoutTouchMainScreen();
+	PlayGroupEntrance(m_MainMenuScreens[MenuScreen::MainScreen], -26.0F, 0.34F);
 	m_MenuScreenChange = false;
 }
 
@@ -220,7 +337,8 @@ void MainMenuGUI::ShowMetaGameNoticeScreen() {
 	m_MainMenuScreens[MenuScreen::MetaGameNoticeScreen]->GUIPanel::AddChild(m_MainMenuButtons[MenuButton::BackToMainButton]);
 
 	m_MainMenuButtons[MenuButton::BackToMainButton]->SetVisible(true);
-	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionAbs((m_RootBoxMaxWidth - m_MainMenuButtons[MenuButton::BackToMainButton]->GetWidth()) / 2, m_MainMenuButtons[MenuButton::MetaGameContinueButton]->GetYPos() + 25);
+	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionAbs(TouchUI::X(300.0F), TouchUI::Y(510.0F));
+	m_MainMenuButtons[MenuButton::BackToMainButton]->Resize(TouchUI::S(360.0F), TouchUI::S(50.0F));
 
 	GUILabel* metaNoticeLabel = dynamic_cast<GUILabel*>(m_SubMenuScreenGUIControlManager->GetControl("MetaLabel"));
 
@@ -235,6 +353,7 @@ void MainMenuGUI::ShowMetaGameNoticeScreen() {
 	// Flag that this notice has now been shown once, so no need to keep showing it
 	m_MetaGameNoticeShown = true;
 
+	PlayGroupEntrance(m_MainMenuScreens[MenuScreen::MetaGameNoticeScreen], 30.0F, 0.32F);
 	m_MenuScreenChange = false;
 }
 
@@ -243,8 +362,9 @@ void MainMenuGUI::ShowEditorsScreen() {
 	m_MainMenuScreens[MenuScreen::EditorScreen]->GUIPanel::AddChild(m_MainMenuButtons[MenuButton::BackToMainButton]);
 
 	m_MainMenuButtons[MenuButton::BackToMainButton]->SetVisible(true);
-	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionRel(4, 145);
-
+	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionAbs(TouchUI::X(300.0F), TouchUI::Y(430.0F));
+	m_MainMenuButtons[MenuButton::BackToMainButton]->Resize(TouchUI::S(360.0F), TouchUI::S(42.0F));
+	PlayGroupEntrance(m_MainMenuScreens[MenuScreen::EditorScreen], 30.0F, 0.30F);
 	m_MenuScreenChange = false;
 }
 
@@ -253,12 +373,14 @@ void MainMenuGUI::ShowCreditsScreen() {
 	m_MainMenuScreens[MenuScreen::CreditsScreen]->GUIPanel::AddChild(m_MainMenuButtons[MenuButton::BackToMainButton]);
 
 	m_MainMenuButtons[MenuButton::BackToMainButton]->SetVisible(true);
-	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionAbs((m_RootBoxMaxWidth - m_MainMenuButtons[MenuButton::BackToMainButton]->GetWidth()) / 2, g_WindowMan.GetResY() - 35);
+	m_MainMenuButtons[MenuButton::BackToMainButton]->SetPositionAbs(TouchUI::X(330.0F), TouchUI::Y(512.0F));
+	m_MainMenuButtons[MenuButton::BackToMainButton]->Resize(TouchUI::S(300.0F), TouchUI::S(52.0F));
+	m_CreditsTextLabel->SetPositionRel(0, m_CreditsScrollPanel->GetHeight());
 
 	m_VersionLabel->SetVisible(false);
 
-	m_CreditsTextLabel->SetPositionRel(0, g_WindowMan.GetResY() - m_CreditsScrollPanel->GetYPos() - 50);
 	m_CreditsScrollTimer.Reset();
+	PlayGroupEntrance(m_MainMenuScreens[MenuScreen::CreditsScreen], -28.0F, 0.32F);
 
 	m_MenuScreenChange = false;
 }
@@ -267,6 +389,7 @@ void MainMenuGUI::ShowQuitScreenOrQuit() {
 	if (m_ActiveMenuScreen != MenuScreen::QuitScreen && g_ActivityMan.GetActivity() && (g_ActivityMan.GetActivity()->GetActivityState() == Activity::Running || g_ActivityMan.GetActivity()->GetActivityState() == Activity::Editing)) {
 		SetActiveMenuScreen(MenuScreen::QuitScreen);
 		m_MainMenuScreens[MenuScreen::QuitScreen]->SetVisible(true);
+		PlayGroupEntrance(m_MainMenuScreens[MenuScreen::QuitScreen], 24.0F, 0.26F);
 		m_MenuScreenChange = false;
 	} else {
 		m_UpdateResult = MainMenuUpdateResult::Quit;
@@ -277,15 +400,11 @@ void MainMenuGUI::ShowAndBlinkResumeButton() {
 	if (!m_MainMenuButtons[MenuButton::ResumeButton]->GetVisible()) {
 		m_ResumeButtonBlinkTimer.Reset();
 		if (g_ActivityMan.GetActivity() && (g_ActivityMan.GetActivity()->GetActivityState() == Activity::Running || g_ActivityMan.GetActivity()->GetActivityState() == Activity::Editing)) {
-			m_MainMenuScreens[MenuScreen::MainScreen]->Resize(300, 220);
 			m_MainMenuButtons[MenuButton::ResumeButton]->SetVisible(true);
+			LayoutTouchMainScreen();
 		}
 	} else {
-		if (m_MainScreenHoveredButton && m_MainScreenHoveredButton == m_MainMenuButtons[MenuButton::ResumeButton]) {
-			m_MainMenuButtons[MenuButton::ResumeButton]->SetText(m_ResumeButtonBlinkTimer.AlternateReal(500) ? m_MainScreenButtonHoveredText[MenuButton::ResumeButton] : "]" + m_MainScreenButtonHoveredText[MenuButton::ResumeButton] + "[");
-		} else {
-			m_MainMenuButtons[MenuButton::ResumeButton]->SetText(m_ResumeButtonBlinkTimer.AlternateReal(500) ? m_MainScreenButtonUnhoveredText[MenuButton::ResumeButton] : ">" + m_MainScreenButtonUnhoveredText[MenuButton::ResumeButton] + "<");
-		}
+		m_MainMenuButtons[MenuButton::ResumeButton]->SetText(m_MainMenuButtons[MenuButton::ResumeButton]->GetText());
 	}
 }
 
@@ -307,6 +426,8 @@ MainMenuGUI::MainMenuUpdateResult MainMenuGUI::Update() {
 	if (g_ConsoleMan.IsEnabled() && !g_ConsoleMan.IsReadOnly()) {
 		return m_UpdateResult;
 	}
+
+	m_ScreenTransition.Update(RTE::UIAnimation::FrameDelta(m_AnimLastTime));
 
 	bool backToMainMenu = false;
 

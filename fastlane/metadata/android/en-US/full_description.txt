@@ -1,0 +1,13 @@
+Cortex Command Multiplatform is a cross-platform, community-driven continuation of the Cortex Command Community Project, based on the original Cortex Command by Data Realms. It combines real-time strategy and physics-driven action in a moddable sandbox.
+
+Features:
+- 60 Hz deterministic simulation with scripted input traces and state hashes
+- 16 logical player slots and 16 teams with fixed player colors
+- Data-driven .rte modules with INI presets and LuaJIT 2.1 scripting
+- 8bpp palette-based OpenGL/GLES rendering with ImGui and a custom INI-layout GUI
+- Android touch controls, native-resolution settings UI, and bundled Data assets
+- Offline 16-slot "Net Test" activity; networked lockstep multiplayer is in development
+
+This APK is distributed through the project's self-hosted F-Droid binary repository on GitHub Pages. The build uses the vendored open-source miniaudio + stb_vorbis audio backend (public domain / MIT-0 and public domain / MIT); the former proprietary FMOD dependency was removed in plan card 12, and no proprietary audio libraries or Java bindings are bundled. Official F-Droid inclusion is therefore no longer blocked by audio licensing, but this repository is not official F-Droid and official availability still requires an F-Droid source build recipe.
+
+The project is released under the GNU Affero General Public License v3.0. Source code, issue tracker, and release notes are available at https://github.com/EgorKonstrukt/Cortex-Command-Multiplatform.

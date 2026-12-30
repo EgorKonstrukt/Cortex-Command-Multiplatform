@@ -20,6 +20,11 @@ sources += files(
 'RTETools.cpp',
 'System.cpp',
 'DeterminismChecker.cpp',
+'PlayerInputFrame.cpp',
+'PlayerColorTable.cpp',
+'SelfTest.cpp',
+'InputScript.cpp',
+'SimConfig.cpp',
 'InputMapping.cpp',
 'PathFinder.cpp',
 'DataModule.cpp',
@@ -33,5 +38,28 @@ sources += files(
 )
 
 if host_machine.system() == 'android'
-sources += files('AndroidStorage.cpp', 'AndroidSettingsUI.cpp', 'TouchControls.cpp')
+sources += files('AndroidStorage.cpp', 'TouchControls.cpp')
+endif
+
+# Audio backend (vendored miniaudio + stb_vorbis) is built as a small static library without the
+# project's precompiled header, since miniaudio's implementation TU must be compiled standalone.
+audio_backend_lib = static_library(
+  'AudioBackend',
+  files(
+    'Audio/AudioChannel.cpp',
+    'Audio/AudioClip.cpp',
+    'Audio/AudioDsp.cpp',
+    'Audio/AudioEngine.cpp',
+    'Audio/AudioVoiceManager.cpp',
+    'Audio/miniaudio_impl.cpp',
+    'Audio/stb_vorbis_impl.cpp',
+  ),
+  include_directories: external_inc_dirs,
+)
+source_libs += audio_backend_lib
+
+# miniaudio runtime-loads ALSA/PulseAudio via dlopen; link libdl where it exists as a separate library.
+dl_dep = compiler.find_library('dl', required: false)
+if dl_dep.found()
+  deps += dl_dep
 endif

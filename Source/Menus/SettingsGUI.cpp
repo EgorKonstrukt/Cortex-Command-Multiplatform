@@ -1,27 +1,39 @@
 #include "SettingsGUI.h"
 #include "WindowMan.h"
-#ifdef __ANDROID__
-#include "AndroidSettingsUI.h"
-#endif
+#include "SettingsMan.h"
+#include "AudioMan.h"
+#include "CameraMan.h"
+#include "System.h"
+#include "Constants.h"
+#include "TouchUI.h"
 
 #include "GUI.h"
 #include "AllegroScreen.h"
 #include "GUIInputWrapper.h"
+#include "GUIControlManager.h"
 #include "GUICollectionBox.h"
 #include "GUIButton.h"
 #include "GUITab.h"
+#include "GUIComboBox.h"
+#include "GUICheckbox.h"
+#include "GUISlider.h"
+#include "GUILabel.h"
+#include "GUITextBox.h"
+#include "GUIListPanel.h"
+#include "GUIEvent.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
 
 using namespace RTE;
 
 SettingsGUI::SettingsGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool createForPauseMenu) {
-#ifdef __ANDROID__
-	// Android uses the native-resolution, touch-first ImGui settings interface; no Allegro GUI controls are needed.
-	m_ActiveSettingsMenuScreen = SettingsMenuScreen::VideoSettingsMenu;
-	return;
-#endif
+	m_AndroidPauseSettings = createForPauseMenu;
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
-	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "MainMenuSubMenuSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/MainMenuSubMenuSkin.ini");
-	m_GUIControlManager->Load(createForPauseMenu ? "Base.rte/GUIs/SettingsPauseGUI.ini" : "Base.rte/GUIs/SettingsGUI.ini");
+	RTEAssert(m_GUIControlManager->Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", TouchUI::MenuSkin()), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/TouchSkin.ini");
+	m_GUIControlManager->Load("Base.rte/GUIs/SettingsGUI.ini");
 
 	int rootBoxMaxWidth = g_WindowMan.FullyCoversAllDisplays() ? g_WindowMan.GetPrimaryWindowDisplayWidth() / g_WindowMan.GetResMultiplier() : g_WindowMan.GetResX();
 
@@ -49,183 +61,695 @@ SettingsGUI::SettingsGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bo
 	m_GameplaySettingsMenu = std::make_unique<SettingsGameplayGUI>(m_GUIControlManager.get());
 	m_MiscSettingsMenu = std::make_unique<SettingsMiscGUI>(m_GUIControlManager.get());
 
-	if (createForPauseMenu) {
-		m_SettingsTabberBox->SetPositionAbs((rootBox->GetWidth() - m_SettingsTabberBox->GetWidth()) / 2, (rootBox->GetHeight() - m_SettingsTabberBox->GetHeight() - 30) / 2);
-		m_BackToMainButton->SetPositionAbs((rootBox->GetWidth() - m_BackToMainButton->GetWidth()) / 2, m_SettingsTabberBox->GetYPos() + m_SettingsTabberBox->GetHeight() + 10);
+	BuildAndroidTouchSettings();
+	ApplyAndroidTabImmediate(createForPauseMenu ? SettingsMenuScreen::GameplaySettingsMenu : SettingsMenuScreen::VideoSettingsMenu);
+}
 
-		SetActiveSettingsMenuScreen(SettingsMenuScreen::GameplaySettingsMenu, false);
+void SettingsGUI::BuildAndroidTouchSettings() {
+	GUICollectionBox* rootBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("root"));
+	rootBox->SetPositionAbs(TouchUI::X(0.0F), TouchUI::Y(0.0F), true);
+	rootBox->SetSize(TouchUI::S(960.0F), TouchUI::S(600.0F));
+
+	GUICollectionBox* base = m_SettingsTabberBox;
+	base->SetPositionAbs(TouchUI::X(20.0F), TouchUI::Y(8.0F), true);
+	base->Resize(TouchUI::S(920.0F), TouchUI::S(536.0F));
+
+	// Hide desktop-only legacy boxes (video/input/misc) and all their dialogs; the touch UI replaces them.
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxVideoSettings"))) {
+		box->SetVisible(false);
+	}
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxInputSettings"))) {
+		box->SetVisible(false);
+	}
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxMiscSettings"))) {
+		box->SetVisible(false);
+	}
+
+	// Tabs across the top.
+	m_SettingsMenuTabs[SettingsMenuScreen::VideoSettingsMenu]->SetText("DISPLAY");
+	m_SettingsMenuTabs[SettingsMenuScreen::AudioSettingsMenu]->SetText("AUDIO");
+	m_SettingsMenuTabs[SettingsMenuScreen::InputSettingsMenu]->SetText("CONTROLS");
+	m_SettingsMenuTabs[SettingsMenuScreen::GameplaySettingsMenu]->SetText("GAMEPLAY");
+	m_SettingsMenuTabs[SettingsMenuScreen::MiscSettingsMenu]->SetVisible(false);
+	m_SettingsMenuTabs[SettingsMenuScreen::InputSettingsMenu]->SetVisible(UI::IsTouchInterface());
+	if (m_AndroidPauseSettings) {
+		m_SettingsMenuTabs[SettingsMenuScreen::VideoSettingsMenu]->SetVisible(false);
+	}
+	std::vector<SettingsMenuScreen> visibleTabs;
+	if (!m_AndroidPauseSettings) {
+		visibleTabs.push_back(SettingsMenuScreen::VideoSettingsMenu);
+	}
+	visibleTabs.push_back(SettingsMenuScreen::AudioSettingsMenu);
+	if (UI::IsTouchInterface()) {
+		visibleTabs.push_back(SettingsMenuScreen::InputSettingsMenu);
+	}
+	visibleTabs.push_back(SettingsMenuScreen::GameplaySettingsMenu);
+	const int baseX = TouchUI::X(20.0F);
+	const int baseY = TouchUI::Y(8.0F);
+	const int baseW = TouchUI::S(920.0F);
+	const int tabMargin = TouchUI::S(16.0F);
+	const int tabGap = TouchUI::S(8.0F);
+	const int tabWidth = (baseW - tabMargin * 2 - tabGap * static_cast<int>(visibleTabs.size() - 1)) / static_cast<int>(visibleTabs.size());
+	const int tabHeight = TouchUI::S(52.0F);
+	const int tabY = baseY + TouchUI::S(10.0F);
+	for (size_t i = 0; i < visibleTabs.size(); ++i) {
+		GUITab* tab = m_SettingsMenuTabs[visibleTabs[i]];
+		tab->SetPositionAbs(baseX + tabMargin + static_cast<int>(i) * (tabWidth + tabGap), tabY);
+		tab->Resize(tabWidth, tabHeight);
+	}
+
+	// Back button under the panel.
+	const int backWidth = TouchUI::S(300.0F);
+	const int backHeight = TouchUI::S(44.0F);
+	m_BackToMainButton->SetPositionAbs((g_WindowMan.GetResX() - backWidth) / 2, baseY + base->GetHeight() + TouchUI::S(4.0F));
+	m_BackToMainButton->Resize(backWidth, backHeight);
+
+	const int contentX = baseX + TouchUI::S(16.0F);
+	const int contentY = baseY + TouchUI::S(70.0F);
+	const int contentW = baseW - TouchUI::S(32.0F);
+	const int contentH = TouchUI::S(458.0F);
+	m_AndroidContentBaseX = contentX;
+	m_AndroidContentBaseY = contentY;
+
+	auto place = [](GUIControl* control, int x, int y, int width, int height) {
+		if (control) {
+			control->Move(x, y);
+			control->Resize(width, height);
+		}
+	};
+	// --- AUDIO PANEL ---
+	const int audioX = contentX;
+	const int audioY = contentY;
+	{
+		GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxAudioSettings"));
+		if (box) {
+			box->SetPositionAbs(audioX, audioY, true);
+			box->Resize(contentW, contentH);
+		}
+		auto placeInAudio = [&](const char* name, float x, float y, float w, float h) {
+			if (GUIControl* control = m_GUIControlManager->GetControl(name)) {
+				control->Move(audioX + TouchUI::S(x), audioY + TouchUI::S(y));
+				control->Resize(TouchUI::S(w), TouchUI::S(h));
+			}
+		};
+		if (GUILabel* title = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelAudioSettingsTitle"))) {
+			title->SetText("AUDIO SETTINGS");
+		}
+		placeInAudio("LabelAudioSettingsTitle", 0, 4, 888, 44);
+		placeInAudio("LabelMaster", 20, 56, 210, 38);
+		placeInAudio("LabelMasterVolume", 230, 56, 210, 38);
+		placeInAudio("CheckboxMuteMaster", 656, 54, 200, 42);
+		placeInAudio("SliderMasterVolume", 20, 98, 640, 40);
+		placeInAudio("LabelMusic", 20, 158, 210, 38);
+		placeInAudio("LabelMusicVolume", 230, 158, 210, 38);
+		placeInAudio("CheckboxMuteMusic", 656, 156, 200, 42);
+		placeInAudio("SliderMusicVolume", 20, 200, 640, 40);
+		placeInAudio("LabelSounds", 20, 260, 240, 38);
+		placeInAudio("LabelSoundVolume", 260, 260, 210, 38);
+		placeInAudio("CheckboxMuteSound", 656, 258, 200, 42);
+		placeInAudio("SliderSoundVolume", 20, 302, 640, 40);
+		placeInAudio("CheckboxMuteAudioOnFocusLoss", 20, 368, 600, 42);
+	}
+
+	// --- GAMEPLAY PANEL ---
+	{
+		GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxGameplaySettings"));
+		if (box) {
+			box->SetPositionAbs(contentX, contentY, true);
+			box->Resize(contentW, contentH);
+		}
+		auto placeInGameplay = [&](const char* name, float x, float y, float w, float h) {
+			if (GUIControl* control = m_GUIControlManager->GetControl(name)) {
+				control->Move(contentX + TouchUI::S(x), contentY + TouchUI::S(y));
+				control->Resize(TouchUI::S(w), TouchUI::S(h));
+			}
+		};
+		if (GUILabel* title = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelGameplaySettingsTitle"))) {
+			title->SetText("GAMEPLAY SETTINGS");
+		}
+		placeInGameplay("LabelGameplaySettingsTitle", 0, 4, 888, 44);
+		placeInGameplay("CheckboxFlashOnBrainDamage", 20, 54, 420, 38);
+		placeInGameplay("CheckboxBlipOnRevealUnseen", 452, 54, 420, 38);
+		placeInGameplay("CheckboxShowForeignItems", 20, 94, 420, 38);
+		placeInGameplay("CheckboxEnemyHUD", 452, 94, 420, 38);
+		placeInGameplay("CheckboxEndlessMetaGame", 20, 134, 420, 38);
+		placeInGameplay("CheckboxCrabBombs", 452, 134, 420, 38);
+		placeInGameplay("CheckboxSmartBuyMenuNavigation", 20, 174, 420, 38);
+		if (GUICheckbox* always = dynamic_cast<GUICheckbox*>(m_GUIControlManager->GetControl("CheckboxAlwaysShowUnheldItemsInStrategicMode"))) {
+			always->SetText("Always show pickup HUD in free view");
+			place(always, contentX + TouchUI::S(452), contentY + TouchUI::S(174), TouchUI::S(420), TouchUI::S(38));
+		}
+		placeInGameplay("LabelMaxUnheldItems", 20, 222, 300, 38);
+		placeInGameplay("TextboxMaxUnheldItems", 322, 220, 78, 40);
+		placeInGameplay("LabelCrabBombThreshold", 452, 222, 300, 38);
+		placeInGameplay("TextboxCrabBombThreshold", 756, 220, 78, 40);
+		placeInGameplay("LabelUnheldItemsHUDRange", 20, 278, 330, 38);
+		placeInGameplay("SliderUnheldItemsHUDRange", 356, 276, 300, 40);
+		placeInGameplay("LabelUnheldItemsHUDRangeValue", 670, 278, 200, 38);
+		placeInGameplay("LabelScreenShakeStrength", 20, 334, 330, 38);
+		placeInGameplay("SliderScreenShakeStrength", 356, 332, 300, 40);
+		placeInGameplay("LabelScreenShakeStrengthValue", 670, 334, 200, 38);
+	}
+
+	// --- ANDROID DISPLAY PANEL ---
+	GUICollectionBox* baseControl = base;
+	GUICollectionBox* displayBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->AddControl("AndroidDisplayBox", "COLLECTIONBOX", baseControl, 0, 0, contentW, contentH));
+	RTEAssert(displayBox, "Failed to create Android display settings panel");
+	m_AndroidDisplayBox = displayBox;
+	m_AndroidDisplayBox->SetDrawBackground(true);
+	m_AndroidDisplayBox->SetDrawType(GUICollectionBox::Image);
+	m_AndroidDisplayBox->SetPositionAbs(contentX, contentY);
+	m_AndroidDisplayBox->Resize(contentW, contentH);
+
+	GUILabel* displayTitle = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidDisplayTitle", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(displayTitle, "Failed to create Android display title");
+	displayTitle->SetText("DISPLAY SETTINGS");
+	displayTitle->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(4.0F));
+	displayTitle->Resize(TouchUI::S(868.0F), TouchUI::S(44.0F));
+
+	GUILabel* resolutionLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidResolutionLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(resolutionLabel, "Failed to create Android resolution label");
+	resolutionLabel->SetText("Render resolution");
+	resolutionLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(66.0F));
+	resolutionLabel->Resize(TouchUI::S(840.0F), TouchUI::S(38.0F));
+
+	m_AndroidResolutionCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidResolutionCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidResolutionCombo, "Failed to create Android resolution combo box");
+	m_AndroidResolutionCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(108.0F));
+	m_AndroidResolutionCombo->Resize(TouchUI::S(840.0F), TouchUI::S(50.0F));
+	m_AndroidResolutionCombo->SetDropHeight(TouchUI::S(300.0F));
+	m_AndroidResolutionCombo->SetDropDownStyle(GUIComboBox::DropDownList);
+
+	m_AndroidResolutionOptions.clear();
+	const int currentWidth = g_WindowMan.GetResX();
+	const int currentHeight = g_WindowMan.GetResY();
+	const int currentMultiplier = std::max(1, static_cast<int>(std::lround(g_WindowMan.GetResMultiplier())));
+	if (UI::IsTouchInterface()) {
+		const int physicalWidth = g_WindowMan.GetWindowResX();
+		const int physicalHeight = g_WindowMan.GetWindowResY();
+		for (int scale = 2; scale <= 4; ++scale) {
+			const int logicalWidth = physicalWidth / scale;
+			const int logicalHeight = physicalHeight / scale;
+			if (logicalWidth >= c_MinResX && logicalHeight >= 480) {
+				m_AndroidResolutionOptions.push_back({logicalWidth, logicalHeight, scale});
+			}
+		}
 	} else {
-		SetActiveSettingsMenuScreen(SettingsMenuScreen::VideoSettingsMenu, false);
+		// Desktop: keep the logical layout resolution and offer render multipliers that fit the primary display.
+		const int displayWidth = g_WindowMan.GetPrimaryWindowDisplayWidth();
+		const int displayHeight = g_WindowMan.GetPrimaryWindowDisplayHeight();
+		const int maxMultiplier = std::max(1, std::min(displayWidth / std::max(1, currentWidth), displayHeight / std::max(1, currentHeight)));
+		for (int multiplier = 1; multiplier <= std::min(4, maxMultiplier); ++multiplier) {
+			m_AndroidResolutionOptions.push_back({currentWidth, currentHeight, multiplier});
+		}
 	}
-	m_SettingsMenuTabs[m_ActiveSettingsMenuScreen]->SetCheck(true);
+	const bool hasCurrent = std::any_of(m_AndroidResolutionOptions.begin(), m_AndroidResolutionOptions.end(), [currentWidth, currentHeight, currentMultiplier](const AndroidResolutionOption& option) {
+		return option.Width == currentWidth && option.Height == currentHeight && option.Scale == currentMultiplier;
+	});
+	if (!hasCurrent) {
+		m_AndroidResolutionOptions.insert(m_AndroidResolutionOptions.begin(), {currentWidth, currentHeight, currentMultiplier});
+	}
+	int selectedResolutionIndex = 0;
+	for (size_t i = 0; i < m_AndroidResolutionOptions.size(); ++i) {
+		const AndroidResolutionOption& option = m_AndroidResolutionOptions[i];
+		char label[64];
+		std::snprintf(label, sizeof(label), "%dx%d  (%dx)", option.Width, option.Height, option.Scale);
+		m_AndroidResolutionCombo->AddItem(label);
+		if (option.Width == currentWidth && option.Height == currentHeight && option.Scale == currentMultiplier) {
+			selectedResolutionIndex = static_cast<int>(i);
+		}
+	}
+	m_AndroidResolutionCombo->SetSelectedIndex(selectedResolutionIndex);
+
+	m_AndroidFrostedGlassCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidFrostedGlassCheckbox", "CHECKBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidFrostedGlassCheckbox, "Failed to create Android frosted glass checkbox");
+	m_AndroidFrostedGlassCheckbox->SetText("Frosted glass UI (blur)");
+	m_AndroidFrostedGlassCheckbox->SetCheck(g_SettingsMan.GetUIFrostedGlassEnabled() ? 1 : 0);
+	m_AndroidFrostedGlassCheckbox->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(176.0F));
+	m_AndroidFrostedGlassCheckbox->Resize(TouchUI::S(700.0F), TouchUI::S(42.0F));
+
+	float displayNoteY = 244.0F;
+	if (!UI::IsTouchInterface()) {
+		GUILabel* scaleLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("DesktopUIScaleLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+		RTEAssert(scaleLabel, "Failed to create desktop UI scale label");
+		scaleLabel->SetText("Menu UI scale");
+		scaleLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(226.0F));
+		scaleLabel->Resize(TouchUI::S(420.0F), TouchUI::S(34.0F));
+		m_UIScaleValueLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("DesktopUIScaleValue", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+		RTEAssert(m_UIScaleValueLabel, "Failed to create desktop UI scale value label");
+		m_UIScaleValueLabel->SetText(std::to_string(static_cast<int>(std::lround(g_SettingsMan.GetUIMenuScale() * 100.0F))) + "%");
+		m_UIScaleValueLabel->Move(contentX + TouchUI::S(600.0F), contentY + TouchUI::S(226.0F));
+		m_UIScaleValueLabel->Resize(TouchUI::S(260.0F), TouchUI::S(34.0F));
+		m_UIScaleSlider = dynamic_cast<GUISlider*>(m_GUIControlManager->AddControl("DesktopUIScaleSlider", "SLIDER", m_AndroidDisplayBox, 0, 0, 10, 10));
+		RTEAssert(m_UIScaleSlider, "Failed to create desktop UI scale slider");
+		m_UIScaleSlider->SetMinimum(65);
+		m_UIScaleSlider->SetMaximum(125);
+		m_UIScaleSlider->SetValueResolution(1);
+		m_UIScaleSlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetUIMenuScale() * 100.0F)));
+		m_UIScaleSlider->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(262.0F));
+		m_UIScaleSlider->Resize(TouchUI::S(840.0F), TouchUI::S(40.0F));
+		displayNoteY = 328.0F;
+	}
+
+	GUILabel* displayNote = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidDisplayNote", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(displayNote, "Failed to create Android display note");
+	displayNote->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
+	displayNote->SetText(UI::IsTouchInterface()
+	                         ? "The game renders UI text, HUD and the 3D frame at full screen resolution.\nLower logical resolutions render the game world at a lower pixel scale.\nFrosted glass blurs the scene behind menu panels on the GPU."
+	                         : "The unified glass UI scales cleanly with the menu UI scale setting.\nRender multiplier increases the window/render resolution while keeping the same logical layout.\nFrosted glass blurs the scene behind menu panels on the GPU.");
+	displayNote->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(displayNoteY));
+	displayNote->Resize(TouchUI::S(840.0F), TouchUI::S(120.0F));
+
+	// --- ANDROID TOUCH CONTROLS PANEL ---
+	GUICollectionBox* controlsBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->AddControl("AndroidControlsBox", "COLLECTIONBOX", baseControl, 0, 0, contentW, contentH));
+	RTEAssert(controlsBox, "Failed to create Android controls settings panel");
+	m_AndroidControlsBox = controlsBox;
+	m_AndroidControlsBox->SetDrawBackground(true);
+	m_AndroidControlsBox->SetDrawType(GUICollectionBox::Image);
+	m_AndroidControlsBox->SetPositionAbs(contentX, contentY);
+	m_AndroidControlsBox->Resize(contentW, contentH);
+
+	GUILabel* controlsTitle = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidControlsTitle", "LABEL", m_AndroidControlsBox, 0, 0, 10, 10));
+	RTEAssert(controlsTitle, "Failed to create Android controls title");
+	controlsTitle->SetText("TOUCH CONTROLS");
+	controlsTitle->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(4.0F));
+	controlsTitle->Resize(TouchUI::S(600.0F), TouchUI::S(40.0F));
+
+	m_AndroidResetControlsButton = dynamic_cast<GUIButton*>(m_GUIControlManager->AddControl("AndroidResetControls", "BUTTON", m_AndroidControlsBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidResetControlsButton, "Failed to create Android reset controls button");
+	m_AndroidResetControlsButton->SetText("Reset controls");
+	m_AndroidResetControlsButton->Move(contentX + TouchUI::S(664.0F), contentY + TouchUI::S(4.0F));
+	m_AndroidResetControlsButton->Resize(TouchUI::S(204.0F), TouchUI::S(42.0F));
+
+	m_AndroidTouchAutoFire = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidTouchAutoFire", "CHECKBOX", m_AndroidControlsBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidTouchAutoFire, "Failed to create Android touch auto fire checkbox");
+	m_AndroidTouchAutoFire->SetText("Auto-fire when aiming at enemy");
+	m_AndroidTouchAutoFire->SetCheck(g_SettingsMan.TouchAutoFireEnabled() ? 1 : 0);
+	m_AndroidTouchAutoFire->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(52.0F));
+	m_AndroidTouchAutoFire->Resize(TouchUI::S(840.0F), TouchUI::S(40.0F));
+
+	m_AndroidTouchLeftHanded = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidTouchLeftHanded", "CHECKBOX", m_AndroidControlsBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidTouchLeftHanded, "Failed to create Android touch left handed checkbox");
+	m_AndroidTouchLeftHanded->SetText("Left-handed layout (mirror)");
+	m_AndroidTouchLeftHanded->SetCheck(g_SettingsMan.TouchControlsLeftHanded() ? 1 : 0);
+	m_AndroidTouchLeftHanded->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(94.0F));
+	m_AndroidTouchLeftHanded->Resize(TouchUI::S(840.0F), TouchUI::S(40.0F));
+
+	struct TouchSliderSpec {
+		const char* LabelName;
+		const char* ValueName;
+		const char* SliderName;
+		const char* Text;
+		int Minimum;
+		int Maximum;
+	};
+	const TouchSliderSpec sliderSpecs[4] = {
+	    {"AndroidTouchScaleLabel", "AndroidTouchScaleValue", "AndroidTouchScaleSlider", "Controls size", 70, 140},
+	    {"AndroidTouchOpacityLabel", "AndroidTouchOpacityValue", "AndroidTouchOpacitySlider", "Controls opacity", 30, 100},
+	    {"AndroidTouchAimLabel", "AndroidTouchAimValue", "AndroidTouchAimSlider", "Aim sensitivity", 50, 160},
+	    {"AndroidTouchDeadzoneLabel", "AndroidTouchDeadzoneValue", "AndroidTouchDeadzoneSlider", "Stick dead zone", 3, 30},
+	};
+	GUISlider* createdSliders[4] = {nullptr, nullptr, nullptr, nullptr};
+	for (int i = 0; i < 4; ++i) {
+		const int rowY = 140 + i * 78;
+		GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl(sliderSpecs[i].LabelName, "LABEL", m_AndroidControlsBox, 0, 0, 10, 10));
+		RTEAssert(label, "Failed to create Android touch slider label");
+		label->SetText(sliderSpecs[i].Text);
+		label->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(static_cast<float>(rowY)));
+		label->Resize(TouchUI::S(560.0F), TouchUI::S(30.0F));
+
+		GUILabel* valueLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl(sliderSpecs[i].ValueName, "LABEL", m_AndroidControlsBox, 0, 0, 10, 10));
+		RTEAssert(valueLabel, "Failed to create Android touch slider value label");
+		valueLabel->SetText("");
+		valueLabel->Move(contentX + TouchUI::S(620.0F), contentY + TouchUI::S(static_cast<float>(rowY)));
+		valueLabel->Resize(TouchUI::S(240.0F), TouchUI::S(30.0F));
+
+		GUISlider* slider = dynamic_cast<GUISlider*>(m_GUIControlManager->AddControl(sliderSpecs[i].SliderName, "SLIDER", m_AndroidControlsBox, 0, 0, 10, 10));
+		RTEAssert(slider, "Failed to create Android touch slider");
+		slider->SetMinimum(sliderSpecs[i].Minimum);
+		slider->SetMaximum(sliderSpecs[i].Maximum);
+		slider->SetValueResolution(1);
+		slider->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(static_cast<float>(rowY + 30)));
+		slider->Resize(TouchUI::S(840.0F), TouchUI::S(38.0F));
+		createdSliders[i] = slider;
+	}
+	m_AndroidTouchScaleSlider = createdSliders[0];
+	m_AndroidTouchOpacitySlider = createdSliders[1];
+	m_AndroidTouchAimSlider = createdSliders[2];
+	m_AndroidTouchDeadzoneSlider = createdSliders[3];
+	m_AndroidTouchScaleLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("AndroidTouchScaleValue"));
+	m_AndroidTouchOpacityLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("AndroidTouchOpacityValue"));
+	m_AndroidTouchAimLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("AndroidTouchAimValue"));
+	m_AndroidTouchDeadzoneLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("AndroidTouchDeadzoneValue"));
+
+	m_AndroidTouchScaleSlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetTouchControlsScale() * 100.0F)));
+	m_AndroidTouchOpacitySlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetTouchControlsOpacity() * 100.0F)));
+	m_AndroidTouchAimSlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetTouchAimSensitivity() * 100.0F)));
+	m_AndroidTouchDeadzoneSlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetTouchStickDeadzone() * 100.0F)));
+	UpdateAndroidTouchValueLabels();
 }
 
-void SettingsGUI::RefreshActiveSettingsMenuScreen() {
-#ifdef __ANDROID__
-	AndroidSettingsUI::Instance().Close();
-#else
-	SetActiveSettingsMenuScreen(m_ActiveSettingsMenuScreen, false);
-#endif
+void SettingsGUI::UpdateAndroidTouchValueLabels() {
+	auto formatPercent = [](GUILabel* label, int value, const char* suffix = "%") {
+		if (label) {
+			label->SetText(std::to_string(value) + suffix);
+		}
+	};
+	if (m_AndroidTouchScaleSlider) {
+		formatPercent(m_AndroidTouchScaleLabel, m_AndroidTouchScaleSlider->GetValue());
+	}
+	if (m_AndroidTouchOpacitySlider) {
+		formatPercent(m_AndroidTouchOpacityLabel, m_AndroidTouchOpacitySlider->GetValue());
+	}
+	if (m_AndroidTouchAimSlider) {
+		formatPercent(m_AndroidTouchAimLabel, m_AndroidTouchAimSlider->GetValue());
+	}
+	if (m_AndroidTouchDeadzoneSlider) {
+		formatPercent(m_AndroidTouchDeadzoneLabel, m_AndroidTouchDeadzoneSlider->GetValue());
+	}
+	if (m_UIScaleValueLabel && m_UIScaleSlider) {
+		m_UIScaleValueLabel->SetText(std::to_string(m_UIScaleSlider->GetValue()) + "%");
+	}
 }
 
-GUICollectionBox* SettingsGUI::GetActiveDialogBox() const {
-#ifdef __ANDROID__
-	return nullptr;
-#endif
-	GUICollectionBox* activeDialogBox = nullptr;
-	switch (m_ActiveSettingsMenuScreen) {
+GUICollectionBox* SettingsGUI::GetAndroidContentBox(SettingsMenuScreen screen) const {
+	switch (screen) {
 		case SettingsMenuScreen::VideoSettingsMenu:
-			activeDialogBox = m_VideoSettingsMenu->GetActiveDialogBox();
-			break;
+			return m_AndroidDisplayBox;
+		case SettingsMenuScreen::AudioSettingsMenu:
+			return dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxAudioSettings"));
 		case SettingsMenuScreen::InputSettingsMenu:
-			activeDialogBox = m_InputSettingsMenu->GetActiveDialogBox();
-			break;
+			return m_AndroidControlsBox;
+		case SettingsMenuScreen::GameplaySettingsMenu:
+			return dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxGameplaySettings"));
 		default:
-			break;
-	}
-	DisableSettingsMenuNavigation(activeDialogBox);
-
-	return activeDialogBox;
-}
-
-void SettingsGUI::CloseActiveDialogBox() const {
-#ifdef __ANDROID__
-	AndroidSettingsUI::Instance().Close();
-	return;
-#endif
-	switch (m_ActiveSettingsMenuScreen) {
-		case SettingsMenuScreen::VideoSettingsMenu:
-			m_VideoSettingsMenu->CloseActiveDialogBox();
-			g_GUISound.BackButtonPressSound()->Play();
-			break;
-		case SettingsMenuScreen::InputSettingsMenu:
-			m_InputSettingsMenu->CloseActiveDialogBox();
-			g_GUISound.BackButtonPressSound()->Play();
-			break;
-		default:
-			break;
+			return nullptr;
 	}
 }
 
-void SettingsGUI::DisableSettingsMenuNavigation(bool disable) const {
-#ifdef __ANDROID__
-	return;
-#endif
-	m_BackToMainButton->SetEnabled(!disable);
-	for (GUITab* settingsTabberTab: m_SettingsMenuTabs) {
-		settingsTabberTab->SetEnabled(!disable);
-	}
-}
+void SettingsGUI::ApplyAndroidTabImmediate(SettingsMenuScreen activeMenu) {
+	m_AndroidTabOutTransition.Clear();
+	m_AndroidTabInTransition.Clear();
+	m_AndroidTabSwitchPending = false;
 
-void SettingsGUI::SetActiveSettingsMenuScreen(SettingsMenuScreen activeMenu, bool playButtonPressSound) {
-#ifdef __ANDROID__
-	return;
-#endif
-	m_VideoSettingsMenu->SetEnabled(false);
+	UpdateAndroidTabVisibility();
 	m_AudioSettingsMenu->SetEnabled(false);
-	m_InputSettingsMenu->SetEnabled(false);
 	m_GameplaySettingsMenu->SetEnabled(false);
-	m_MiscSettingsMenu->SetEnabled(false);
-
+	for (const SettingsMenuScreen screen: {SettingsMenuScreen::VideoSettingsMenu, SettingsMenuScreen::AudioSettingsMenu, SettingsMenuScreen::InputSettingsMenu, SettingsMenuScreen::GameplaySettingsMenu}) {
+		if (GUICollectionBox* box = GetAndroidContentBox(screen)) {
+			box->Move(m_AndroidContentBaseX, m_AndroidContentBaseY);
+		}
+	}
 	switch (activeMenu) {
 		case SettingsMenuScreen::VideoSettingsMenu:
-			m_VideoSettingsMenu->SetEnabled(true);
+			if (m_AndroidDisplayBox) {
+				m_AndroidDisplayBox->SetVisible(true);
+				m_AndroidDisplayBox->SetEnabled(true);
+			}
 			break;
 		case SettingsMenuScreen::AudioSettingsMenu:
 			m_AudioSettingsMenu->SetEnabled(true);
 			break;
 		case SettingsMenuScreen::InputSettingsMenu:
-			m_InputSettingsMenu->SetEnabled(true);
+			if (m_AndroidControlsBox) {
+				m_AndroidControlsBox->SetVisible(true);
+				m_AndroidControlsBox->SetEnabled(true);
+			}
 			break;
 		case SettingsMenuScreen::GameplaySettingsMenu:
 			m_GameplaySettingsMenu->SetEnabled(true);
 			break;
-		case SettingsMenuScreen::MiscSettingsMenu:
-			m_MiscSettingsMenu->SetEnabled(true);
-			break;
 		default:
-			RTEAbort("Invalid settings menu passed to SettingsGUI::SetActiveSettingsMenuScreen!");
 			break;
 	}
+	m_AndroidActiveContentBox = GetAndroidContentBox(activeMenu);
 	m_ActiveSettingsMenuScreen = activeMenu;
-	// Remove focus so the tab hovered graphic is removed after being pressed, otherwise it remains stuck on the active tab.
+	for (size_t i = 0; i < m_SettingsMenuTabs.size(); ++i) {
+		if (m_SettingsMenuTabs[i]) {
+			m_SettingsMenuTabs[i]->SetCheck(i == static_cast<size_t>(activeMenu));
+		}
+	}
 	m_GUIControlManager->GetManager()->SetFocus(nullptr);
+}
 
+void SettingsGUI::CompleteAndroidTabSwitch() {
+	const SettingsMenuScreen newTab = m_AndroidPendingTab;
+	m_AndroidTabSwitchPending = false;
+	if (m_AndroidActiveContentBox) {
+		m_AndroidActiveContentBox->SetVisible(false);
+		m_AndroidActiveContentBox->SetEnabled(false);
+	}
+	ApplyAndroidTabImmediate(newTab);
+	if (m_AndroidActiveContentBox) {
+		m_AndroidTabInTransition.Clear();
+		m_AndroidTabInTransition.Add(m_AndroidActiveContentBox, m_AndroidContentBaseX, m_AndroidContentBaseY);
+		m_AndroidTabInTransition.StartShow(Vector(28.0F * m_AndroidTabSlideDirection, 0.0F), 0.26F, true);
+	}
+}
+
+void SettingsGUI::UpdateAndroidTabTransition(float deltaTime) {
+	if (m_AndroidTabOutTransition.IsActive()) {
+		m_AndroidTabOutTransition.Update(deltaTime);
+	}
+	if (m_AndroidTabInTransition.IsActive()) {
+		m_AndroidTabInTransition.Update(deltaTime);
+	}
+}
+
+void SettingsGUI::UpdateAndroidTabVisibility() {
+	if (!m_AndroidDisplayBox || !m_AndroidControlsBox) {
+		return;
+	}
+	m_AndroidDisplayBox->SetVisible(false);
+	m_AndroidDisplayBox->SetEnabled(false);
+	m_AndroidControlsBox->SetVisible(false);
+	m_AndroidControlsBox->SetEnabled(false);
+	// Legacy desktop boxes must never show on Android.
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxVideoSettings"))) {
+		box->SetVisible(false);
+		box->SetEnabled(false);
+	}
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxInputSettings"))) {
+		box->SetVisible(false);
+		box->SetEnabled(false);
+	}
+	if (GUICollectionBox* box = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxMiscSettings"))) {
+		box->SetVisible(false);
+		box->SetEnabled(false);
+	}
+}
+
+bool SettingsGUI::HandleAndroidTouchEvent(GUIEvent& guiEvent) {
+	if (guiEvent.GetType() == GUIEvent::Command && guiEvent.GetControl() == m_AndroidResetControlsButton) {
+		g_SettingsMan.SetTouchControlsScale(1.0F);
+		g_SettingsMan.SetTouchControlsOpacity(0.85F);
+		g_SettingsMan.SetTouchAimSensitivity(1.0F);
+		g_SettingsMan.SetTouchStickDeadzone(0.14F);
+		g_SettingsMan.SetTouchAutoFireEnabled(true);
+		g_SettingsMan.SetTouchControlsLeftHanded(false);
+		m_AndroidTouchAutoFire->SetCheck(1);
+		m_AndroidTouchLeftHanded->SetCheck(0);
+		m_AndroidTouchScaleSlider->SetValue(100);
+		m_AndroidTouchOpacitySlider->SetValue(85);
+		m_AndroidTouchAimSlider->SetValue(100);
+		m_AndroidTouchDeadzoneSlider->SetValue(14);
+		UpdateAndroidTouchValueLabels();
+		g_SettingsMan.UpdateSettingsFile();
+		return true;
+	}
+	if (guiEvent.GetType() == GUIEvent::Notification) {
+		if (guiEvent.GetControl() == m_AndroidResolutionCombo && guiEvent.GetMsg() == GUIComboBox::Closed) {
+			const int index = m_AndroidResolutionCombo->GetSelectedIndex();
+			if (index >= 0 && index < static_cast<int>(m_AndroidResolutionOptions.size())) {
+				const AndroidResolutionOption& option = m_AndroidResolutionOptions[index];
+				const int currentMultiplier = std::max(1, static_cast<int>(std::lround(g_WindowMan.GetResMultiplier())));
+				if (option.Width != g_WindowMan.GetResX() || option.Height != g_WindowMan.GetResY() || option.Scale != currentMultiplier) {
+					const bool fullscreen = UI::IsTouchInterface() ? true : g_WindowMan.IsFullscreen();
+					g_WindowMan.ChangeResolution(option.Width, option.Height, static_cast<float>(option.Scale), fullscreen, false);
+					g_SettingsMan.UpdateSettingsFile();
+				}
+			}
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidFrostedGlassCheckbox) {
+			g_SettingsMan.SetUIFrostedGlassEnabled(m_AndroidFrostedGlassCheckbox->GetCheck() != 0);
+			g_SettingsMan.UpdateSettingsFile();
+			return true;
+		}
+		if (m_UIScaleSlider && guiEvent.GetControl() == m_UIScaleSlider) {
+			if (m_UIScaleValueLabel) {
+				m_UIScaleValueLabel->SetText(std::to_string(m_UIScaleSlider->GetValue()) + "%");
+			}
+			if (!m_UIScaleSlider->IsCaptured()) {
+				g_SettingsMan.SetUIMenuScale(static_cast<float>(m_UIScaleSlider->GetValue()) / 100.0F);
+				g_SettingsMan.UpdateSettingsFile();
+			} else {
+				g_SettingsMan.SetSettingsNeedOverwrite();
+			}
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidTouchAutoFire) {
+			g_SettingsMan.SetTouchAutoFireEnabled(m_AndroidTouchAutoFire->GetCheck() != 0);
+			g_SettingsMan.UpdateSettingsFile();
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidTouchLeftHanded) {
+			g_SettingsMan.SetTouchControlsLeftHanded(m_AndroidTouchLeftHanded->GetCheck() != 0);
+			g_SettingsMan.UpdateSettingsFile();
+			return true;
+		}
+		auto flushSliderChange = [&]() {
+			if (guiEvent.GetMsg() == GUISlider::Clicked) {
+				g_SettingsMan.UpdateSettingsFile();
+			} else {
+				g_SettingsMan.SetSettingsNeedOverwrite();
+			}
+		};
+		if (guiEvent.GetControl() == m_AndroidTouchScaleSlider) {
+			g_SettingsMan.SetTouchControlsScale(static_cast<float>(m_AndroidTouchScaleSlider->GetValue()) / 100.0F);
+			UpdateAndroidTouchValueLabels();
+			flushSliderChange();
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidTouchOpacitySlider) {
+			g_SettingsMan.SetTouchControlsOpacity(static_cast<float>(m_AndroidTouchOpacitySlider->GetValue()) / 100.0F);
+			UpdateAndroidTouchValueLabels();
+			flushSliderChange();
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidTouchAimSlider) {
+			g_SettingsMan.SetTouchAimSensitivity(static_cast<float>(m_AndroidTouchAimSlider->GetValue()) / 100.0F);
+			UpdateAndroidTouchValueLabels();
+			flushSliderChange();
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidTouchDeadzoneSlider) {
+			g_SettingsMan.SetTouchStickDeadzone(static_cast<float>(m_AndroidTouchDeadzoneSlider->GetValue()) / 100.0F);
+			UpdateAndroidTouchValueLabels();
+			flushSliderChange();
+			return true;
+		}
+	}
+	return false;
+}
+
+void SettingsGUI::RefreshActiveSettingsMenuScreen() {
+	SetActiveSettingsMenuScreen(m_ActiveSettingsMenuScreen, false);
+}
+
+GUICollectionBox* SettingsGUI::GetActiveDialogBox() const {
+	return nullptr;
+}
+
+void SettingsGUI::CloseActiveDialogBox() const {
+}
+
+void SettingsGUI::DisableSettingsMenuNavigation(bool disable) const {
+	m_BackToMainButton->SetEnabled(!disable);
+	for (GUITab* settingsTabberTab: m_SettingsMenuTabs) {
+		if (settingsTabberTab) {
+			settingsTabberTab->SetEnabled(!disable);
+		}
+	}
+}
+
+void SettingsGUI::SetActiveSettingsMenuScreen(SettingsMenuScreen activeMenu, bool playButtonPressSound) {
+	if (activeMenu == SettingsMenuScreen::MiscSettingsMenu) {
+		return;
+	}
+	if (!UI::IsTouchInterface() && activeMenu == SettingsMenuScreen::InputSettingsMenu) {
+		return;
+	}
+	if (m_AndroidPauseSettings && activeMenu == SettingsMenuScreen::VideoSettingsMenu) {
+		activeMenu = SettingsMenuScreen::GameplaySettingsMenu;
+	}
+	// Animate tab changes as a group: the old panel slides out, then the new panel slides in with easing.
+	if (playButtonPressSound && activeMenu != m_ActiveSettingsMenuScreen && m_AndroidActiveContentBox) {
+		if (m_AndroidTabSwitchPending) {
+			// Finish any in-flight switch first so rapid taps always end on the latest tab.
+			if (m_AndroidActiveContentBox) {
+				m_AndroidActiveContentBox->SetVisible(false);
+				m_AndroidActiveContentBox->SetEnabled(false);
+			}
+			ApplyAndroidTabImmediate(m_AndroidPendingTab);
+		}
+		GUICollectionBox* oldBox = m_AndroidActiveContentBox;
+		if (oldBox && oldBox->GetVisible()) {
+			m_AndroidPendingTab = activeMenu;
+			m_AndroidTabSwitchPending = true;
+			m_AndroidTabSlideDirection = (static_cast<int>(activeMenu) > static_cast<int>(m_ActiveSettingsMenuScreen)) ? 1 : -1;
+			for (size_t i = 0; i < m_SettingsMenuTabs.size(); ++i) {
+				if (m_SettingsMenuTabs[i]) {
+					m_SettingsMenuTabs[i]->SetCheck(i == static_cast<size_t>(activeMenu));
+				}
+			}
+			m_AndroidTabOutTransition.Clear();
+			m_AndroidTabOutTransition.Add(oldBox, m_AndroidContentBaseX, m_AndroidContentBaseY);
+			m_AndroidTabOutTransition.StartHide(Vector(-16.0F * m_AndroidTabSlideDirection, 0.0F), 0.10F, [this]() { CompleteAndroidTabSwitch(); });
+			if (playButtonPressSound) {
+				g_GUISound.BackButtonPressSound()->Play();
+			}
+			return;
+		}
+	}
+	ApplyAndroidTabImmediate(activeMenu);
 	if (playButtonPressSound) {
 		g_GUISound.BackButtonPressSound()->Play();
 	}
 }
 
 bool SettingsGUI::HandleInputEvents() {
-#ifdef __ANDROID__
-	return AndroidSettingsUI::Instance().Update();
-#endif
+	UpdateAndroidTabTransition(RTE::UIAnimation::FrameDelta(m_AndroidAnimLastTime));
 	m_GUIControlManager->Update();
 
 	GUIEvent guiEvent;
 	while (m_GUIControlManager->GetEvent(&guiEvent)) {
 		if (guiEvent.GetType() == GUIEvent::Command) {
 			if (guiEvent.GetControl() == m_BackToMainButton) {
+				g_SettingsMan.UpdateSettingsFile();
 				RefreshActiveSettingsMenuScreen();
 				return true;
 			}
-		} else if (guiEvent.GetType() == GUIEvent::Notification) {
-			if ((guiEvent.GetMsg() == GUIButton::Focused) && dynamic_cast<GUIButton*>(guiEvent.GetControl()) || (guiEvent.GetMsg() == GUITab::Hovered && dynamic_cast<GUITab*>(guiEvent.GetControl()))) {
-				g_GUISound.SelectionChangeSound()->Play();
-			}
+		}
+		if (HandleAndroidTouchEvent(guiEvent)) {
+			continue;
+		}
+		if (guiEvent.GetType() == GUIEvent::Notification || guiEvent.GetType() == GUIEvent::Command) {
+			if (guiEvent.GetType() == GUIEvent::Notification) {
+				if ((guiEvent.GetMsg() == GUIButton::Focused) && dynamic_cast<GUIButton*>(guiEvent.GetControl()) || (guiEvent.GetMsg() == GUITab::Hovered && dynamic_cast<GUITab*>(guiEvent.GetControl()))) {
+					g_GUISound.SelectionChangeSound()->Play();
+				}
 
-			if (guiEvent.GetMsg() == GUITab::UnPushed) {
-				if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::VideoSettingsMenu]) {
-					SetActiveSettingsMenuScreen(SettingsMenuScreen::VideoSettingsMenu);
-				} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::AudioSettingsMenu]) {
-					SetActiveSettingsMenuScreen(SettingsMenuScreen::AudioSettingsMenu);
-				} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::InputSettingsMenu]) {
-					SetActiveSettingsMenuScreen(SettingsMenuScreen::InputSettingsMenu);
-				} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::GameplaySettingsMenu]) {
-					SetActiveSettingsMenuScreen(SettingsMenuScreen::GameplaySettingsMenu);
-				} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::MiscSettingsMenu]) {
-					SetActiveSettingsMenuScreen(SettingsMenuScreen::MiscSettingsMenu);
+				if (guiEvent.GetMsg() == GUITab::UnPushed) {
+					if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::VideoSettingsMenu]) {
+						SetActiveSettingsMenuScreen(SettingsMenuScreen::VideoSettingsMenu);
+					} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::AudioSettingsMenu]) {
+						SetActiveSettingsMenuScreen(SettingsMenuScreen::AudioSettingsMenu);
+					} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::InputSettingsMenu]) {
+						SetActiveSettingsMenuScreen(SettingsMenuScreen::InputSettingsMenu);
+					} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::GameplaySettingsMenu]) {
+						SetActiveSettingsMenuScreen(SettingsMenuScreen::GameplaySettingsMenu);
+					} else if (guiEvent.GetControl() == m_SettingsMenuTabs[SettingsMenuScreen::MiscSettingsMenu]) {
+						SetActiveSettingsMenuScreen(SettingsMenuScreen::MiscSettingsMenu);
+					}
 				}
 			}
 		}
 		switch (m_ActiveSettingsMenuScreen) {
-			case SettingsMenuScreen::VideoSettingsMenu:
-				m_VideoSettingsMenu->HandleInputEvents(guiEvent);
-				break;
 			case SettingsMenuScreen::AudioSettingsMenu:
 				m_AudioSettingsMenu->HandleInputEvents(guiEvent);
-				break;
-			case SettingsMenuScreen::InputSettingsMenu:
-				m_InputSettingsMenu->HandleInputEvents(guiEvent);
 				break;
 			case SettingsMenuScreen::GameplaySettingsMenu:
 				m_GameplaySettingsMenu->HandleInputEvents(guiEvent);
 				break;
-			case SettingsMenuScreen::MiscSettingsMenu:
-				m_MiscSettingsMenu->HandleInputEvents(guiEvent);
-				break;
 			default:
-				RTEAbort("Trying to handle input events for an invalid settings menu in SettingsGUI::HandleInputEvents!");
 				break;
-		}
-	}
-	// Manual input config sequence has to be updated outside the GUI event handling loop otherwise input capture doesn't work (loop only runs if event queue isn't empty).
-	if (m_ActiveSettingsMenuScreen == SettingsMenuScreen::InputSettingsMenu) {
-		if (m_InputSettingsMenu->InputMappingConfigIsConfiguringManually()) {
-			m_InputSettingsMenu->HandleMappingConfigManualConfiguration();
-		} else if (m_InputSettingsMenu->InputConfigWizardIsConfiguringManually()) {
-			m_InputSettingsMenu->HandleConfigWizardManualConfiguration();
-		} else if (m_InputSettingsMenu->InputConfigIsConfiguringDevice()) {
-			m_InputSettingsMenu->HandleConfigDeviceMapping();
 		}
 	}
 	return false;
 }
 
 void SettingsGUI::Draw() const {
-#ifdef __ANDROID__
-	return;
-#endif
 	m_GUIControlManager->Draw();
 	m_GUIControlManager->DrawMouse();
 }

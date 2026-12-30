@@ -18,3 +18,8 @@ runs:
         pip install meson
         meson rewrite kwargs set project // version ${{ inputs.new_release_version }}
       shell: bash
+
+    - name: Set Android default versionName
+      shell: bash
+      run: |
+        sed -i -E '/val androidVersionName = /s/\?: "[^"]*"$/?: "${{ inputs.new_release_version }}"/' android/app/build.gradle.kts

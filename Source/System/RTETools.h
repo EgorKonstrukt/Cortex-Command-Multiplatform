@@ -5,6 +5,7 @@
 #include "RTEError.h"
 #include "Constants.h"
 
+#include <algorithm>
 #include <random>
 #include <memory>
 #include <string_view>
@@ -89,6 +90,10 @@ namespace RTE {
 	/// Sets a number that SeedRNG adds to the seed of the simulation's random number generator, so that the simulation gets a different stream of random numbers.
 	/// @param seedOffset The number to add to the seed. With 0, the simulation gets its usual random numbers.
 	void SetRNGSeedOffset(uint32_t seedOffset);
+
+	/// Gets the seed offset currently used by SeedRNG.
+	/// @return The current seed offset.
+	uint32_t GetRNGSeedOffset();
 
 	/// Sets a random number generator for the global random functions to use when called from this thread, instead of the global one.
 	/// This is for keeping whatever is being run from affecting the random numbers that the rest of the simulation gets.
@@ -332,12 +337,12 @@ namespace RTE {
 	/// current = ExpDecay(current, target, decay, 1.0f / 30.0f);
 	///
 	/// Preduces the same result (barring precision errors) as:
-	/// 
+	///
 	/// current = ExpDecay(current, target, decay, 1.0f / 60.0f);
 	/// current = ExpDecay(current, target, decay, 1.0f / 60.0f);
 	///
 	/// In both cases, "current" will be equal to about 0.716531310573789.
-	/// 
+	///
 	/// Lecture on the topic: https://youtube.com/watch?v=LSNQuFEDOyQ
 	///
 	/// @param current The current value that we're decaying.
@@ -348,6 +353,6 @@ namespace RTE {
 	inline float ExpDecay(float current, float target, float decay, float deltaTime) {
 		return target + (current - target) * std::exp(-decay * deltaTime);
 	}
-		
+
 #pragma endregion
 } // namespace RTE

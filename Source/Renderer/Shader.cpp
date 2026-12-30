@@ -11,6 +11,7 @@
 
 #include "raylib/rlgl.h"
 
+#include <cctype>
 #include <fstream>
 
 using namespace RTE;
@@ -147,6 +148,49 @@ void Shader::SetVector3f(int32_t uniformLoc, const glm::vec3& value) const { GL_
 
 void Shader::SetVector4f(int32_t uniformLoc, const glm::vec4& value) const { GL_CHECK(glUniform4fv(uniformLoc, 1, glm::value_ptr(value))); }
 
+std::string Shader::PreprocessSourceForOpenGLES(const std::string& source, bool isFragment) {
+	const std::string desktopVersion = "#version 330 core";
+	const size_t versionPosition = source.find(desktopVersion);
+	if (versionPosition == std::string::npos) {
+		return source;
+	}
+
+	// GLSL ES requires #version on the very first line, so drop leading comments/whitespace and hoist the version line.
+	const size_t lineEnd = source.find('\n', versionPosition);
+	const std::string body = lineEnd == std::string::npos ? std::string() : source.substr(lineEnd + 1);
+
+	std::string filteredBody;
+	filteredBody.reserve(body.size());
+	size_t lineStart = 0;
+	while (lineStart < body.size()) {
+		const size_t nextLineStart = body.find('\n', lineStart);
+		const size_t lineContentEnd = nextLineStart == std::string::npos ? body.size() : nextLineStart;
+		const size_t nextLine = nextLineStart == std::string::npos ? body.size() : nextLineStart + 1;
+
+		size_t trimmedStart = lineStart;
+		while (trimmedStart < lineContentEnd && (body[trimmedStart] == ' ' || body[trimmedStart] == '\t' || body[trimmedStart] == '\r')) {
+			++trimmedStart;
+		}
+		const bool isExtensionDirective = lineContentEnd - trimmedStart >= 10 && body.compare(trimmedStart, 10, "#extension") == 0 &&
+			(trimmedStart + 10 == lineContentEnd || std::isspace(static_cast<unsigned char>(body[trimmedStart + 10])));
+		if (!isExtensionDirective) {
+			filteredBody.append(body, lineStart, nextLine - lineStart);
+		}
+		lineStart = nextLine;
+	}
+
+	std::string result = "#version 300 es\n";
+	if (isFragment) {
+		result += "#ifdef GL_KHR_blend_equation_advanced\n";
+		result += "#extension GL_KHR_blend_equation_advanced : enable\n";
+		result += "#endif\n";
+		result += "precision highp float;\n";
+		result += "precision highp int;\n";
+	}
+	result += filteredBody;
+	return result;
+}
+
 bool Shader::CompileShader(GLuint shaderID, const std::string& filename, std::string& error) {
 	if (!System::PathExistsCaseSensitive(filename)) {
 		error += "File " + filename + " doesn't exist.";
@@ -161,41 +205,9 @@ bool Shader::CompileShader(GLuint shaderID, const std::string& filename, std::st
 	std::string dataString = dataStream.str();
 
 #ifdef __ANDROID__
-	// Desktop shaders target GLSL 330 core; OpenGL ES 3 needs GLSL 300 es with an explicit float precision and no desktop extensions.
-	{
-		const bool isFragment = filename.size() >= 5 && filename.compare(filename.size() - 5, 5, ".frag") == 0;
-		for (const char* unsupportedExtension: {"GL_KHR_blend_equation_advanced", "GL_ARB_sample_shading"}) {
-			size_t position = 0;
-			while ((position = dataString.find("#extension", position)) != std::string::npos) {
-				const size_t lineEnd = dataString.find('\n', position);
-				const size_t length = (lineEnd == std::string::npos ? dataString.size() : lineEnd) - position;
-				const std::string extensionPrefix = std::string("#extension ") + unsupportedExtension;
-				if (length >= extensionPrefix.size() && dataString.compare(position, extensionPrefix.size(), extensionPrefix) == 0) {
-					dataString.erase(position, lineEnd == std::string::npos ? length : length + 1);
-				} else {
-					position += length;
-				}
-			}
-		}
-		const std::string desktopVersion = "#version 330 core";
-		const size_t versionPosition = dataString.find(desktopVersion);
-		if (versionPosition != std::string::npos) {
-			size_t lineStart = versionPosition;
-			while (lineStart > 0 && dataString[lineStart - 1] != '\n') {
-				--lineStart;
-			}
-			size_t lineEnd = dataString.find('\n', versionPosition);
-			if (lineEnd == std::string::npos) {
-				lineEnd = dataString.size();
-			}
-			// GLSL ES requires #version on the very first line, so drop leading comments/whitespace and hoist the version line.
-			std::string header = "#version 300 es\n";
-			if (isFragment) {
-				header += "precision highp float;\nprecision highp int;\n";
-			}
-			dataString = header + dataString.substr(lineEnd == dataString.size() ? lineEnd : lineEnd + 1);
-		}
-	}
+	// Desktop shaders target GLSL 330 core; OpenGL ES 3 needs GLSL 300 es with explicit precision and portable extensions.
+	const bool isFragment = filename.size() >= 5 && filename.compare(filename.size() - 5, 5, ".frag") == 0;
+	dataString = PreprocessSourceForOpenGLES(dataString, isFragment);
 #endif
 
 	const char* data = dataString.c_str();

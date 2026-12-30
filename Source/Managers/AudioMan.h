@@ -6,13 +6,25 @@
 #include "Vector.h"
 #include "Singleton.h"
 
-#include "fmod/fmod.hpp"
-#include "fmod/fmod_errors.h"
+#include "Audio/AudioEngine.h"
+#include "Audio/AudioDsp.h"
+
+#include <algorithm>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #define g_AudioMan AudioMan::Instance()
 
 namespace RTE {
 
+	class AudioChannel;
+	class AudioClip;
+	class AudioDsp;
 	class SoundContainer;
 
 	/// The singleton manager of sound effect and music playback.
@@ -100,19 +112,21 @@ namespace RTE {
 #pragma endregion
 
 #pragma region General Getters and Setters
-		/// Gets the audio management system object used for playing all audio.
-		/// @return The audio management system object used by AudioMan for playing audio.
-		FMOD::System* GetAudioSystem() const { return m_AudioSystem; }
+		/// Gets the audio engine used for playing all audio.
+		/// @return The audio engine used by AudioMan for playing audio.
+		AudioEngine* GetAudioSystem() const { return m_AudioEngine.get(); }
 
 		/// Reports whether audio is enabled.
 		/// @return Whether audio is enabled.
 		bool IsAudioEnabled() const { return m_AudioEnabled; }
 
 		/// Gets the virtual and real playing channel counts, filling in the passed-in out-parameters.
-		/// @param outVirtualChannelCount The out-parameter that will hold the virtual channel count.
+		/// @param outVirtualChannelCount The out-parameter that will hold the total playing channel count.
 		/// @param outRealChannelCount The out-parameter that will hold the real channel count.
 		/// @return Whether or not the playing channel count was succesfully gotten.
-		bool GetPlayingChannelCount(int* outVirtualChannelCount, int* outRealChannelCount) const { return m_AudioSystem->getChannelsPlaying(outVirtualChannelCount, outRealChannelCount) == FMOD_OK; }
+		bool GetPlayingChannelCount(int* outVirtualChannelCount, int* outRealChannelCount) const {
+			return m_AudioEngine && m_AudioEngine->GetPlayingChannelCount(outVirtualChannelCount, outRealChannelCount);
+		}
 
 		/// Returns the total number of virtual audio channels available.
 		/// @return The number of virtual audio channels available.
@@ -120,10 +134,7 @@ namespace RTE {
 
 		/// Returns the total number of real audio channels available.
 		/// @return The number of real audio channels available.
-		int GetTotalRealChannelCount() const {
-			int channelCount;
-			return m_AudioSystem->getSoftwareChannels(&channelCount) == FMOD_OK ? channelCount : 0;
-		}
+		int GetTotalRealChannelCount() const { return (m_AudioEnabled && m_AudioEngine) ? c_MaxSoftwareChannels : 0; }
 
 		/// Gets whether all audio is muted or not.
 		/// @return Whether all the audio is muted or not.
@@ -133,8 +144,8 @@ namespace RTE {
 		/// @param muteOrUnmute Whether to mute or unmute all the audio.
 		void SetMasterMuted(bool muteOrUnmute = true) {
 			m_MuteMaster = muteOrUnmute;
-			if (m_AudioEnabled) {
-				m_MasterChannelGroup->setMute(m_MuteMaster);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetMasterMuted(m_MuteMaster);
 			}
 		}
 
@@ -146,8 +157,8 @@ namespace RTE {
 		/// @param volume The desired volume scalar. 0.0-1.0.
 		void SetMasterVolume(float volume = 1.0F) {
 			m_MasterVolume = std::clamp(volume, 0.0F, 1.0F);
-			if (m_AudioEnabled) {
-				m_MasterChannelGroup->setVolume(m_MasterVolume);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetMasterVolume(m_MasterVolume);
 			}
 		}
 
@@ -178,8 +189,7 @@ namespace RTE {
 		/// Reports whether any music stream is currently playing.
 		/// @return Whether any music stream is currently playing.
 		bool IsMusicPlaying() const {
-			bool isPlayingMusic;
-			return m_AudioEnabled && m_MusicChannelGroup->isPlaying(&isPlayingMusic) == FMOD_OK ? isPlayingMusic : false;
+			return m_AudioEnabled && m_AudioEngine && m_AudioEngine->IsBusPlaying(AudioBus::Music);
 		}
 
 		/// Gets whether the music channel is muted or not.
@@ -190,8 +200,8 @@ namespace RTE {
 		/// @param muteOrUnmute Whether to mute or unmute the music channel.
 		void SetMusicMuted(bool muteOrUnmute = true) {
 			m_MuteMusic = muteOrUnmute;
-			if (m_AudioEnabled) {
-				m_MusicChannelGroup->setMute(m_MuteMusic);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetBusMuted(AudioBus::Music, m_MuteMusic);
 			}
 		}
 
@@ -203,8 +213,8 @@ namespace RTE {
 		/// @param volume The desired volume scalar. 0.0-1.0.
 		void SetMusicVolume(float volume = 1.0F) {
 			m_MusicVolume = std::clamp(volume, 0.0F, 1.0F);
-			if (m_AudioEnabled) {
-				m_MusicChannelGroup->setVolume(m_MusicVolume);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetBusVolume(AudioBus::Music, m_MusicVolume);
 			}
 		}
 
@@ -223,10 +233,10 @@ namespace RTE {
 		/// @param muteOrUnmute Whether to mute or unmute all the sound effects channels.
 		void SetSoundsMuted(bool muteOrUnmute = true) {
 			m_MuteSounds = muteOrUnmute;
-			if (m_AudioEnabled) {
+			if (m_AudioEnabled && m_AudioEngine) {
 				// TODO: We may or may not wanna separate this out and add a UI sound slider
-				m_SFXChannelGroup->setMute(m_MuteSounds);
-				m_UIChannelGroup->setMute(m_MuteSounds);
+				m_AudioEngine->SetBusMuted(AudioBus::SFX, m_MuteSounds);
+				m_AudioEngine->SetBusMuted(AudioBus::UI, m_MuteSounds);
 			}
 		}
 
@@ -238,20 +248,16 @@ namespace RTE {
 		/// @param volume The desired volume scalar. 0.0-1.0.
 		void SetSoundsVolume(float volume = 1.0F) {
 			m_SoundsVolume = volume;
-			if (m_AudioEnabled) {
-				m_SFXChannelGroup->setVolume(m_SoundsVolume);
-				m_UIChannelGroup->setVolume(m_SoundsVolume);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetBusVolume(AudioBus::SFX, m_SoundsVolume);
+				m_AudioEngine->SetBusVolume(AudioBus::UI, m_SoundsVolume);
 			}
 		}
 #pragma endregion
 
 #pragma region Global Playback and Handling
 		/// Stops all playback.
-		void StopAll() {
-			if (m_AudioEnabled) {
-				m_MasterChannelGroup->stop();
-			}
-		}
+		void StopAll();
 
 		/// Makes all sounds that are looping stop looping, allowing them to play once more then be finished.
 		void FinishIngameLoopingSounds();
@@ -259,8 +265,8 @@ namespace RTE {
 		/// Pauses all ingame sounds.
 		/// @param pause Whether to pause sounds or resume them.
 		void PauseIngameSounds(bool pause = true) {
-			if (m_AudioEnabled) {
-				m_SFXChannelGroup->setPaused(pause);
+			if (m_AudioEnabled && m_AudioEngine) {
+				m_AudioEngine->SetBusPaused(AudioBus::SFX, pause);
 			}
 		}
 #pragma endregion
@@ -269,7 +275,7 @@ namespace RTE {
 		/// Sets the music muffled state.
 		/// @param musicMuffledState The new music muffled state to set.
 		/// @return Whether the new music muffled state was successfully set.
-		FMOD_RESULT SetMusicMuffledState(bool musicMuffledState);
+		bool SetMusicMuffledState(bool musicMuffledState);
 #pragma endregion
 
 #pragma region Lua Sound File Playing
@@ -318,19 +324,15 @@ namespace RTE {
 #pragma endregion
 
 	protected:
-		const FMOD_VECTOR c_FMODForward = FMOD_VECTOR{0, 0, 1}; //!< An FMOD_VECTOR defining the Forwards direction. Necessary for 3D Sounds.
-		const FMOD_VECTOR c_FMODUp = FMOD_VECTOR{0, 1, 0}; //!< An FMOD_VECTOR defining the Up direction. Necessary for 3D Sounds.
+		const AudioVector3 c_AudioForward = AudioVector3{0.0F, 0.0F, 1.0F}; //!< Forward direction used for listener setup.
+		const AudioVector3 c_AudioUp = AudioVector3{0.0F, 1.0F, 0.0F}; //!< Up direction used for listener setup.
 
-		FMOD::System* m_AudioSystem; //!< The FMOD Sound management object.
-		FMOD::ChannelGroup* m_MasterChannelGroup; //!< The top-level FMOD ChannelGroup that holds everything.
-		FMOD::ChannelGroup* m_SFXChannelGroup; //!< The FMOD ChannelGroup for diegetic gameplay sounds.
-		FMOD::ChannelGroup* m_UIChannelGroup; //!< The FMOD ChannelGroup for UI sounds.
-		FMOD::ChannelGroup* m_MusicChannelGroup; //!< The FMOD ChannelGroup for music.
+		std::unique_ptr<AudioEngine> m_AudioEngine; //!< The miniaudio-backed audio engine.
 
 		bool m_AudioEnabled; //!< Bool to tell whether audio is enabled or not.
 		std::vector<std::unique_ptr<const Vector>> m_CurrentActivityHumanPlayerPositions; //!< The stored positions of each human player in the current activity. Only filled when there's an activity running.
 		std::unordered_map<int, float> m_SoundChannelMinimumAudibleDistances; //!<  An unordered map of sound channel indices to floats representing each Sound Channel's minimum audible distances. This is necessary to keep safe data in case the SoundContainer is destroyed while the sound is still playing, as happens often with TDExplosives.
-		std::unordered_map<int, FMOD::DSP*> m_SoundChannelLowpassEQs; //!< An unordered map of sound channel indices to the lowpass EQ each positional Sound Channel gets, so it can be released when the channel ends.
+		std::unordered_map<int, std::unique_ptr<AudioDsp>> m_SoundChannelLowpassEQs; //!< An unordered map of sound channel indices to the lowpass EQ each positional Sound Channel gets, so it can be released when the channel ends.
 
 		bool m_MuteMaster; //!< Whether all the audio is muted.
 		bool m_MuteMusic; //!< Whether the music channel is muted.
@@ -370,9 +372,9 @@ namespace RTE {
 		/// @return Whether the position was successfully set.
 		bool ChangeSoundContainerPlayingChannelsPosition(const SoundContainer* soundContainer);
 
-		/// Sets/updates the position of a SoundContainer's playing sounds.
+		/// Gets the audible volume of a SoundContainer's playing sounds.
 		/// @param soundContainer A pointer to a SoundContainer object. Ownership IS NOT transferred!
-		/// @return Whether the position was successfully set.
+		/// @return The audible volume.
 		float GetSoundContainerAudibleVolume(const SoundContainer* soundContainer);
 
 		/// Changes the volume of a SoundContainer's playing sounds.
@@ -392,9 +394,9 @@ namespace RTE {
 		bool ChangeSoundContainerPlayingChannelsCustomPanValue(const SoundContainer* soundContainer);
 
 		/// Stops playing a SoundContainer's playing sounds for a certain player.
-		/// @param soundContainer A pointer to a SoundContainer object6. Ownership is NOT transferred!
+		/// @param soundContainer A pointer to a SoundContainer object. Ownership is NOT transferred!
 		/// @param player Which player to stop playing the SoundContainer for.
-		/// @return
+		/// @return Whether stopping succeeded.
 		bool StopSoundContainerPlayingChannels(SoundContainer* soundContainer, int player);
 
 		/// Has the channels playing a SoundContainer's sounds no longer be tied to it, for when it is about to be destroyed.
@@ -419,26 +421,32 @@ namespace RTE {
 
 		/// Sets or updates the position of the given sound channel so it handles scene wrapping correctly. Also handles volume attenuation and minimum audible distance.
 		/// @param soundChannel The channel whose position should be set or updated.
-		/// @param positionToUse An optional position to set for this sound channel. Done this way to save setting and resetting data in FMOD.
+		/// @param positionToUse An optional position to set for this sound channel.
 		/// @return Whether the channel's position was succesfully set.
-		FMOD_RESULT UpdatePositionalEffectsForSoundChannel(FMOD::Channel* soundChannel, const FMOD_VECTOR* positionToUse = nullptr) const;
+		bool UpdatePositionalEffectsForSoundChannel(AudioChannel* soundChannel, const AudioVector3* positionToUse = nullptr);
 #pragma endregion
 
-#pragma region FMOD Callbacks
-		/// A static callback function for FMOD to invoke when a sound channel finished playing. See fmod docs - FMOD_CHANNELCONTROL_CALLBACK for details
-		static FMOD_RESULT F_CALLBACK SoundChannelEndedCallback(FMOD_CHANNELCONTROL* channelControl, FMOD_CHANNELCONTROL_TYPE channelControlType, FMOD_CHANNELCONTROL_CALLBACK_TYPE callbackType, void* commandData1, void* commandData2);
+#pragma region Channel Lifecycle
+		/// Finalizes a channel that has naturally ended or been stopped: removes it from its SoundContainer,
+		/// releases per-channel state and returns the channel to the engine pool.
+		/// @param channelIndex The channel index to finalize.
+		void HandleChannelFinished(int channelIndex);
+
+		/// Processes all channels reported as naturally ended by the engine.
+		void ProcessEndedChannels();
 #pragma endregion
 
 #pragma region Utility Methods
-		/// Gets the corresponding FMOD_VECTOR for a given RTE Vector.
-		/// @param vector The RTE Vector to get as an FMOD_VECTOR.
-		/// @return The FMOD_VECTOR that corresponds to the given RTE Vector.
-		FMOD_VECTOR GetAsFMODVector(const Vector& vector, float zValue = 0) const;
+		/// Gets the corresponding audio vector for a given RTE Vector.
+		/// @param vector The RTE Vector to convert.
+		/// @param zValue The z coordinate to use.
+		/// @return The AudioVector3 that corresponds to the given RTE Vector.
+		AudioVector3 GetAsAudioVector(const Vector& vector, float zValue = 0) const;
 
-		/// Gets the corresponding RTE Vector for a given FMOD_VECTOR.
-		/// @param fmodVector The FMOD_VECTOR to get as an RTE Vector.
-		/// @return The RTE Vector that corresponds to the given FMOD_VECTOR.
-		Vector GetAsVector(FMOD_VECTOR fmodVector) const;
+		/// Gets the corresponding RTE Vector for a given audio vector.
+		/// @param audioVector The audio vector to convert.
+		/// @return The RTE Vector that corresponds to the given audio vector.
+		Vector GetAsVector(const AudioVector3& audioVector) const;
 #pragma endregion
 
 		/// Clears all the member variables of this AudioMan, effectively resetting the members of this abstraction level only.

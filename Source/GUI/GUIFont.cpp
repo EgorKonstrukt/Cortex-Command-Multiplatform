@@ -4,6 +4,7 @@
 #include "FrameMan.h"
 #include "SettingsMan.h"
 #include "System.h"
+#include "UIFramework.h"
 
 #include "allegro.h"
 
@@ -544,6 +545,27 @@ std::string GUIFont::ResolveFontPath(const std::string& Value) {
 
 int GUIFont::GetTTFSizeForFontName(const std::string& FontName) {
 	const std::string lowerName = ToLower(FontName);
+	auto scaledTouchSize = [](float baseSize) {
+		return std::max(8, static_cast<int>(std::lround(baseSize * UI::FontScale())));
+	};
+	if (lowerName.find("touchmainmenu") != std::string::npos) {
+		return scaledTouchSize(30.0F);
+	}
+	if (lowerName.find("touchhuge") != std::string::npos) {
+		return scaledTouchSize(34.0F);
+	}
+	if (lowerName.find("touchlarge") != std::string::npos) {
+		return scaledTouchSize(24.0F);
+	}
+	if (lowerName.find("touchsmall") != std::string::npos) {
+		return scaledTouchSize(17.0F);
+	}
+	if (lowerName.find("touchmono") != std::string::npos) {
+		return scaledTouchSize(17.0F);
+	}
+	if (lowerName.find("touchdefault") != std::string::npos) {
+		return scaledTouchSize(19.0F);
+	}
 	if (lowerName.find("mainmenu") != std::string::npos) {
 		return 17;
 	}

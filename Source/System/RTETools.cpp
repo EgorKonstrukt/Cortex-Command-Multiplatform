@@ -49,6 +49,10 @@ namespace RTE {
 		s_SeedOffset = seedOffset;
 	}
 
+	uint32_t GetRNGSeedOffset() {
+		return s_SeedOffset;
+	}
+
 	float Lerp(float scaleStart, float scaleEnd, float startValue, float endValue, float progressScalar) {
 		if (progressScalar <= scaleStart) {
 			return startValue;

@@ -61,14 +61,10 @@ void MovableMan::Clear() {
 	m_ValidActors.clear();
 	m_ValidItems.clear();
 	m_ValidParticles.clear();
-	m_ActorRoster[Activity::TeamOne].clear();
-	m_ActorRoster[Activity::TeamTwo].clear();
-	m_ActorRoster[Activity::TeamThree].clear();
-	m_ActorRoster[Activity::TeamFour].clear();
-	m_SortTeamRoster[Activity::TeamOne] = false;
-	m_SortTeamRoster[Activity::TeamTwo] = false;
-	m_SortTeamRoster[Activity::TeamThree] = false;
-	m_SortTeamRoster[Activity::TeamFour] = false;
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		m_ActorRoster[team].clear();
+		m_SortTeamRoster[team] = false;
+	}
 	m_AddedAlarmEvents.clear();
 	m_AlarmEvents.clear();
 	m_MOIDIndex.clear();
@@ -236,14 +232,10 @@ void MovableMan::PurgeAllMOs() {
 	m_ValidActors.clear();
 	m_ValidItems.clear();
 	m_ValidParticles.clear();
-	m_ActorRoster[Activity::TeamOne].clear();
-	m_ActorRoster[Activity::TeamTwo].clear();
-	m_ActorRoster[Activity::TeamThree].clear();
-	m_ActorRoster[Activity::TeamFour].clear();
-	m_SortTeamRoster[Activity::TeamOne] = false;
-	m_SortTeamRoster[Activity::TeamTwo] = false;
-	m_SortTeamRoster[Activity::TeamThree] = false;
-	m_SortTeamRoster[Activity::TeamFour] = false;
+	for (int team = Activity::TeamOne; team < Activity::MaxTeamCount; ++team) {
+		m_ActorRoster[team].clear();
+		m_SortTeamRoster[team] = false;
+	}
 	m_AddedAlarmEvents.clear();
 	m_AlarmEvents.clear();
 	m_MOIDIndex.clear();
@@ -641,6 +633,9 @@ Actor* MovableMan::GetClosestOtherBrainActor(int notOfTeam, const Vector& sceneP
 }
 
 Actor* MovableMan::GetUnassignedBrain(int team) const {
+	if (team < Activity::TeamOne || team >= Activity::MaxTeamCount) {
+		return 0;
+	}
 	if (/*m_Actors.empty() || */ m_ActorRoster[team].empty())
 		return 0;
 
@@ -1858,20 +1853,20 @@ void MovableMan::UpdateControllers() {
 		{
 			PROFILE_SCOPE("Threaded AI (workers)");
 			g_ThreadMan.GetPriorityThreadPool().parallelize_loop(luaStates.size(),
-		                                                     [&](int start, int end) {
-			                                                     RTEAssert(start + 1 == end, "Threaded script state being updated across multiple threads!");
-			                                                     LuaStateWrapper& luaState = luaStates[start];
-			                                                     g_LuaMan.SetThreadLuaStateOverride(&luaState);
-			                                                     luaState.SetRunningAI(true);
-			                                                     for (Actor* actor: m_Actors) {
-				                                                     if (actor->GetLuaState() == &luaState && actor->GetController()->ShouldUpdateAIThisFrame()) {
-					                                                     actor->RunScriptedFunctionInAppropriateScripts("ThreadedUpdateAI", false, true, {}, {}, {});
+			                                                     [&](int start, int end) {
+				                                                     RTEAssert(start + 1 == end, "Threaded script state being updated across multiple threads!");
+				                                                     LuaStateWrapper& luaState = luaStates[start];
+				                                                     g_LuaMan.SetThreadLuaStateOverride(&luaState);
+				                                                     luaState.SetRunningAI(true);
+				                                                     for (Actor* actor: m_Actors) {
+					                                                     if (actor->GetLuaState() == &luaState && actor->GetController()->ShouldUpdateAIThisFrame()) {
+						                                                     actor->RunScriptedFunctionInAppropriateScripts("ThreadedUpdateAI", false, true, {}, {}, {});
+					                                                     }
 				                                                     }
-			                                                     }
-			                                                     luaState.SetRunningAI(false);
-			                                                     g_LuaMan.SetThreadLuaStateOverride(nullptr);
-		                                                     })
-		    .wait();
+				                                                     luaState.SetRunningAI(false);
+				                                                     g_LuaMan.SetThreadLuaStateOverride(nullptr);
+			                                                     })
+			    .wait();
 		}
 
 		SortAddedMOs();

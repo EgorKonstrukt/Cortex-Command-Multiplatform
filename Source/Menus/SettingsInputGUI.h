@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SettingsInputMappingGUI.h"
+#include "Constants.h"
 
 struct BITMAP;
 
@@ -99,7 +100,7 @@ namespace RTE {
 
 		/// GUI elements that compose the input settings menu screen.
 		GUICollectionBox* m_InputSettingsBox;
-		std::array<PlayerInputSettingsBox, Players::MaxPlayerCount> m_PlayerInputSettingsBoxes;
+		std::array<PlayerInputSettingsBox, c_MaxLocalPlayerCount> m_PlayerInputSettingsBoxes;
 
 #pragma region Input Settings Handling
 		/// Resets the player input settings to the defaults.

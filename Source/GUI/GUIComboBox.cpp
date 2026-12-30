@@ -341,15 +341,18 @@ void GUIComboBox::Resize(int Width, int Height) {
 	// Make sure the textbox isn't too small
 	Width = std::max(Width, m_MinWidth);
 	Height = std::max(Height, m_MinHeight);
-	Height = std::min(Height, 20);
+	Height = std::min(Height, 64);
 
 	GUIPanel::SetSize(Width, Height);
 
-	m_TextPanel->SetSize(m_Width - 4, m_Height);
+	const bool tallTouchCombo = Height >= 28;
+	const int buttonWidth = tallTouchCombo ? std::min(44, Height) : 12;
+	const int buttonInset = tallTouchCombo ? std::max(2, Height / 10) : 1;
+	m_TextPanel->SetSize(m_Width - (tallTouchCombo ? buttonWidth + 10 : 4), m_Height);
 	m_TextPanel->SetPositionAbs(m_X, m_Y);
 
-	m_Button->SetPositionAbs(m_X + m_Width - 13, m_Y + 1);
-	m_Button->SetSize(12, m_Height - 2);
+	m_Button->SetPositionAbs(m_X + m_Width - buttonWidth - buttonInset, m_Y + buttonInset);
+	m_Button->SetSize(buttonWidth, m_Height - buttonInset * 2);
 	m_ListPanel->SetSize(m_Width, m_DropHeight);
 	m_ListPanel->SetPositionAbs(m_X, m_Y + m_Height);
 

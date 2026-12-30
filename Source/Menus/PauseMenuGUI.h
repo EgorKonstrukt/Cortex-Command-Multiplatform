@@ -2,6 +2,8 @@
 
 #include "Timer.h"
 
+#include "UIGroupAnimation.h"
+
 #include <array>
 #include <memory>
 #include <string>
@@ -111,11 +113,26 @@ namespace RTE {
 		GUICollectionBox* m_PauseMenuBox;
 		std::array<GUIButton*, PauseMenuButton::ButtonCount> m_PauseMenuButtons;
 
+		// Procedural group transition for the pause menu buttons.
+		RTE::UIAnimation::GroupTransition m_GroupTransition;
+		PauseMenuUpdateResult m_PendingResult{PauseMenuUpdateResult::NoEvent};
+		bool m_HasPendingResult{false};
+		float m_AnimLastTime{0.0F};
+
+		/// Plays the staggered slide-in entrance for the pause menu buttons.
+		void PlayPauseEntrance();
+
+		/// Slides the pause menu buttons out before delivering the requested update result.
+		void BeginExitTransition(PauseMenuUpdateResult result);
+
 #pragma region Menu Screen Handling
 		/// Sets the PauseMenuGUI to display a menu screen.
 		/// @param screenToShow Which menu screen to display. See PauseMenuScreen enumeration.
 		/// @param playButtonPressSound Whether to play a sound if the menu screen change is triggered by a button press.
 		void SetActiveMenuScreen(PauseMenuScreen screenToShow, bool playButtonPressSound = true);
+
+		/// Applies the touch-first layout to the pause menu on Android.
+		void LayoutTouchPauseMenu();
 #pragma endregion
 
 #pragma region Update Breakdown

@@ -4,7 +4,15 @@
 // String literals are kinda trash and any whitespace/indentation will be part of the string.
 static std::string s_CreditsText =
 
-R"(- C O R T E X   C O M M A N D   C O M M U N I T Y   P R O J E C T -
+R"(- C O R T E X   C O M M A N D   M U L T I P L A T F O R M -
+
+Project Creator and Maintainer
+Z A R R A K U N   ( E G O R K O N S T R U K T )
+
+Based on the Cortex Command Community Project:
+
+
+- C O R T E X   C O M M A N D   C O M M U N I T Y   P R O J E C T -
 
 Programming
 3 4 3 N
@@ -140,9 +148,9 @@ LEE THOMASON, 'JAMES' GENGE, RAIGAN BURNS, NICK WAANDERS, JAMIE CHENG, NATHANIEL
 
 - T E C H N O L O G Y   P L A T F O R M S -
 
-SDL2, FMOD, ALLEGRO, LUA, LUAJIT, LUABIND, MICROPATHER, RAKNET, LZ4, LIBPNG, ZLIB-NG, MINIZIP-NG, OPENGL
+SDL2, MINIAUDIO, STB_VORBIS, ALLEGRO, LUA, LUAJIT, LUABIND, MICROPATHER, RAKNET, LZ4, LIBPNG, ZLIB-NG, MINIZIP-NG, OPENGL
 
-FMOD Studio by Firelight Technologies Pty Ltd.
+miniaudio by David Reid (mackron) - public domain / MIT-0. stb_vorbis by Sean Barrett - public domain / MIT.
 
 
 Cortex Command is TM and © 2023 Data Realms, LLC)";

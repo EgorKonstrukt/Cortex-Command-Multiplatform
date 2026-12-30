@@ -42,7 +42,7 @@
             android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
             android:value="true" />
 
-        <activity android:name="org.libsdl.app.SDLActivity"
+        <activity android:name="com.cortexcommand.android.CortexActivity"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"

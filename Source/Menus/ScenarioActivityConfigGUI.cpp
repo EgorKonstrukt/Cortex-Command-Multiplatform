@@ -9,6 +9,7 @@
 #include "DataModule.h"
 #include "GameActivity.h"
 #include "Scene.h"
+#include "TouchUI.h"
 
 #include "GUI.h"
 #include "AllegroBitmap.h"
@@ -21,16 +22,20 @@
 
 using namespace RTE;
 
+#define CELL_BLUE makecol(84, 102, 140)
+#define CELL_LIGHTBLUE makecol(132, 158, 210)
+
 namespace {
 	bool IsPlayerSlotActive(int player) {
 #ifdef __ANDROID__
-		// Android is single-player touch only: keep Player 1 and the CPU column.
-		return player == Players::PlayerOne || player == Players::MaxPlayerCount;
+		// Android is single-player touch only: keep Player 1 and the CPU column (column index == c_MaxLocalPlayerCount).
+		return player == Players::PlayerOne || player == static_cast<int>(c_MaxLocalPlayerCount);
 #else
-		return true;
+		// Four local human columns plus the CPU column at index c_MaxLocalPlayerCount.
+		return player >= Players::PlayerOne && player <= static_cast<int>(c_MaxLocalPlayerCount);
 #endif
 	}
-}
+} // namespace
 
 ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentControlManager) :
     m_GUIControlManager(parentControlManager) {
@@ -54,7 +59,7 @@ ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentCo
 	m_TeamNameLabels[TeamRows::DisabledTeam] = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelDisabledTeam"));
 
 	GUILabel* teamTechLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeamTech"));
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		std::string teamNumber = std::to_string(team + 1);
 		m_TeamIconBoxes[team] = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxTeam" + teamNumber + "Icon"));
 		m_TeamNameLabels[team] = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeam" + teamNumber));
@@ -77,49 +82,182 @@ ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentCo
 	m_StartErrorLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelStartError"));
 	m_StartGameButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonStartGame"));
 
-#ifdef __ANDROID__
-	// Touch-friendly single-player layout: hide the split-screen player columns and spread the remaining columns out.
-	for (int player = Players::PlayerTwo; player < Players::MaxPlayerCount; ++player) {
-		const std::string playerNumber = std::to_string(player + 1);
-		if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelPlayer" + playerNumber))) {
-			label->SetVisible(false);
-		}
-		for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
-			if (m_PlayerBoxes[player][team]) {
-				m_PlayerBoxes[player][team]->SetVisible(false);
+	if (UI::IsTouchInterface()) {
+		// Single-player touch layout: hide the split-screen player columns.
+		for (int player = Players::PlayerTwo; player < PlayerColumns::PlayerCPU; ++player) {
+			const std::string playerNumber = std::to_string(player + 1);
+			if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelPlayer" + playerNumber))) {
+				label->SetVisible(false);
+			}
+			for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
+				if (m_PlayerBoxes[player][team]) {
+					m_PlayerBoxes[player][team]->SetVisible(false);
+				}
 			}
 		}
 	}
 	if (GUILabel* cpuLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("CPULabel"))) {
-		cpuLabel->MoveRelative(-100, 0);
+		cpuLabel->SetVisible(true);
 	}
-	for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
-		if (GUICollectionBox* box = m_PlayerBoxes[PlayerColumns::PlayerCPU][team]) {
-			box->MoveRelative(-100, 0);
+	// The unified config layout focuses on player/CPU team assignment and per-team AI Skill sliders.
+	if (GUILabel* techLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeamTech"))) {
+		techLabel->SetVisible(false);
+	}
+	if (GUILabel* aiHeaderLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("TeamAISkill"))) {
+		aiHeaderLabel->SetText("AI Skill");
+		aiHeaderLabel->SetVisible(true);
+	}
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
+		if (m_TeamTechComboBoxes[team]) {
+			m_TeamTechComboBoxes[team]->SetVisible(false);
+		}
+		if (m_TeamAISkillLabels[team]) {
+			m_TeamAISkillLabels[team]->SetVisible(false);
+		}
+		if (m_TeamAISkillSliders[team]) {
+			m_TeamAISkillSliders[team]->SetVisible(true);
 		}
 	}
-	GUILabel* techLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeamTech"));
-	if (techLabel) {
-		techLabel->MoveRelative(-65, 0);
+	LayoutTouchConfig();
+}
+
+void ScenarioActivityConfigGUI::LayoutTouchConfig() {
+	if (!m_ActivityConfigBox || !m_GUIControlManager) {
+		return;
 	}
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
-		if (GUILabel* aiLabel = m_TeamAISkillLabels[team]) {
-			aiLabel->MoveRelative(-50, 0);
-			aiLabel->Resize(115, aiLabel->GetHeight());
+	m_ActivityConfigBox->SetPositionAbs(TouchUI::X(0.0F), TouchUI::Y(0.0F), true);
+	m_ActivityConfigBox->Resize(TouchUI::S(960.0F), TouchUI::S(600.0F));
+
+	if (GUILabel* header = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("PlayerSetupHeader"))) {
+		header->SetPositionAbs(TouchUI::X(24.0F), TouchUI::Y(10.0F));
+		header->Resize(TouchUI::S(720.0F), TouchUI::S(50.0F));
+		header->SetText("ACTIVITY CONFIGURATION");
+	}
+	m_CancelConfigButton->SetPositionAbs(TouchUI::X(772.0F), TouchUI::Y(10.0F));
+	m_CancelConfigButton->Resize(TouchUI::S(164.0F), TouchUI::S(50.0F));
+
+	// Attributes panel.
+	GUICollectionBox* attribBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->GetControl("CollectionBoxActivityAttribConfig"));
+	if (attribBox) {
+		attribBox->SetPositionAbs(TouchUI::X(20.0F), TouchUI::Y(70.0F), true);
+		attribBox->Resize(TouchUI::S(920.0F), TouchUI::S(144.0F));
+	}
+	if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelActivityDifficulty"))) {
+		label->SetPositionAbs(TouchUI::X(40.0F), TouchUI::Y(78.0F));
+		label->Resize(TouchUI::S(190.0F), TouchUI::S(36.0F));
+	}
+	m_ActivityDifficultyLabel->SetPositionAbs(TouchUI::X(232.0F), TouchUI::Y(78.0F));
+	m_ActivityDifficultyLabel->Resize(TouchUI::S(200.0F), TouchUI::S(36.0F));
+	m_ActivityDifficultySlider->SetPositionAbs(TouchUI::X(36.0F), TouchUI::Y(120.0F));
+	m_ActivityDifficultySlider->Resize(TouchUI::S(420.0F), TouchUI::S(40.0F));
+	if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelStartingGold"))) {
+		label->SetPositionAbs(TouchUI::X(480.0F), TouchUI::Y(78.0F));
+		label->Resize(TouchUI::S(190.0F), TouchUI::S(36.0F));
+	}
+	m_StartingGoldLabel->SetPositionAbs(TouchUI::X(670.0F), TouchUI::Y(78.0F));
+	m_StartingGoldLabel->Resize(TouchUI::S(250.0F), TouchUI::S(36.0F));
+	m_StartingGoldSlider->SetPositionAbs(TouchUI::X(476.0F), TouchUI::Y(120.0F));
+	m_StartingGoldSlider->Resize(TouchUI::S(436.0F), TouchUI::S(40.0F));
+
+	m_RequireClearPathToOrbitCheckbox->SetPositionAbs(TouchUI::X(36.0F), TouchUI::Y(174.0F));
+	m_RequireClearPathToOrbitCheckbox->Resize(TouchUI::S(330.0F), TouchUI::S(38.0F));
+	m_FogOfWarCheckbox->SetPositionAbs(TouchUI::X(380.0F), TouchUI::Y(174.0F));
+	m_FogOfWarCheckbox->Resize(TouchUI::S(230.0F), TouchUI::S(38.0F));
+	m_DeployUnitsCheckbox->SetPositionAbs(TouchUI::X(630.0F), TouchUI::Y(174.0F));
+	m_DeployUnitsCheckbox->Resize(TouchUI::S(280.0F), TouchUI::S(38.0F));
+
+	// Players and teams panel.
+	m_PlayersAndTeamsConfigBox->SetPositionAbs(TouchUI::X(20.0F), TouchUI::Y(222.0F), true);
+	m_PlayersAndTeamsConfigBox->Resize(TouchUI::S(920.0F), TouchUI::S(272.0F));
+
+	const bool touchLayout = UI::IsTouchInterface();
+	const int rowHeight = 40;
+	const int rowGap = 4;
+	const int rowStart = 272;
+	auto rowY = [&](int rowIndex) { return TouchUI::Y(static_cast<float>(rowStart + rowIndex * (rowHeight + rowGap))); };
+	const int labelRowHeight = TouchUI::S(static_cast<float>(rowHeight));
+
+	// Column geometry: touch uses Player 1 + CPU + AI Skill columns; desktop shows all four players + CPU + AI Skill.
+	const float columnWidth = touchLayout ? 148.0F : 108.0F;
+	const float columnPitch = touchLayout ? 168.0F : 114.0F;
+	auto columnX = [&](int columnIndex) {
+		if (touchLayout) {
+			return columnIndex == 0 ? 436.0F : 604.0F;
 		}
-		if (GUISlider* aiSlider = m_TeamAISkillSliders[team]) {
-			aiSlider->MoveRelative(-50, 0);
-			aiSlider->Resize(115, aiSlider->GetHeight());
+		return 250.0F + static_cast<float>(columnIndex) * columnPitch;
+	};
+	const float aiColumnX = touchLayout ? 764.0F : 828.0F;
+	const float aiColumnWidth = touchLayout ? 160.0F : 94.0F;
+	auto placeHeader = [&](const char* name, int columnIndex, const std::string& fallbackText) {
+		if (GUILabel* label = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl(name))) {
+			if (!fallbackText.empty()) {
+				label->SetText(fallbackText);
+			}
+			const float x = columnX(columnIndex) - 4.0F;
+			const float width = columnWidth + 8.0F;
+			label->SetPositionAbs(TouchUI::X(x), TouchUI::Y(226.0F));
+			label->Resize(TouchUI::S(width), TouchUI::S(36.0F));
 		}
-		if (techLabel) {
-			m_TeamTechComboBoxes[team]->Move(techLabel->GetXPos(), m_TeamTechComboBoxes[team]->GetYPos());
+	};
+	if (touchLayout) {
+		placeHeader("LabelPlayer1", 0, "PLAYER 1");
+		placeHeader("CPULabel", 1, "CPU");
+	} else {
+		placeHeader("LabelPlayer1", 0, "P1");
+		placeHeader("LabelPlayer2", 1, "P2");
+		placeHeader("LabelPlayer3", 2, "P3");
+		placeHeader("LabelPlayer4", 3, "P4");
+		placeHeader("CPULabel", 4, "CPU");
+	}
+	if (GUILabel* aiHeaderLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("TeamAISkill"))) {
+		aiHeaderLabel->SetPositionAbs(TouchUI::X(aiColumnX), TouchUI::Y(226.0F));
+		aiHeaderLabel->Resize(TouchUI::S(aiColumnWidth), TouchUI::S(36.0F));
+		aiHeaderLabel->SetVisible(true);
+	}
+
+	// Row 0 is the disabled/not playing team, rows 1-4 are Team 1-4.
+	for (int row = 0; row < TeamRows::TeamRowCount; ++row) {
+		const int y = rowY(row);
+		const int rowTeam = (row == 0) ? TeamRows::DisabledTeam : row - 1;
+		if (GUICollectionBox* iconBox = m_TeamIconBoxes[rowTeam]) {
+			iconBox->SetPositionAbs(TouchUI::X(34.0F), y + TouchUI::S(5.0F));
+			iconBox->Resize(TouchUI::S(30.0F), TouchUI::S(30.0F));
+		}
+		if (GUILabel* teamLabel = m_TeamNameLabels[rowTeam]) {
+			teamLabel->SetPositionAbs(TouchUI::X(74.0F), y);
+			teamLabel->Resize(TouchUI::S(touchLayout ? 340.0F : 166.0F), labelRowHeight);
+		}
+		for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
+			if (!IsPlayerSlotActive(player)) {
+				continue;
+			}
+			if (GUICollectionBox* box = m_PlayerBoxes[player][rowTeam]) {
+				const int columnIndex = touchLayout ? (player == PlayerColumns::PlayerCPU ? 1 : 0) : player;
+				box->SetPositionAbs(TouchUI::X(columnX(columnIndex)), y);
+				box->Resize(TouchUI::S(columnWidth), labelRowHeight);
+			}
+		}
+		if (rowTeam >= Activity::Teams::TeamOne && rowTeam < TeamRows::DisabledTeam) {
+			if (GUISlider* aiSlider = m_TeamAISkillSliders[rowTeam]) {
+				aiSlider->SetPositionAbs(TouchUI::X(aiColumnX), y);
+				aiSlider->Resize(TouchUI::S(aiColumnWidth), labelRowHeight);
+			}
+			if (GUILabel* aiLabel = m_TeamAISkillLabels[rowTeam]) {
+				aiLabel->SetVisible(false);
+			}
 		}
 	}
-#endif
+
+	m_CPULockLabel->SetVisible(false);
+
+	m_StartErrorLabel->SetPositionAbs(TouchUI::X(40.0F), TouchUI::Y(498.0F));
+	m_StartErrorLabel->Resize(TouchUI::S(880.0F), TouchUI::S(34.0F));
+	m_StartGameButton->SetPositionAbs(TouchUI::X(260.0F), TouchUI::Y(534.0F));
+	m_StartGameButton->Resize(TouchUI::S(440.0F), TouchUI::S(54.0F));
 }
 
 void ScenarioActivityConfigGUI::PopulateTechComboBoxes() {
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		m_TeamTechComboBoxes[team]->GetListPanel()->AddItem("-All-", "", nullptr, nullptr, -2);
 		m_TeamTechComboBoxes[team]->GetListPanel()->AddItem("-Random-", "", nullptr, nullptr, -1);
 		m_TeamTechComboBoxes[team]->SetSelectedIndex(0);
@@ -127,13 +265,13 @@ void ScenarioActivityConfigGUI::PopulateTechComboBoxes() {
 	for (int moduleID = 0; moduleID < g_PresetMan.GetTotalModuleCount(); ++moduleID) {
 		if (const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID)) {
 			if (dataModule->IsFaction()) {
-				for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+				for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 					m_TeamTechComboBoxes[team]->GetListPanel()->AddItem(dataModule->GetFriendlyName(), "", nullptr, nullptr, moduleID);
 				}
 			}
 		}
 	}
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		m_TeamTechComboBoxes[team]->GetListPanel()->ScrollToTop();
 	}
 	m_TechListFetched = true;
@@ -147,6 +285,11 @@ void ScenarioActivityConfigGUI::SetEnabled(bool enable, const Activity* selected
 	m_ActivityConfigBox->SetEnabled(enable);
 	m_ActivityConfigBox->SetVisible(enable);
 
+	if (!enable) {
+		m_EntranceTransition.SnapToBase();
+		m_EntranceTransition.Clear();
+	}
+
 	bool selectingPreviousActivityWithManuallyAdjustedGold = m_StartingGoldAdjustedManually && m_PreviouslySelectedActivity == selectedActivity;
 	if (enable) {
 		m_SelectedActivity = dynamic_cast<const GameActivity*>(selectedActivity);
@@ -157,9 +300,9 @@ void ScenarioActivityConfigGUI::SetEnabled(bool enable, const Activity* selected
 		m_SelectedActivity = nullptr;
 		m_SelectedScene = nullptr;
 	}
-	// The tech select ComboBoxes aren't children of the config box (dirty hack to allow the drop-down list to extend beyond the parent box bounds without clipping) so we need to set their visibility separately.
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
-		m_TeamTechComboBoxes[team]->SetVisible(enable);
+	// Tech select ComboBoxes are hidden in the unified config layout (they remain populated for gameplay data).
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
+		m_TeamTechComboBoxes[team]->SetVisible(false);
 	}
 	if (enable && m_SelectedActivity && m_SelectedScene) {
 		if (!m_TechListFetched) {
@@ -174,6 +317,12 @@ void ScenarioActivityConfigGUI::SetEnabled(bool enable, const Activity* selected
 			m_StartingGoldAdjustedManually = true;
 			UpdateStartingGoldSliderAndLabel();
 		}
+
+		// Slide the whole configuration panel group in from below with a subtle overshoot.
+		m_EntranceTransition.SnapToBase();
+		m_EntranceTransition.Clear();
+		m_EntranceTransition.Add(m_ActivityConfigBox);
+		m_EntranceTransition.StartShow(Vector(38.0F, 0.0F), 0.30F, true);
 	}
 }
 
@@ -202,9 +351,9 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 		}
 		for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
 			m_PlayerBoxes[player][team]->SetDrawType(GUICollectionBox::Color);
-			m_PlayerBoxes[player][team]->SetDrawColor(c_GUIColorBlue);
+			m_PlayerBoxes[player][team]->SetDrawColor(CELL_BLUE);
 		}
-		if (player < Players::MaxPlayerCount) {
+		if (player < PlayerColumns::PlayerCPU) {
 			if (const Icon* playerDeviceIcon = g_UInputMan.GetSchemeIcon(player)) {
 				m_PlayerBoxes[player][TeamRows::DisabledTeam]->SetDrawImage(new AllegroBitmap(playerDeviceIcon->GetBitmaps32()[0]));
 			}
@@ -212,22 +361,19 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 		} else {
 			int cpuInitialTeam = TeamRows::DisabledTeam;
 			m_LockedCPUTeam = m_SelectedActivity->GetCPUTeam();
-			if (m_LockedCPUTeam != Activity::Teams::NoTeam) {
+			if (m_LockedCPUTeam >= Activity::Teams::TeamOne && m_LockedCPUTeam < TeamRows::DisabledTeam) {
 				cpuInitialTeam = m_LockedCPUTeam;
 				m_CPULockLabel->SetPositionAbs(m_CPULockLabel->GetXPos(), m_TeamNameLabels.at(m_LockedCPUTeam)->GetYPos());
-#ifdef __ANDROID__
-				// The compact mobile layout has no room for the wide desktop lock banner; the greyed row and CPU icon already show it.
+				// The compact unified layout has no room for the wide lock banner; the greyed row and CPU icon already show it.
 				m_CPULockLabel->SetVisible(false);
-#else
-				m_CPULockLabel->SetVisible(true);
-#endif
 			} else {
+				m_LockedCPUTeam = Activity::Teams::NoTeam;
 				m_CPULockLabel->SetVisible(false);
 			}
 			std::vector<int> cpuInitialTeams;
 			if (m_SelectedActivity->GetHumansCanSpectate()) {
 				// Humans can just watch this Activity, so every team starts out given to the CPU. Putting a human player on a team still takes it over from the CPU as usual.
-				for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+				for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 					if (m_SelectedActivity->TeamActive(team)) {
 						cpuInitialTeams.push_back(team);
 					}
@@ -246,7 +392,7 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 		}
 	}
 
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		const Icon* teamIcon = nullptr;
 		if (m_SelectedActivity->TeamActive(team)) {
 			teamIcon = m_SelectedActivity->GetTeamIcon(team);
@@ -262,7 +408,7 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 			m_TeamIconBoxes.at(team)->SetDrawImage(new AllegroBitmap(teamIcon->GetBitmaps32()[0]));
 		}
 
-		m_TeamTechComboBoxes.at(team)->SetVisible(m_SelectedActivity->TeamActive(team));
+		m_TeamTechComboBoxes.at(team)->SetVisible(false);
 
 		std::string teamModule = m_SelectedActivity->GetTeamTech(team);
 		int teamModuleID = g_PresetMan.GetModuleID(teamModule);
@@ -282,7 +428,7 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 		m_TeamTechComboBoxes.at(team)->SetEnabled(m_SelectedActivity->GetTeamTechSwitchEnabled(team));
 
 		m_TeamAISkillSliders.at(team)->SetVisible(m_SelectedActivity->TeamActive(team));
-		m_TeamAISkillLabels.at(team)->SetVisible(m_SelectedActivity->TeamActive(team));
+		m_TeamAISkillLabels.at(team)->SetVisible(false);
 	}
 	if (const Icon* disabledTeamIcon = dynamic_cast<const Icon*>(g_PresetMan.GetEntityPreset("Icon", "Disabled Team"))) {
 		m_TeamIconBoxes.at(TeamRows::DisabledTeam)->SetDrawImage(new AllegroBitmap(disabledTeamIcon->GetBitmaps32()[0]));
@@ -302,7 +448,7 @@ void ScenarioActivityConfigGUI::StartGame() {
 	gameActivity->ClearPlayers(false);
 	// Humans can choose to just watch some Activities, but there still has to be a human player to watch from, so player one goes on the first CPU team if no humans were put on a team.
 	if (m_SelectedActivity->GetHumansCanSpectate() && GetHumanPlayers().empty()) {
-		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 			if (m_PlayerBoxes.at(PlayerColumns::PlayerCPU).at(team)->GetDrawType() == GUICollectionBox::Image) {
 				gameActivity->AddPlayer(Players::PlayerOne, true, team, 0);
 				break;
@@ -313,7 +459,7 @@ void ScenarioActivityConfigGUI::StartGame() {
 		if (!IsPlayerSlotActive(player)) {
 			continue;
 		}
-		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 			if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Image) {
 				if (player == PlayerColumns::PlayerCPU) {
 					gameActivity->SetCPUTeam(team);
@@ -325,7 +471,7 @@ void ScenarioActivityConfigGUI::StartGame() {
 		}
 	}
 
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		if (const GUIListPanel::Item* techItem = m_TeamTechComboBoxes.at(team)->GetSelectedItem()) {
 			if (techItem->m_ExtraIndex == -2) {
 				gameActivity->SetTeamTech(team, "-All-");
@@ -342,12 +488,13 @@ void ScenarioActivityConfigGUI::StartGame() {
 }
 
 bool ScenarioActivityConfigGUI::Update(int mouseX, int mouseY) {
+	m_EntranceTransition.Update(RTE::UIAnimation::FrameDelta(m_AnimLastTime));
 	UpdatePlayerTeamSetupCell(mouseX, mouseY);
 
 	int teamsWithPlayers = 0;
 	bool teamWithHumans = false;
 	int humansInTeams = 0;
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+	for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 		bool foundPlayer = false;
 		if (m_SelectedActivity->TeamActive(team)) {
 			for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
@@ -437,15 +584,15 @@ void ScenarioActivityConfigGUI::UpdatePlayerTeamSetupCell(int mouseX, int mouseY
 					hoveredPlayer = player;
 					hoveredTeam = team;
 				} else if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Color) {
-					m_PlayerBoxes.at(player).at(team)->SetDrawColor(c_GUIColorBlue);
+					m_PlayerBoxes.at(player).at(team)->SetDrawColor(CELL_BLUE);
 				}
 			}
 		}
 		if ((m_SelectedActivity->TeamActive(hoveredTeam) || hoveredTeam == TeamRows::DisabledTeam) && hoveredTeam != m_LockedCPUTeam && (m_LockedCPUTeam == Activity::Teams::NoTeam || hoveredPlayer != PlayerColumns::PlayerCPU) && m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->GetDrawType() != GUICollectionBox::Image) {
 			if (g_UInputMan.MenuButtonReleased(UInputMan::MenuCursorButtons::MENU_PRIMARY)) {
 				HandleClickOnPlayerTeamSetupCell(hoveredPlayer, hoveredTeam);
-			} else if (m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->GetDrawType() == GUICollectionBox::Color && m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->GetDrawColor() != c_GUIColorLightBlue) {
-				m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->SetDrawColor(c_GUIColorLightBlue);
+			} else if (m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->GetDrawType() == GUICollectionBox::Color && m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->GetDrawColor() != CELL_LIGHTBLUE) {
+				m_PlayerBoxes.at(hoveredPlayer).at(hoveredTeam)->SetDrawColor(CELL_LIGHTBLUE);
 				g_GUISound.SelectionChangeSound()->Play();
 			}
 		}
@@ -463,30 +610,30 @@ void ScenarioActivityConfigGUI::HandleClickOnPlayerTeamSetupCell(int clickedPlay
 		if (clickedTeam == TeamRows::DisabledTeam) {
 			for (int nonClickedTeam = Activity::Teams::TeamOne; nonClickedTeam < TeamRows::DisabledTeam; ++nonClickedTeam) {
 				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawType(GUICollectionBox::Color);
-				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawColor(c_GUIColorBlue);
+				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawColor(CELL_BLUE);
 			}
 		} else {
 			m_PlayerBoxes.at(clickedPlayer).at(TeamRows::DisabledTeam)->SetDrawType(GUICollectionBox::Color);
-			m_PlayerBoxes.at(clickedPlayer).at(TeamRows::DisabledTeam)->SetDrawColor(c_GUIColorBlue);
+			m_PlayerBoxes.at(clickedPlayer).at(TeamRows::DisabledTeam)->SetDrawColor(CELL_BLUE);
 		}
 	} else {
 		for (int nonClickedTeam = Activity::Teams::TeamOne; nonClickedTeam < TeamRows::TeamRowCount; ++nonClickedTeam) {
 			if (nonClickedTeam != clickedTeam) {
 				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawType(GUICollectionBox::Color);
-				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawColor(c_GUIColorBlue);
+				m_PlayerBoxes.at(clickedPlayer).at(nonClickedTeam)->SetDrawColor(CELL_BLUE);
 			}
 		}
 	}
 
 	// Remove human players from their team row if a CPU player is added to it, and vice - versa for CPU players.
 	if (clickedPlayer == PlayerColumns::PlayerCPU && clickedTeam != TeamRows::DisabledTeam) {
-		for (int humanPlayer = Players::PlayerOne; humanPlayer < Players::MaxPlayerCount; ++humanPlayer) {
+		for (int humanPlayer = Players::PlayerOne; humanPlayer < PlayerColumns::PlayerCPU; ++humanPlayer) {
 			if (!IsPlayerSlotActive(humanPlayer)) {
 				continue;
 			}
 			if (m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->GetDrawType() == GUICollectionBox::Image) {
 				m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->SetDrawType(GUICollectionBox::Color);
-				m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->SetDrawColor(c_GUIColorBlue);
+				m_PlayerBoxes.at(humanPlayer).at(clickedTeam)->SetDrawColor(CELL_BLUE);
 				m_PlayerBoxes.at(humanPlayer).at(TeamRows::DisabledTeam)->SetDrawType(GUICollectionBox::Image);
 				playerIcon = g_UInputMan.GetSchemeIcon(humanPlayer);
 				if (playerIcon) {
@@ -496,7 +643,7 @@ void ScenarioActivityConfigGUI::HandleClickOnPlayerTeamSetupCell(int clickedPlay
 		}
 	} else if (clickedPlayer != PlayerColumns::PlayerCPU && clickedTeam != TeamRows::DisabledTeam && m_PlayerBoxes.at(PlayerColumns::PlayerCPU).at(clickedTeam)->GetDrawType() == GUICollectionBox::Image) {
 		m_PlayerBoxes.at(PlayerColumns::PlayerCPU).at(clickedTeam)->SetDrawType(GUICollectionBox::Color);
-		m_PlayerBoxes.at(PlayerColumns::PlayerCPU).at(clickedTeam)->SetDrawColor(c_GUIColorBlue);
+		m_PlayerBoxes.at(PlayerColumns::PlayerCPU).at(clickedTeam)->SetDrawColor(CELL_BLUE);
 
 		int cpuTeamCount = 0;
 		for (int teamToCount = Activity::Teams::TeamOne; teamToCount < TeamRows::DisabledTeam; ++teamToCount) {
@@ -541,7 +688,7 @@ bool ScenarioActivityConfigGUI::HandleInputEvents() {
 				}
 				UpdateStartingGoldSliderAndLabel();
 			} else if (guiEvent.GetMsg() == GUISlider::Changed) {
-				for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; team++) {
+				for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; team++) {
 					if (guiEvent.GetControl() == m_TeamAISkillSliders.at(team)) {
 						m_TeamAISkillLabels.at(team)->SetText(Activity::GetAISkillString(m_TeamAISkillSliders.at(team)->GetValue()));
 					}
@@ -558,7 +705,7 @@ std::vector<int> ScenarioActivityConfigGUI::GetHumanPlayers() {
 		if (!IsPlayerSlotActive(player)) {
 			continue;
 		}
-		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		for (int team = Activity::Teams::TeamOne; team < TeamRows::DisabledTeam; ++team) {
 			if (m_PlayerBoxes.at(player).at(team)->GetDrawType() == GUICollectionBox::Image) {
 				if (player != PlayerColumns::PlayerCPU) {
 					humanPlayers.push_back(player);
@@ -572,37 +719,4 @@ std::vector<int> ScenarioActivityConfigGUI::GetHumanPlayers() {
 
 void ScenarioActivityConfigGUI::Draw() {
 	m_GUIControlManager->Draw();
-
-	int rectPosY = 50;
-	// Apply a colored overlay on top of team rows that are locked or disabled by the Activity and are not modifiable.
-	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
-		if (!m_SelectedActivity->TeamActive(team) || m_LockedCPUTeam == team) {
-			drawing_mode(DRAW_MODE_TRANS, nullptr, 0, 0);
-			int blendAmount = 230;
-			set_screen_blender(blendAmount, blendAmount, blendAmount, blendAmount);
-			rectfill(g_FrameMan.GetBackBuffer32(), m_PlayersAndTeamsConfigBox->GetXPos() + 2, m_PlayersAndTeamsConfigBox->GetYPos() + rectPosY, m_PlayersAndTeamsConfigBox->GetXPos() + m_PlayersAndTeamsConfigBox->GetWidth() - 3, m_PlayersAndTeamsConfigBox->GetYPos() + rectPosY + 25, c_GUIColorDarkBlue);
-			drawing_mode(DRAW_MODE_SOLID, nullptr, 0, 0);
-		}
-		rectPosY += 25;
-	}
-
-	int linePosY = 25;
-	for (int i = 0; i < 6; ++i) {
-		hline(g_FrameMan.GetBackBuffer32(), m_PlayersAndTeamsConfigBox->GetXPos() + 2, m_PlayersAndTeamsConfigBox->GetYPos() + linePosY, m_PlayersAndTeamsConfigBox->GetXPos() + m_PlayersAndTeamsConfigBox->GetWidth() - 2, c_GUIColorLightBlue);
-		linePosY += 25;
-	}
-
-	// The colored overlay is semi-transparent and is drawn on top of GUI elements, so we need to redraw the relevant elements again so they aren't affected.
-	for (int team = Activity::Teams::MaxTeamCount - 1; team >= Activity::Teams::TeamOne; --team) {
-		if (m_TeamTechComboBoxes.at(team)->GetVisible()) {
-			m_TeamTechComboBoxes.at(team)->Draw(m_GUIControlManager->GetScreen());
-			if (m_TeamTechComboBoxes.at(team)->IsDropped()) {
-				m_TeamTechComboBoxes.at(team)->GetListPanel()->Draw(m_GUIControlManager->GetScreen());
-			}
-		}
-		if (m_TeamAISkillSliders.at(team)->GetVisible()) {
-			m_TeamAISkillSliders.at(team)->Draw(m_GUIControlManager->GetScreen());
-			m_TeamAISkillLabels.at(team)->Draw(m_GUIControlManager->GetScreen());
-		}
-	}
 }

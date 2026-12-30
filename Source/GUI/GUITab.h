@@ -101,6 +101,13 @@ namespace RTE {
 		int m_Mouseover;
 		std::string m_Text;
 
+		// Procedural animation state.
+		float m_AnimHover{0.0F};
+		float m_AnimSelect{0.0F};
+		float m_AnimLastTime{0.0F};
+		double m_AnimLastSeen{-1.0};
+		bool m_AnimPrevSelected{false};
+
 		/// Create the checkbox bitmap to draw.
 		void BuildBitmap();
 	};

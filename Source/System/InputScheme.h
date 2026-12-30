@@ -17,7 +17,7 @@ namespace RTE {
 		struct {
 			SDL_MouseID mouse;
 			SDL_KeyboardID keyboard;
-		} mouseKeyboard{0,0};
+		} mouseKeyboard{0, 0};
 	};
 	/// A complete input configuration scheme description for a single player.
 	class InputScheme : public Serializable {
@@ -84,6 +84,7 @@ namespace RTE {
 		/// Gets the InputMappings for this.
 		/// @return The input mappings array, which is INPUT_COUNT large.
 		std::array<InputMapping, InputElements::INPUT_COUNT>* GetInputMappings() { return &m_InputMappings; }
+		const std::array<InputMapping, InputElements::INPUT_COUNT>* GetInputMappings() const { return &m_InputMappings; }
 #pragma endregion
 
 #pragma region Input Mapping Getters and Setters

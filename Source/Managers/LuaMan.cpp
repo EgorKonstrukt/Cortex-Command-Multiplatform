@@ -2,6 +2,7 @@
 
 #include "LuaObjectWrapper.h"
 #include "LuaBindingRegisterDefinitions.h"
+#include "SimConfig.h"
 #include "ThreadMan.h"
 #include "System.h"
 #include "Profiler.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
+#include <string>
 
 using namespace RTE;
 
@@ -36,7 +38,7 @@ void LuaStateWrapper::Clear() {
 	m_LastError.clear();
 	m_CurrentlyRunningScriptPath = "";
 	m_RunningAI = false;
-  m_HeapSizeAfterGarbageCollectionStep = 0;
+	m_HeapSizeAfterGarbageCollectionStep = 0;
 }
 
 void LuaStateWrapper::Initialize() {
@@ -44,7 +46,7 @@ void LuaStateWrapper::Initialize() {
 	tracy::LuaRegister(m_State);
 
 	// Lua's own garbage collector is left on until StepGarbageCollection takes over from it, so it still collects while scripts are being loaded.
-	//lua_gc(m_State, LUA_GCSTOP, 0);
+	// lua_gc(m_State, LUA_GCSTOP, 0);
 
 	const luaL_Reg libsToLoad[] = {
 	    // Basic Lua libraries
@@ -343,22 +345,47 @@ void LuaMan::Clear() {
 	m_TotalScriptTimings.clear();
 }
 
+int LuaMan::GetClampedLuaStateCount(int luaStateCount) {
+	if (luaStateCount < 0) {
+		return 0;
+	}
+	// Each threaded Lua state hands out unique IDs to the MOs made on its thread from a range of its own, and there's only so many of those ranges, with one going to the main thread.
+	return std::min(luaStateCount, (1 << MovableObject::c_UniqueIDThreadBits) - 1);
+}
+
 void LuaMan::Initialize() {
 	m_MasterScriptState.Initialize();
 
 	int luaStateCount = std::thread::hardware_concurrency();
-	if (g_SettingsMan.EnableLuaDebugging()) {
+	if (SimConfig::IsAnyFrozen()) {
+		if (g_SettingsMan.EnableLuaDebugging()) {
+			RTEAbort("Frozen deterministic SimConfig cannot run with EnableLuaDebugging enabled because debugging disables threaded Lua states!");
+		}
+		luaStateCount = SimConfig::GetRequiredLuaStateCount();
+	} else if (g_SettingsMan.EnableLuaDebugging()) {
 		luaStateCount = 0;
 	} else if (g_SettingsMan.GetNumberOfLuaStatesOverride() != -1) {
 		luaStateCount = g_SettingsMan.GetNumberOfLuaStatesOverride();
 	}
 
-	// Each threaded Lua state hands out unique IDs to the MOs made on its thread from a range of its own, and there's only so many of those ranges, with one going to the main thread.
-	luaStateCount = std::min(luaStateCount, (1 << MovableObject::c_UniqueIDThreadBits) - 1);
+	luaStateCount = GetClampedLuaStateCount(luaStateCount);
 
 	m_ScriptStates = std::vector<LuaStateWrapper>(luaStateCount);
 	for (LuaStateWrapper& luaState: m_ScriptStates) {
 		luaState.Initialize();
+	}
+
+	m_InitializedSeedOffset = GetRNGSeedOffset();
+	m_Initialized = true;
+
+	if (SimConfig::IsAnyFrozen()) {
+		const int expectedLuaStateCount = GetClampedLuaStateCount(SimConfig::GetRequiredLuaStateCount());
+		if (static_cast<int>(m_ScriptStates.size()) != expectedLuaStateCount) {
+			RTEAbort("Frozen SimConfig requires " + std::to_string(expectedLuaStateCount) + " threaded Lua states but LuaMan initialized " + std::to_string(m_ScriptStates.size()) + "!");
+		}
+		if (m_InitializedSeedOffset != SimConfig::GetActive().SeedOffset) {
+			RTEAbort("Frozen SimConfig requires RNG seed offset " + std::to_string(SimConfig::GetActive().SeedOffset) + " but LuaMan initialized with " + std::to_string(m_InitializedSeedOffset) + "!");
+		}
 	}
 }
 
@@ -1388,7 +1415,8 @@ void LuaMan::WriteScriptProfileReport(const std::string& filePath) const {
 		return;
 	}
 	report << "Per-script time, sorted by total time\n";
-	report << std::left << std::setw(72) << "Script" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Calls" << std::setw(12) << "Avg us" << "\n";
+	report << std::left << std::setw(72) << "Script" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Calls" << std::setw(12) << "Avg us"
+	       << "\n";
 	for (const auto& [scriptPath, timing]: sortedTimings) {
 		report << std::left << std::setw(72) << scriptPath << std::right << std::setw(12) << std::fixed << std::setprecision(3) << static_cast<double>(timing.m_Time) / 1000.0 << std::setw(10) << timing.m_CallCount << std::setw(12) << std::setprecision(1)
 		       << (timing.m_CallCount > 0 ? static_cast<double>(timing.m_Time) / static_cast<double>(timing.m_CallCount) : 0.0) << "\n";

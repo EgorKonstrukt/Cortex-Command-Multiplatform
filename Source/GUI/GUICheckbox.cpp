@@ -1,5 +1,6 @@
 #include "GUI.h"
 #include "GUICheckbox.h"
+#include "UIAnimation.h"
 
 using namespace RTE;
 
@@ -133,23 +134,64 @@ void GUICheckbox::Draw(GUIScreen* Screen) {
 	Screen->GetBitmap()->SetClipRect(GetRect());
 
 	// Calculate the y position of the base
-	// Make it centered vertically
-	int YPos = m_Height / 2 - (m_ImageRects[0].bottom - m_ImageRects[0].top) / 2 + m_Y;
+	// Make it centered vertically. Tall (touch) checkboxes scale the box graphic up to a finger-friendly size.
+	const int baseWidth = m_ImageRects[0].right - m_ImageRects[0].left;
+	const int baseHeight = m_ImageRects[0].bottom - m_ImageRects[0].top;
+	const bool largeTouchBox = m_Height >= 26 && baseHeight > 0;
+	const int boxSize = largeTouchBox ? std::min(m_Height - 2, 30) : baseHeight;
+	int YPos = m_Height / 2 - boxSize / 2 + m_Y;
+
+	// Procedural animation: hover growth, tactile press squash, check-mark pop and staggered entrance.
+	const double now = UIAnimation::NowSeconds();
+	const bool isChecked = (m_Check != Unchecked);
+	if (m_AnimLastSeen < 0.0 || now - m_AnimLastSeen > 0.18) {
+		m_AnimLastTime = static_cast<float>(now);
+		m_AnimHover = 0.0F;
+		m_AnimPress = 0.0F;
+		m_AnimPrevChecked = isChecked;
+		m_AnimCheckStart = now;
+		m_AnimAppearStart = now + static_cast<double>(static_cast<float>(((m_Y % 160) + 160) % 160) * 0.0005F);
+	}
+	m_AnimLastSeen = now;
+	const float deltaTime = UIAnimation::FrameDelta(m_AnimLastTime);
+	if (isChecked && !m_AnimPrevChecked) {
+		m_AnimCheckStart = now;
+	}
+	m_AnimPrevChecked = isChecked;
+	m_AnimHover = UIAnimation::ExpSmooth(m_AnimHover, (m_Mouseover || m_GotFocus) && m_Enabled ? 1.0F : 0.0F, 18.0F, deltaTime);
+	m_AnimPress = UIAnimation::ExpSmooth(m_AnimPress, IsCaptured() && m_Enabled ? 1.0F : 0.0F, 30.0F, deltaTime);
+	const float appear = UIAnimation::EaseOutCubic(static_cast<float>((now - m_AnimAppearStart) / 0.30));
+	const float boxScale = (0.86F + 0.14F * appear) * (1.0F + 0.06F * m_AnimHover - 0.10F * m_AnimPress);
+	const int slideY = static_cast<int>(std::lround((1.0F - appear) * 7.0F));
+	const int scaledBox = std::max(4, static_cast<int>(std::lround(static_cast<float>(boxSize) * boxScale)));
+	const int boxX = m_X + (boxSize - scaledBox) / 2;
+	const int boxY = YPos + (boxSize - scaledBox) / 2 + slideY;
 
 	// Draw the base
-	if (m_Mouseover) {
-		m_Image->Draw(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[1]);
+	GUIRect* baseRect = &m_ImageRects[m_Mouseover ? 1 : 0];
+	if (largeTouchBox) {
+		m_Image->DrawTransScaledRect(Screen->GetBitmap(), boxX, boxY, scaledBox, scaledBox, baseRect);
 	} else {
-		m_Image->Draw(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[0]);
+		m_Image->Draw(Screen->GetBitmap(), m_X, YPos + slideY, baseRect);
 	}
 
 	// Draw the check
 	switch (m_Check) {
-		case Checked:
-			m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[2]);
+		case Checked: {
+			const float popT = UIAnimation::Clamp01(static_cast<float>((now - m_AnimCheckStart) / 0.30));
+			const float checkScale = 0.45F + 0.55F * UIAnimation::EaseOutBack(popT);
+			const int checkSize = std::max(4, static_cast<int>(std::lround(static_cast<float>(scaledBox) * checkScale)));
+			const int checkX = m_X + (boxSize - checkSize) / 2;
+			const int checkY = YPos + (boxSize - checkSize) / 2 + slideY;
+			m_Image->DrawTransScaledRect(Screen->GetBitmap(), checkX, checkY, checkSize, checkSize, &m_ImageRects[2]);
 			break;
+		}
 		case Greycheck:
-			m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos, &m_ImageRects[3]);
+			if (largeTouchBox) {
+				m_Image->DrawTransScaledRect(Screen->GetBitmap(), boxX, boxY, scaledBox, scaledBox, &m_ImageRects[3]);
+			} else {
+				m_Image->DrawTrans(Screen->GetBitmap(), m_X, YPos + slideY, &m_ImageRects[3]);
+			}
 			break;
 		default:
 			break;
@@ -163,7 +205,8 @@ void GUICheckbox::Draw(GUIScreen* Screen) {
 	if (m_Font) {
 		m_Font->SetColor(m_FontColor);
 		m_Font->SetKerning(m_FontKerning);
-		m_Font->Draw(Screen->GetBitmap(), m_X + (m_ImageRects[0].right - m_ImageRects[0].left) + 2, m_Y + (m_Height / 2) - (m_Font->GetFontHeight() / 2) - 1, Text, m_FontShadow);
+		const int textX = m_X + boxSize + (largeTouchBox ? 10 : 2);
+		m_Font->Draw(Screen->GetBitmap(), textX, m_Y + (m_Height / 2) - (m_Font->GetFontHeight() / 2) - 1 + slideY, Text, m_FontShadow);
 	}
 	Screen->GetBitmap()->SetClipRect(nullptr);
 

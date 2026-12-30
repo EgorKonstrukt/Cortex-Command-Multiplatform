@@ -102,7 +102,7 @@ function Update(self)
 
 					local Cross = CreateMOSParticle("Particle Heal Effect", "Base.rte")
 					if Cross then
-						Cross.Pos = self.HealTarget.AboveHUDPos + Vector(0, 4) -- Set the particle's position to just over the actor's head
+						Cross.Pos = self.HealTarget.Pos + Vector(0, -self.HealTarget.Height * 0.5 - 2 + 4) -- Set the particle's position to just over the actor's head
 						MovableMan:AddParticle(Cross)
 					end
 				end

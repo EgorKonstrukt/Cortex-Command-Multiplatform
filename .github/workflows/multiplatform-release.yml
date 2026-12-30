@@ -1,4 +1,4 @@
-name: Multiplatform Release (Windows + Android)
+name: Multiplatform Release (Windows + Linux + Android + F-Droid)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         required: false
         default: false
       tag:
-        description: "Release tag when creating a release (e.g. v7.0.0-android1)"
+        description: "Release tag when creating a release (e.g. v7.0.0)"
         type: string
         required: false
         default: ""
@@ -18,7 +18,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ANDROID_NDK_VERSION: "30.0.16248370"
@@ -28,30 +28,55 @@ env:
 
 jobs:
   windows:
-    name: Windows build (MSBuild Final)
+    name: Windows build + baseline tests (MSBuild Final)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v2
 
-      - name: Build
-        run: msbuild /m /p:Configuration="Final" RTEA.sln
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
 
-      - name: Stage artifacts
+      - name: Build Windows artifact and run baseline determinism tests
+        shell: pwsh
+        run: ./scripts/build.ps1 -Target Windows -Configuration Final -RunTests
+
+      - name: Verify Windows package contents
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
-          Copy-Item "Cortex Command.exe" dist/windows/ -ErrorAction SilentlyContinue
-          Copy-Item "fmod.dll" dist/windows/ -ErrorAction SilentlyContinue
-          if (-not (Test-Path "dist/windows/Cortex Command.exe")) {
-            $exe = Get-ChildItem -Recurse -Filter "Cortex Command.exe" | Select-Object -First 1
-            if (-not $exe) { throw "Cortex Command.exe was not produced" }
-            Copy-Item $exe.FullName dist/windows/
-            if (Test-Path "fmod.dll") { Copy-Item "fmod.dll" dist/windows/ }
+          $ErrorActionPreference = 'Stop'
+          $zipPath = (Resolve-Path -LiteralPath 'dist/CortexCommand-Windows.zip').Path
+          if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+            try {
+              Add-Type -AssemblyName System.IO.Compression
+            } catch {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+            }
           }
-          Compress-Archive -Path dist/windows/* -DestinationPath dist/CortexCommand-Windows.zip -Force
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            $required = @('Cortex Command.exe', 'Data/Base.rte/Index.ini', 'LICENSE')
+            $missing = @($required | Where-Object { $entries -notcontains $_ })
+            if ($missing.Count -gt 0) {
+              [Console]::Error.WriteLine("ERROR: Windows zip is missing required entries: $($missing -join ', ')")
+              exit 1
+            }
+            $dataEntries = @($entries | Where-Object { $_ -like 'Data/*' })
+            if ($dataEntries.Count -eq 0) {
+              [Console]::Error.WriteLine('ERROR: Windows zip does not contain the Data tree.')
+              exit 1
+            }
+            Write-Host "Verified Windows zip entries ($($entries.Count) files, $($dataEntries.Count) under Data/)."
+          } finally {
+            $archive.Dispose()
+          }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -60,11 +85,194 @@ jobs:
           path: dist/CortexCommand-Windows.zip
           if-no-files-found: error
 
-  android:
-    name: Android build (arm64-v8a + x86_64)
-    runs-on: ubuntu-latest
+  linux:
+    name: Linux build + release tar.gz (Meson)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install Linux dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -yq
+          sudo apt-get install --no-install-recommends -y \
+            liballegro4-dev libloadpng4-dev libflac++-dev luajit-5.1-dev \
+            liblua5.2-dev libminizip-dev liblz4-dev libpng++-dev libx11-dev \
+            libtbb-dev libsdl2-dev libsdl2-image-dev libopengl-dev ninja-build ccache xvfb
+          python -m pip install --upgrade pip meson ninja
+
+      - name: Resolve Linux release version
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [ -n "$TAG" ] && [[ ! "$TAG" =~ ^v[^[:space:]]+$ ]]; then
+            echo "::error::Release tags must start with 'v' and include a version (got '$TAG')."
+            exit 1
+          fi
+          VERSION_NAME=""
+          if [ -n "$TAG" ]; then
+            VERSION_NAME="${TAG#v}"
+          fi
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME=$(grep 'c_VersionString = ' Source/System/GameVersion.h | awk -F'"' '{print $2}' | head -n 1 || true)
+          fi
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not determine version from the release tag or Source/System/GameVersion.h"
+            exit 1
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved Linux version=$VERSION_NAME"
+
+      - name: Build Linux
+        shell: bash
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          set -euo pipefail
+          meson setup --buildtype=release -Ddebug_type=release -Db_lto=false -Db_pch=false build-linux
+          meson compile -C build-linux
+
+      - name: Stage Linux package
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          PREFIX="CortexCommand-Linux-${VERSION_NAME}"
+          STAGE_ROOT="dist/linux-stage"
+          STAGE="${STAGE_ROOT}/${PREFIX}"
+          STAGE_ABS="$(pwd)/${STAGE}"
+          rm -rf "$STAGE_ROOT"
+          mkdir -p "${STAGE}/Data"
+          cp -p build-linux/CortexCommand "${STAGE}/CortexCommand"
+          chmod +x "${STAGE}/CortexCommand"
+          cp -p LICENSE "${STAGE}/LICENSE"
+          (
+            cd Data
+            shopt -s nocasematch
+            find . -type f -print0 | while IFS= read -r -d '' file; do
+              rel="${file#./}"
+              case "/${rel}/" in
+                */Userdata/*|*/Screenshots/*) continue ;;
+              esac
+              base="${rel##*/}"
+              case "$base" in
+                *.log|AbortScreen.*|.DS_Store|Thumbs.db|desktop.ini) continue ;;
+              esac
+              printf '%s\0' "$rel"
+            done | tar --null -T - -cf - | tar -C "${STAGE_ABS}/Data" -xf -
+          )
+          echo "Staged Linux package at $STAGE"
+
+      - name: Smoke test staged Linux binary
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/linux-stage/CortexCommand-Linux-${VERSION_NAME}"
+          if [ ! -x "${STAGE}/CortexCommand" ]; then
+            echo "::error::Staged CortexCommand binary is missing or not executable."
+            exit 1
+          fi
+          (
+            cd "$STAGE"
+            timeout 300 xvfb-run -a ./CortexCommand -headless -selftest
+          )
+          # The self-test may create runtime files; keep them out of the release tarball.
+          rm -rf "${STAGE}/Userdata" "${STAGE}/Screenshots"
+          find "${STAGE}" -maxdepth 1 -type f \( -name '*.log' -o -name 'AbortScreen.*' -o -name 'Log*.txt' -o -name 'AbortLog.txt' \) -delete
+          find "${STAGE}" -type f -name 'AbortLog.txt' -delete
+          echo "Staged Linux binary passed -headless -selftest."
+
+      - name: Create Linux tar.gz
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          PREFIX="CortexCommand-Linux-${VERSION_NAME}"
+          STAGE_ROOT="dist/linux-stage"
+          mkdir -p dist
+          TARBALL="dist/${PREFIX}.tar.gz"
+          TARBALL_ABS="$(pwd)/${TARBALL}"
+          tar -C "$STAGE_ROOT" -czf "$TARBALL_ABS" "$PREFIX"
+          echo "Created $TARBALL"
+
+      - name: Verify Linux tar entries
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          PREFIX="CortexCommand-Linux-${VERSION_NAME}"
+          TARBALL="dist/${PREFIX}.tar.gz"
+          if [ ! -s "$TARBALL" ]; then
+            echo "::error::Missing Linux artifact at $TARBALL"
+            exit 1
+          fi
+          ENTRIES="$(tar -tzf "$TARBALL")"
+          LISTING="$(tar -tvzf "$TARBALL")"
+          for required in \
+            "${PREFIX}/CortexCommand" \
+            "${PREFIX}/LICENSE" \
+            "${PREFIX}/Data/Base.rte/Index.ini"; do
+            if ! printf '%s\n' "$ENTRIES" | grep -Fxq "$required"; then
+              echo "::error::Linux tar is missing required entry: $required"
+              exit 1
+            fi
+          done
+          if ! printf '%s\n' "$LISTING" | awk -v p="${PREFIX}/CortexCommand" '$NF == p {print $1}' | grep -q '^-rwx'; then
+            echo "::error::Linux tar CortexCommand entry is not executable."
+            exit 1
+          fi
+          DATA_COUNT="$(printf '%s\n' "$ENTRIES" | grep -Fc "${PREFIX}/Data/" || true)"
+          if [ "$DATA_COUNT" -eq 0 ]; then
+            echo "::error::Linux tar does not contain the Data tree."
+            exit 1
+          fi
+          FORBIDDEN_PATTERN='(^|/)(Userdata|Screenshots)(/|$)|\.log$|(^|/)AbortScreen\.|(^|/)AbortLog\.txt$|(^|/)(\.DS_Store|Thumbs\.db|desktop\.ini)$|\.(keystore|jks|p12)$|(^|/)\.git(/|$)|(^|/)fmod\.dll$|(^|/)fmod\.jar$|(^|/)libfmod[^/]*\.so'
+          if printf '%s\n' "$ENTRIES" | grep -Eiq "$FORBIDDEN_PATTERN"; then
+            echo "::error::Linux tar contains forbidden entries:"
+            printf '%s\n' "$ENTRIES" | grep -Ei "$FORBIDDEN_PATTERN" || true
+            exit 1
+          fi
+          echo "Verified Linux tar ($DATA_COUNT Data entries): $TARBALL"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CortexCommand-Linux
+          path: dist/CortexCommand-Linux-${{ steps.version.outputs.version_name }}.tar.gz
+          if-no-files-found: error
+
+  android:
+    name: Android build (arm64-v8a + x86_64, release signed)
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
+          fetch-depth: 0
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -83,17 +291,166 @@ jobs:
       - name: Install Meson
         run: pip install --upgrade pip meson ninja
 
-      - name: Build Android APK
-        shell: pwsh
-        run: ./scripts/build-android.ps1 -Abi arm64-v8a,x86_64 -Task assembleRelease
-
-      - name: Stage APK
-        shell: pwsh
+      - name: Resolve Android version
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $apk = Get-ChildItem android/app/build/outputs/apk/release -Filter "*.apk" | Select-Object -First 1
-          if (-not $apk) { throw "APK was not produced" }
-          Copy-Item $apk.FullName "dist/CortexCommand-Android.apk"
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [ -n "$TAG" ] && [[ ! "$TAG" =~ ^v[^[:space:]]+$ ]]; then
+            echo "::error::Release tags must start with 'v' and include a version (got '$TAG')."
+            exit 1
+          fi
+          VERSION_NAME=""
+          if [ -n "$TAG" ]; then
+            VERSION_NAME="${TAG#v}"
+          fi
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME=$(grep 'c_VersionString = ' Source/System/GameVersion.h | awk -F'"' '{print $2}' | head -n 1 || true)
+          fi
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not determine versionName from the release tag or Source/System/GameVersion.h"
+            exit 1
+          fi
+          VERSION_CODE=$(git rev-list --count HEAD)
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -lt 1 ]; then
+            echo "::error::Could not derive a positive Android versionCode from git rev-list --count HEAD"
+            exit 1
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is not set; refusing to build an unsigned or debug-signed release APK."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/cortex-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+          echo "CCCP_ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Android release APK
+        shell: pwsh
+        env:
+          CCCP_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          CCCP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          CCCP_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CCCP_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CCCP_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./scripts/build.ps1 -Target Android -Task assembleRelease
+
+      - name: Verify release APK signature, version and ABIs
+        shell: bash
+        env:
+          EXPECTED_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK="dist/CortexCommand-Android.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Missing Android artifact at $APK"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS#build-tools;}"
+          BUILD_TOOLS_DIR=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION" ]; then
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
+          elif [ -n "$SDK_ROOT" ]; then
+            BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            echo "::error::Android build-tools directory was not found under '$SDK_ROOT'."
+            exit 1
+          fi
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          if [ ! -x "$APKSIGNER" ] || [ ! -x "$AAPT2" ]; then
+            echo "::error::Expected apksigner and aapt2 in $BUILD_TOOLS_DIR."
+            exit 1
+          fi
+
+          echo "Verifying APK signature with $APKSIGNER"
+          SIGNER_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK")"
+          echo "$SIGNER_OUTPUT"
+
+          SIGNER_DN="$(printf '%s\n' "$SIGNER_OUTPUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n 1)"
+          SIGNER_SHA256="$(printf '%s\n' "$SIGNER_OUTPUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          if [ -z "$SIGNER_DN" ] || [ -z "$SIGNER_SHA256" ]; then
+            echo "::error::apksigner did not report a signer certificate for $APK."
+            exit 1
+          fi
+          case "$SIGNER_DN" in
+            *"CN=Android Debug"*)
+              echo "::error::APK is signed with the Android debug certificate ($SIGNER_DN); refusing to publish."
+              exit 1
+              ;;
+          esac
+
+          if [ -f "$HOME/.android/debug.keystore" ] && command -v keytool >/dev/null 2>&1; then
+            DEBUG_SHA256="$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android -keypass android 2>/dev/null | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 || true)"
+            if [ -n "$DEBUG_SHA256" ]; then
+              NORMALIZED_SIGNER="$(printf '%s' "$SIGNER_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+              NORMALIZED_DEBUG="$(printf '%s' "$DEBUG_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+              if [ "$NORMALIZED_SIGNER" = "$NORMALIZED_DEBUG" ]; then
+                echo "::error::APK signer certificate matches the Android debug keystore; refusing to publish."
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "Inspecting APK badging with $AAPT2"
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          printf '%s\n' "$BADGING" | head -n 5
+          VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.* versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::aapt2 did not report versionCode/versionName for $APK."
+            exit 1
+          fi
+          if [ "$VERSION_NAME" != "$EXPECTED_VERSION_NAME" ]; then
+            echo "::error::APK versionName '$VERSION_NAME' does not match expected '$EXPECTED_VERSION_NAME'."
+            exit 1
+          fi
+          if [ "$VERSION_CODE" != "$EXPECTED_VERSION_CODE" ]; then
+            echo "::error::APK versionCode '$VERSION_CODE' does not match expected '$EXPECTED_VERSION_CODE'."
+            exit 1
+          fi
+
+          APK_ENTRIES="$(unzip -Z1 "$APK")"
+          for required_entry in lib/arm64-v8a/libmain.so lib/x86_64/libmain.so; do
+            if ! printf '%s\n' "$APK_ENTRIES" | grep -Fxq "$required_entry"; then
+              echo "::error::APK is missing required entry $required_entry."
+              exit 1
+            fi
+          done
+          echo "Verified APK versionName=$VERSION_NAME versionCode=$VERSION_CODE and required native libraries."
+
+      - name: Delete temporary release keystore
+        if: always()
+        shell: bash
+        run: |
+          KEYSTORE_PATH="${CCCP_ANDROID_KEYSTORE_PATH:-}"
+          if [ -n "$KEYSTORE_PATH" ] && [ -f "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+          fi
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
@@ -102,23 +459,694 @@ jobs:
           path: dist/CortexCommand-Android.apk
           if-no-files-found: error
 
-  release:
-    name: Publish release
+  package:
+    name: Package release artifacts and checksums
     runs-on: ubuntu-latest
-    needs: [windows, android]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+    needs: [windows, linux, android]
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          merge-multiple: true
+          name: CortexCommand-Windows
+          path: artifacts/windows
 
-      - name: Create GitHub release
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CortexCommand-Linux
+          path: artifacts/linux
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: CortexCommand-Android
+          path: artifacts/android
+
+      - name: Stage artifacts and write SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp artifacts/windows/CortexCommand-Windows.zip release/
+          cp artifacts/android/CortexCommand-Android.apk release/
+          LINUX_TAR="$(find artifacts/linux -maxdepth 1 -name 'CortexCommand-Linux-*.tar.gz' -print)"
+          if [ -z "$LINUX_TAR" ] || [ "$(printf '%s\n' "$LINUX_TAR" | wc -l)" -ne 1 ] || [ ! -f "$LINUX_TAR" ]; then
+            echo "::error::Expected exactly one CortexCommand-Linux-*.tar.gz artifact."
+            exit 1
+          fi
+          cp "$LINUX_TAR" release/
+          (cd release && sha256sum CortexCommand-Android.apk CortexCommand-Windows.zip CortexCommand-Linux-*.tar.gz | sort -k2 > SHA256SUMS.txt)
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CortexCommand-Release
+          path: |
+            release/CortexCommand-Windows.zip
+            release/CortexCommand-Linux-*.tar.gz
+            release/CortexCommand-Android.apk
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    runs-on: ubuntu-latest
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: CortexCommand-Release
+          path: release
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            VERSION_NAME=$(grep 'c_VersionString = ' Source/System/GameVersion.h | awk -F'"' '{print $2}' | head -n 1 || true)
+            if [ -z "$VERSION_NAME" ]; then
+              echo "::error::Could not determine release version from Source/System/GameVersion.h; provide a tag input like v7.0.0."
+              exit 1
+            fi
+            TAG="v$VERSION_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[^[:space:]]+$ ]]; then
+            echo "::error::Release tags must start with 'v' and include a version (got '$TAG')."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release tag and release state
+        id: validate
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          gh release create "$TAG" artifacts/CortexCommand-Windows.zip artifacts/CortexCommand-Android.apk \
-            --repo "${{ github.repository }}" \
-            --title "Cortex Command $TAG" \
-            --generate-notes
+          set -euo pipefail
+          BUILT_SHA="$(git rev-parse HEAD)"
+          echo "built_sha=$BUILT_SHA" >> "$GITHUB_OUTPUT"
+          TAG_EXISTS=0
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1
+          LS_REMOTE_STATUS=$?
+          set -e
+          case "$LS_REMOTE_STATUS" in
+            0) TAG_EXISTS=1 ;;
+            2) TAG_EXISTS=0 ;;
+            *)
+              echo "::error::git ls-remote failed with exit status $LS_REMOTE_STATUS while checking whether tag $TAG exists."
+              exit 1
+              ;;
+          esac
+          echo "tag_exists=$TAG_EXISTS" >> "$GITHUB_OUTPUT"
+          if [ "$TAG_EXISTS" -eq 1 ]; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            EXISTING_SHA="$(git rev-parse "FETCH_HEAD^{commit}")"
+            if [ "$EXISTING_SHA" != "$BUILT_SHA" ]; then
+              echo "::error::Tag $TAG already exists at $EXISTING_SHA, but artifacts were built from $BUILT_SHA. Refusing to publish mismatched artifacts."
+              exit 1
+            fi
+            echo "Existing tag $TAG matches the built commit $BUILT_SHA."
+          else
+            echo "Tag $TAG does not exist yet; it will be created at $BUILT_SHA."
+          fi
+          set +e
+          RELEASE_ERROR="$(gh release view "$TAG" --repo "${{ github.repository }}" 2>&1 >/dev/null)"
+          RELEASE_STATUS=$?
+          set -e
+          if [ "$RELEASE_STATUS" -eq 0 ]; then
+            echo "::error::GitHub release $TAG already exists; refusing to overwrite an existing release."
+            exit 1
+          fi
+          if ! printf '%s\n' "$RELEASE_ERROR" | grep -qiE '(not found|HTTP 404|404: Not Found)'; then
+            echo "::error::Failed to query GitHub release $TAG (exit $RELEASE_STATUS): $RELEASE_ERROR"
+            exit 1
+          fi
+          echo "GitHub release $TAG does not exist yet."
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          BUILT_SHA: ${{ steps.validate.outputs.built_sha }}
+          TAG_EXISTS: ${{ steps.validate.outputs.tag_exists }}
+        run: |
+          set -euo pipefail
+          LINUX_TAR="$(find release -maxdepth 1 -name 'CortexCommand-Linux-*.tar.gz' -print)"
+          if [ -z "$LINUX_TAR" ] || [ "$(printf '%s\n' "$LINUX_TAR" | wc -l)" -ne 1 ] || [ ! -f "$LINUX_TAR" ]; then
+            echo "::error::Expected exactly one Linux release tarball in release/."
+            exit 1
+          fi
+          RELEASE_ARGS=(release/CortexCommand-Windows.zip "$LINUX_TAR" release/CortexCommand-Android.apk release/SHA256SUMS.txt)
+          EXTRA_ARGS=(--repo "${{ github.repository }}" --title "Cortex Command $TAG" --generate-notes)
+          if [ "$TAG_EXISTS" != "1" ]; then
+            EXTRA_ARGS+=(--target "$BUILT_SHA")
+          fi
+          gh release create "$TAG" "${RELEASE_ARGS[@]}" "${EXTRA_ARGS[@]}"
+
+  fdroid:
+    name: Publish self-hosted F-Droid repository (GitHub Pages)
+    runs-on: ubuntu-latest
+    needs: [release, android]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Resolve release version and prerelease policy
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          ANDROID_VERSION_NAME: ${{ needs.android.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ needs.android.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            if [ -z "${ANDROID_VERSION_NAME:-}" ]; then
+              echo "::error::Could not determine release tag; no tag input, tag ref, or Android version_name output."
+              exit 1
+            fi
+            TAG="v${ANDROID_VERSION_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[^[:space:]]+$ ]]; then
+            echo "::error::Release tags must start with 'v' and include a version (got '$TAG')."
+            exit 1
+          fi
+          VERSION_NAME="${TAG#v}"
+          if [ -n "${ANDROID_VERSION_NAME:-}" ] && [ "$VERSION_NAME" != "$ANDROID_VERSION_NAME" ]; then
+            echo "::error::Release tag version '$VERSION_NAME' does not match Android versionName '$ANDROID_VERSION_NAME'."
+            exit 1
+          fi
+          VERSION_CODE="${ANDROID_VERSION_CODE:-}"
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -lt 1 ]; then
+            echo "::error::Missing or invalid Android versionCode output for F-Droid publishing."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          if [[ "${VERSION_NAME,,}" =~ -(alpha|beta|rc)([.-]?[0-9]+)?$ ]]; then
+            echo "::notice::Prerelease tag $TAG detected; skipping self-hosted F-Droid publication (only stable vX.Y.Z releases update the public repository)."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Self-hosted F-Droid publication skipped"
+              echo ""
+              echo "Prerelease tag \`$TAG\` does not update the public repository (stable \`vX.Y.Z\` releases only)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Android artifact
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: CortexCommand-Android
+          path: artifacts/android
+
+      - name: Install Android build-tools and expose them on PATH
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "${{ env.ANDROID_BUILD_TOOLS }}"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS#build-tools;}"
+          BUILD_TOOLS_DIR=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION" ]; then
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
+          elif [ -n "$SDK_ROOT" ]; then
+            BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            echo "::error::Android build-tools directory was not found under '$SDK_ROOT'."
+            exit 1
+          fi
+          for tool in apksigner aapt2 aapt zipalign; do
+            if [ ! -x "$BUILD_TOOLS_DIR/$tool" ]; then
+              echo "::error::Expected $tool in $BUILD_TOOLS_DIR."
+              exit 1
+            fi
+          done
+          echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
+          echo "Using Android build-tools: $BUILD_TOOLS_DIR"
+
+      - name: Check F-Droid repository secrets
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          FDROID_REPO_KEYSTORE_BASE64: ${{ secrets.FDROID_REPO_KEYSTORE_BASE64 }}
+          FDROID_REPO_KEYSTORE_PASSWORD: ${{ secrets.FDROID_REPO_KEYSTORE_PASSWORD }}
+          FDROID_REPO_KEY_PASSWORD: ${{ secrets.FDROID_REPO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          if [ -z "${FDROID_REPO_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::FDROID_REPO_KEYSTORE_BASE64 secret is not set; refusing to publish the self-hosted F-Droid repository."
+            MISSING=1
+          fi
+          if [ -z "${FDROID_REPO_KEYSTORE_PASSWORD:-}" ]; then
+            echo "::error::FDROID_REPO_KEYSTORE_PASSWORD secret is not set; refusing to publish the self-hosted F-Droid repository."
+            MISSING=1
+          fi
+          if [ -z "${FDROID_REPO_KEY_PASSWORD:-}" ]; then
+            echo "::error::FDROID_REPO_KEY_PASSWORD secret is not set; refusing to publish the self-hosted F-Droid repository."
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Decode F-Droid repository keystore
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          FDROID_REPO_KEYSTORE_BASE64: ${{ secrets.FDROID_REPO_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/fdroid-repo.keystore"
+          rm -f "$KEYSTORE_PATH"
+          ( umask 077; printf '%s' "$FDROID_REPO_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH" )
+          chmod 600 "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded F-Droid repository keystore is empty."
+            exit 1
+          fi
+          echo "FDROID_REPO_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify Android APK and compute signer fingerprint
+        id: apk
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          EXPECTED_VERSION_NAME: ${{ steps.release.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.release.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK="artifacts/android/CortexCommand-Android.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Missing Android artifact at $APK"
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BUILD_TOOLS_VERSION="${ANDROID_BUILD_TOOLS#build-tools;}"
+          BUILD_TOOLS_DIR=""
+          if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION" ]; then
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION"
+          elif [ -n "$SDK_ROOT" ]; then
+            BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            echo "::error::Android build-tools directory was not found under '$SDK_ROOT'."
+            exit 1
+          fi
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          if [ ! -x "$APKSIGNER" ] || [ ! -x "$AAPT2" ]; then
+            echo "::error::Expected apksigner and aapt2 in $BUILD_TOOLS_DIR."
+            exit 1
+          fi
+          SIGNER_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK")"
+          SIGNER_DN="$(printf '%s\n' "$SIGNER_OUTPUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n 1)"
+          SIGNER_SHA256="$(printf '%s\n' "$SIGNER_OUTPUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          if [ -z "$SIGNER_DN" ] || [ -z "$SIGNER_SHA256" ]; then
+            echo "::error::apksigner did not report a signer certificate for $APK."
+            exit 1
+          fi
+          case "$SIGNER_DN" in
+            *"CN=Android Debug"*)
+              echo "::error::APK is signed with the Android debug certificate ($SIGNER_DN); refusing to publish to F-Droid."
+              exit 1
+              ;;
+          esac
+          SIGNER_SHA256="$(printf '%s' "$SIGNER_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if ! [[ "$SIGNER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected APK signer SHA-256 digest format: $SIGNER_SHA256"
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.* versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::aapt2 did not report versionCode/versionName for $APK."
+            exit 1
+          fi
+          if [ "$VERSION_NAME" != "$EXPECTED_VERSION_NAME" ] || [ "$VERSION_CODE" != "$EXPECTED_VERSION_CODE" ]; then
+            echo "::error::APK versionName/versionCode ($VERSION_NAME/$VERSION_CODE) do not match expected ($EXPECTED_VERSION_NAME/$EXPECTED_VERSION_CODE)."
+            exit 1
+          fi
+          echo "signer_sha256=$SIGNER_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Verified APK signer SHA-256=$SIGNER_SHA256 versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+
+      - name: Preflight F-Droid publication size guard
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="artifacts/android/CortexCommand-Android.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Missing Android artifact at $APK"
+            exit 1
+          fi
+          APK_BYTES="$(stat -c %s "$APK")"
+          MAX_APK_BYTES=$((900 * 1024 * 1024))
+          MAX_SITE_BYTES=$((950 * 1024 * 1024))
+          EXTRA_BYTES="$(du -sb fastlane/metadata/android Resources/ccicon1024.png 2>/dev/null | awk '{sum += $1} END {print sum + 0}')"
+          PROJECTED_SITE_BYTES=$((APK_BYTES + EXTRA_BYTES + 16 * 1024 * 1024))
+          echo "Source APK size: $((APK_BYTES / 1024 / 1024)) MiB ($APK_BYTES bytes)."
+          echo "Projected GitHub Pages artifact size: $((PROJECTED_SITE_BYTES / 1024 / 1024)) MiB ($PROJECTED_SITE_BYTES bytes; includes APK, metadata, icon, and index headroom)."
+          echo "GitHub Pages sites are limited to ~1 GiB. The repository is deployed as a GitHub Pages Actions artifact (no git repository), which avoids GitHub's 100 MB file limit that blocks committing this ~488 MB APK to a gh-pages branch."
+          if [ "$APK_BYTES" -gt "$MAX_APK_BYTES" ]; then
+            echo "::error::Android APK is $((APK_BYTES / 1024 / 1024)) MiB, exceeding the 900 MiB preflight budget below the GitHub Pages 1 GiB limit."
+            exit 1
+          fi
+          if [ "$PROJECTED_SITE_BYTES" -gt "$MAX_SITE_BYTES" ]; then
+            echo "::error::Projected Pages artifact is $((PROJECTED_SITE_BYTES / 1024 / 1024)) MiB, exceeding the 950 MiB preflight budget below the GitHub Pages 1 GiB limit."
+            exit 1
+          fi
+
+      - name: Install fdroidserver 2.4.6 in a temporary virtualenv
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! dpkg -s python3-venv >/dev/null 2>&1; then
+            sudo apt-get update -yq
+            sudo apt-get install --no-install-recommends -y python3-venv
+          fi
+          VENV_DIR="$RUNNER_TEMP/fdroid-venv"
+          rm -rf "$VENV_DIR"
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -m pip install "fdroidserver==2.4.6"
+          echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
+          "$VENV_DIR/bin/fdroid" --version
+
+      - name: Stage F-Droid repository working tree
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/fdroid-work
+          VERSION_NAME: ${{ steps.release.outputs.version_name }}
+          VERSION_CODE: ${{ steps.release.outputs.version_code }}
+          SIGNER_SHA256: ${{ steps.apk.outputs.signer_sha256 }}
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/repo/icons" \
+            "$WORK_DIR/metadata/com.cortexcommand.android/en-US/changelogs" \
+            "$WORK_DIR/metadata/com.cortexcommand.android/en-US/images"
+          cp fdroid/config.yml "$WORK_DIR/config.yml"
+          chmod 600 "$WORK_DIR/config.yml"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          template = pathlib.Path("fdroid/metadata/com.cortexcommand.android.yml.in").read_text(encoding="utf-8")
+          substitutions = {
+              "@@VERSION_NAME@@": os.environ["VERSION_NAME"],
+              "@@VERSION_CODE@@": os.environ["VERSION_CODE"],
+              "@@SIGNING_KEY_SHA256@@": os.environ["SIGNER_SHA256"],
+          }
+          for placeholder, value in substitutions.items():
+              template = template.replace(placeholder, value)
+          if "@@" in template:
+              raise SystemExit("Unresolved @@ placeholder remains in F-Droid metadata template")
+          destination = pathlib.Path(os.environ["WORK_DIR"]) / "metadata" / "com.cortexcommand.android.yml"
+          destination.write_text(template, encoding="utf-8")
+          destination.chmod(0o644)
+          PY
+          DEST_LOCALE="$WORK_DIR/metadata/com.cortexcommand.android/en-US"
+          cp fastlane/metadata/android/en-US/title.txt "${DEST_LOCALE}/title.txt"
+          cp fastlane/metadata/android/en-US/short_description.txt "${DEST_LOCALE}/summary.txt"
+          cp fastlane/metadata/android/en-US/full_description.txt "${DEST_LOCALE}/description.txt"
+          CHANGELOG_SRC="fastlane/metadata/android/en-US/changelogs/${VERSION_CODE}.txt"
+          if [ ! -f "$CHANGELOG_SRC" ]; then
+            CHANGELOG_SRC="fastlane/metadata/android/en-US/changelogs/default.txt"
+          fi
+          python3 - "$CHANGELOG_SRC" "${DEST_LOCALE}/changelogs/${VERSION_CODE}.txt" <<'PY'
+          import sys
+          source, destination = sys.argv[1], sys.argv[2]
+          text = open(source, encoding="utf-8").read().strip()
+          if len(text) > 500:
+              text = text[:497].rstrip() + "..."
+          with open(destination, "w", encoding="utf-8") as handle:
+              handle.write(text + "\n")
+          PY
+          if [ -d fastlane/metadata/android/en-US/images ]; then
+            cp -a fastlane/metadata/android/en-US/images/. "${DEST_LOCALE}/images/"
+          fi
+          find "${DEST_LOCALE}/images" -type f \( -iname '*.md' -o -name '.gitkeep' \) -delete
+          cp artifacts/android/CortexCommand-Android.apk "${WORK_DIR}/repo/com.cortexcommand.android_${VERSION_CODE}.apk"
+          cp Resources/ccicon1024.png "${WORK_DIR}/fdroid-icon.png"
+          cp Resources/ccicon1024.png "${WORK_DIR}/repo/icons/fdroid-icon.png"
+          chmod 644 "$WORK_DIR/fdroid-icon.png" "${WORK_DIR}/repo/icons/fdroid-icon.png"
+
+      - name: Run fdroidserver 2.4.6 update
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/fdroid-work
+          FDROID_REPO_KEYSTORE_PATH: ${{ runner.temp }}/fdroid-repo.keystore
+          FDROID_REPO_KEYSTORE_PASSWORD: ${{ secrets.FDROID_REPO_KEYSTORE_PASSWORD }}
+          FDROID_REPO_KEY_PASSWORD: ${{ secrets.FDROID_REPO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ ! -s "$FDROID_REPO_KEYSTORE_PATH" ]; then
+            echo "::error::F-Droid repository keystore path is missing; cannot run fdroid update."
+            exit 1
+          fi
+          if ! command -v fdroid >/dev/null 2>&1; then
+            echo "::error::fdroidserver command was not found on PATH."
+            exit 1
+          fi
+          chmod 600 "$WORK_DIR/config.yml"
+          (
+            cd "$WORK_DIR"
+            fdroid update --verbose --delete-unknown --rename-apks
+          )
+
+      - name: Assemble GitHub Pages artifact
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/fdroid-work
+        run: |
+          set -euo pipefail
+          PAGES_DIR="pages"
+          rm -rf "$PAGES_DIR"
+          mkdir -p "$PAGES_DIR/fdroid"
+          # fdroidserver 2.4.6 writes repo/status/update.json and running.json
+          # with runner-local paths and timestamps; never publish them.
+          rm -rf "$WORK_DIR/repo/status"
+          cp -a "$WORK_DIR/repo" "$PAGES_DIR/fdroid/repo"
+          touch "$PAGES_DIR/.nojekyll"
+          UNEXPECTED="$(find "$PAGES_DIR" -mindepth 1 ! -path "$PAGES_DIR/.nojekyll" ! -path "$PAGES_DIR/fdroid" ! -path "$PAGES_DIR/fdroid/repo" ! -path "$PAGES_DIR/fdroid/repo/*" -print || true)"
+          if [ -n "$UNEXPECTED" ]; then
+            echo "::error::Unexpected entries in the Pages artifact:"
+            printf '%s\n' "$UNEXPECTED"
+            exit 1
+          fi
+          SYMLINKS="$(find "$PAGES_DIR" -type l -print || true)"
+          if [ -n "$SYMLINKS" ]; then
+            echo "::error::Symlinks are not allowed in the Pages artifact:"
+            printf '%s\n' "$SYMLINKS"
+            exit 1
+          fi
+          LEAKED="$(find "$PAGES_DIR" -type f \( -iname '*.keystore' -o -iname '*.jks' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.b64' -o -iname '*keystore*' -o -iname '*secret*' \) -print || true)"
+          if [ -n "$LEAKED" ]; then
+            echo "::error::Keystore or secret files must not be published:"
+            printf '%s\n' "$LEAKED"
+            exit 1
+          fi
+          SITE_BYTES="$(du -sb "$PAGES_DIR" | awk '{print $1}')"
+          MAX_SITE_BYTES=$((950 * 1024 * 1024))
+          echo "Final GitHub Pages artifact size: $((SITE_BYTES / 1024 / 1024)) MiB ($SITE_BYTES bytes)."
+          echo "Artifact contents:"
+          find "$PAGES_DIR" -maxdepth 3 -printf '%P\n' | sort | head -n 40
+          if [ "$SITE_BYTES" -gt "$MAX_SITE_BYTES" ]; then
+            echo "::error::Pages artifact is $((SITE_BYTES / 1024 / 1024)) MiB, exceeding the 950 MiB preflight budget below the GitHub Pages 1 GiB limit."
+            exit 1
+          fi
+
+      - name: Verify generated F-Droid repository
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/fdroid-work
+          VERSION_NAME: ${{ steps.release.outputs.version_name }}
+          VERSION_CODE: ${{ steps.release.outputs.version_code }}
+          SIGNER_SHA256: ${{ steps.apk.outputs.signer_sha256 }}
+        run: |
+          set -euo pipefail
+          ALLOWED_SHA1_WARNING="will be treated as unsigned, because it is signed with a weak algorithm"
+          # Known benign jarsigner warnings for the self-signed F-Droid repository
+          # key, missing timestamps, POSIX file attributes, and legacy SHA-1 index
+          # archives. Scan every line containing "warning" (case-insensitive) and
+          # allowlist only the known benign phrases; any other warning or error fails.
+          BENIGN_WARNING_PATTERNS='^[[:space:]]*warning:[[:space:]]*$|certificate chain is invalid|PKIXBuilderParameters|getTrustAnchors|params.*null|self-signed|not include a timestamp|not signed by a timestamp|no timestamp|without a timestamp|missing (a )?timestamp|signer certificate[s]?.*expire|certificates expire|POSIX file permission|symlink attributes detected|ignored when signing|internal inconsistenc|Manifest is missing when reading via JarInputStream|signed in JarFile but (is )?not signed in JarInputStream|Re-run with the -verbose|Re-run jarsigner with the -verbose|treated as unsigned.*weak algorithm'
+          verify_jar() {
+            local jar="$1"
+            local mode="$2"
+            local out status unexpected_warnings
+            set +e
+            out="$(jarsigner -verify "$jar" 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "$out"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::jarsigner -verify failed for $jar (exit $status)."
+              exit 1
+            fi
+            if printf '%s\n' "$out" | grep -qi 'jar is unsigned'; then
+              echo "::error::$jar is unsigned."
+              exit 1
+            fi
+            if printf '%s\n' "$out" | grep -qiE '(^|[^a-z])(errors?|exceptions?|not verified|problems were encountered)([^a-z]|$)'; then
+              echo "::error::jarsigner reported an error for $jar."
+              exit 1
+            fi
+            unexpected_warnings="$(printf '%s\n' "$out" | grep -iE 'warning' | grep -viE "$BENIGN_WARNING_PATTERNS" || true)"
+            if [ -n "$unexpected_warnings" ]; then
+              echo "::error::jarsigner reported unexpected warning(s) for $jar:"
+              printf '%s\n' "$unexpected_warnings"
+              exit 1
+            fi
+            if printf '%s\n' "$out" | grep -q 'jar verified'; then
+              return 0
+            fi
+            if [ "$mode" = "legacy-sha1" ] && printf '%s\n' "$out" | grep -qiF "$ALLOWED_SHA1_WARNING"; then
+              # fdroidserver 2.4.6 signs the legacy index.jar and index-v1.jar with SHA-1.
+              # OpenJDK 21 prints this known upstream weak-algorithm notice (plus the
+              # verbose re-run hint) while exiting 0; accept it for those two legacy
+              # archives only. F-Droid clients use index-v2 and entry.jar.
+              return 0
+            fi
+            echo "::error::jarsigner did not report 'jar verified' for $jar."
+            exit 1
+          }
+          for jar in pages/fdroid/repo/index.jar pages/fdroid/repo/index-v1.jar; do
+            if [ ! -s "$jar" ]; then
+              echo "::error::Missing or empty signed index archive: $jar"
+              exit 1
+            fi
+            verify_jar "$jar" legacy-sha1
+          done
+          if [ ! -s pages/fdroid/repo/entry.jar ]; then
+            echo "::error::Missing or empty signed index archive: pages/fdroid/repo/entry.jar"
+            exit 1
+          fi
+          verify_jar pages/fdroid/repo/entry.jar strict
+          if [ ! -f pages/.nojekyll ]; then
+            echo "::error::Missing .nojekyll at the Pages artifact root."
+            exit 1
+          fi
+          python3 .github/scripts/verify_fdroid_repo.py \
+            --repo-dir "$WORK_DIR" \
+            --pages-root pages \
+            --package com.cortexcommand.android \
+            --version-code "$VERSION_CODE" \
+            --version-name "$VERSION_NAME" \
+            --signer-sha256 "$SIGNER_SHA256" \
+            --apk artifacts/android/CortexCommand-Android.apk \
+            --metadata "$WORK_DIR/metadata/com.cortexcommand.android.yml"
+
+      - name: Configure GitHub Pages
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/deploy-pages@v4
+
+      - name: Report F-Droid repository URL
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          VERSION_NAME: ${{ steps.release.outputs.version_name }}
+          VERSION_CODE: ${{ steps.release.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          REPO_URL="${PAGE_URL%/}/fdroid/repo/"
+          echo "Published self-hosted F-Droid repository: $REPO_URL (version $VERSION_NAME, code $VERSION_CODE)"
+          {
+            echo "### Self-hosted F-Droid repository published"
+            echo ""
+            echo "- Repository URL: $REPO_URL"
+            echo "- Version: $VERSION_NAME ($VERSION_CODE)"
+            echo "- Only this stable release is hosted (fresh single-release repository; older APKs remain GitHub Release assets)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete temporary F-Droid repository keystore
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          KEYSTORE_PATH="${FDROID_REPO_KEYSTORE_PATH:-$RUNNER_TEMP/fdroid-repo.keystore}"
+          if [ -n "$KEYSTORE_PATH" ] && [ -f "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+          fi
+          rm -f "$RUNNER_TEMP/fdroid-repo.keystore"
+          rm -rf "$RUNNER_TEMP/fdroid-work" "$RUNNER_TEMP/fdroid-venv"
+          if [ -e "$RUNNER_TEMP/fdroid-repo.keystore" ]; then
+            echo "::error::Temporary F-Droid repository keystore was not removed."
+            exit 1
+          fi
