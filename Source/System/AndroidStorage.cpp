@@ -64,7 +64,7 @@ namespace {
 		out.resize(total);
 		return true;
 	}
-}
+} // namespace
 
 bool PrepareAndroidStorage() {
 	char* prefPath = SDL_GetPrefPath("Data Realms", "CortexCommand");
@@ -165,5 +165,184 @@ bool PrepareAndroidStorage() {
 	}
 	LogInfo("Working directory: " + std::filesystem::current_path().generic_string());
 	return true;
+}
+
+namespace {
+	jobject g_MulticastLockObject = nullptr;
+	bool g_MulticastLockHeld = false;
+
+	void ClearJniException(JNIEnv* env, const char* context) {
+		if (env && env->ExceptionCheck()) {
+			__android_log_print(ANDROID_LOG_WARN, c_LogTag, "JNI exception while %s", context);
+			env->ExceptionDescribe();
+			env->ExceptionClear();
+		}
+	}
+} // namespace
+
+bool AcquireMulticastLock() {
+	if (g_MulticastLockHeld && g_MulticastLockObject != nullptr) {
+		return true;
+	}
+	JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+	jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+	if (!env || !activity) {
+		return false;
+	}
+
+	jclass contextClass = nullptr;
+	jclass wifiManagerClass = nullptr;
+	jclass multicastLockClass = nullptr;
+	jobject wifiServiceName = nullptr;
+	jobject wifiManager = nullptr;
+	jobject multicastLock = nullptr;
+	bool lockAcquired = false;
+	bool success = false;
+	do {
+		contextClass = env->FindClass("android/content/Context");
+		if (!contextClass) {
+			ClearJniException(env, "finding Context class");
+			break;
+		}
+		const jfieldID wifiServiceField = env->GetStaticFieldID(contextClass, "WIFI_SERVICE", "Ljava/lang/String;");
+		if (!wifiServiceField) {
+			ClearJniException(env, "finding WIFI_SERVICE field");
+			break;
+		}
+		const jmethodID getSystemService = env->GetMethodID(contextClass, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+		if (!getSystemService) {
+			ClearJniException(env, "finding getSystemService method");
+			break;
+		}
+		wifiServiceName = env->GetStaticObjectField(contextClass, wifiServiceField);
+		if (!wifiServiceName) {
+			ClearJniException(env, "reading WIFI_SERVICE");
+			break;
+		}
+		wifiManager = env->CallObjectMethod(activity, getSystemService, wifiServiceName);
+		if (env->ExceptionCheck()) {
+			ClearJniException(env, "calling getSystemService");
+			wifiManager = nullptr;
+			break;
+		}
+		if (!wifiManager) {
+			break;
+		}
+		wifiManagerClass = env->GetObjectClass(wifiManager);
+		if (!wifiManagerClass) {
+			ClearJniException(env, "getting WifiManager class");
+			break;
+		}
+		const jmethodID createMulticastLock = env->GetMethodID(wifiManagerClass, "createMulticastLock", "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;");
+		if (!createMulticastLock) {
+			ClearJniException(env, "finding createMulticastLock method");
+			break;
+		}
+		jstring lockTag = env->NewStringUTF("CortexCommandLanDiscovery");
+		if (!lockTag) {
+			ClearJniException(env, "creating multicast lock tag");
+			break;
+		}
+		multicastLock = env->CallObjectMethod(wifiManager, createMulticastLock, lockTag);
+		env->DeleteLocalRef(lockTag);
+		if (env->ExceptionCheck()) {
+			ClearJniException(env, "calling createMulticastLock");
+			multicastLock = nullptr;
+			break;
+		}
+		if (!multicastLock) {
+			break;
+		}
+		multicastLockClass = env->FindClass("android/net/wifi/WifiManager$MulticastLock");
+		if (!multicastLockClass) {
+			ClearJniException(env, "finding MulticastLock class");
+			break;
+		}
+		const jmethodID setReferenceCounted = env->GetMethodID(multicastLockClass, "setReferenceCounted", "(Z)V");
+		if (setReferenceCounted) {
+			env->CallVoidMethod(multicastLock, setReferenceCounted, JNI_FALSE);
+			if (env->ExceptionCheck()) {
+				ClearJniException(env, "calling setReferenceCounted");
+			}
+		} else {
+			ClearJniException(env, "finding setReferenceCounted method");
+		}
+		const jmethodID acquire = env->GetMethodID(multicastLockClass, "acquire", "()V");
+		if (!acquire) {
+			ClearJniException(env, "finding acquire method");
+			break;
+		}
+		env->CallVoidMethod(multicastLock, acquire);
+		if (env->ExceptionCheck()) {
+			ClearJniException(env, "calling acquire");
+			break;
+		}
+		lockAcquired = true;
+		jobject globalLock = env->NewGlobalRef(multicastLock);
+		if (!globalLock) {
+			ClearJniException(env, "creating global reference to multicast lock");
+			break;
+		}
+		g_MulticastLockObject = globalLock;
+		g_MulticastLockHeld = true;
+		success = true;
+	} while (false);
+
+	if (!success && lockAcquired && multicastLock && multicastLockClass) {
+		const jmethodID release = env->GetMethodID(multicastLockClass, "release", "()V");
+		if (release) {
+			env->CallVoidMethod(multicastLock, release);
+		}
+		ClearJniException(env, "releasing partially acquired multicast lock");
+	}
+	if (multicastLock) {
+		env->DeleteLocalRef(multicastLock);
+	}
+	if (multicastLockClass) {
+		env->DeleteLocalRef(multicastLockClass);
+	}
+	if (wifiManagerClass) {
+		env->DeleteLocalRef(wifiManagerClass);
+	}
+	if (wifiManager) {
+		env->DeleteLocalRef(wifiManager);
+	}
+	if (wifiServiceName) {
+		env->DeleteLocalRef(wifiServiceName);
+	}
+	if (contextClass) {
+		env->DeleteLocalRef(contextClass);
+	}
+	if (!success) {
+		__android_log_print(ANDROID_LOG_WARN, c_LogTag, "Failed to acquire WifiManager.MulticastLock");
+	}
+	return success;
+}
+
+void ReleaseMulticastLock() {
+	if (g_MulticastLockObject == nullptr && !g_MulticastLockHeld) {
+		return;
+	}
+	JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+	if (env && g_MulticastLockObject) {
+		jclass lockClass = env->GetObjectClass(g_MulticastLockObject);
+		if (lockClass) {
+			const jmethodID release = env->GetMethodID(lockClass, "release", "()V");
+			if (release) {
+				env->CallVoidMethod(g_MulticastLockObject, release);
+			}
+			ClearJniException(env, "releasing multicast lock");
+			env->DeleteLocalRef(lockClass);
+		} else {
+			ClearJniException(env, "getting MulticastLock class on release");
+		}
+		env->DeleteGlobalRef(g_MulticastLockObject);
+	}
+	g_MulticastLockObject = nullptr;
+	g_MulticastLockHeld = false;
+}
+
+bool IsMulticastLockHeld() {
+	return g_MulticastLockHeld && g_MulticastLockObject != nullptr;
 }
 #endif

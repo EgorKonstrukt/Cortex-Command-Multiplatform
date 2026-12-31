@@ -80,6 +80,12 @@ jobs:
           meson setup build --buildtype=release -Ddebug_type=release -Db_lto=false -Db_pch=false
           meson compile -C build
 
+      - name: Run headless network self-test
+        run: |
+          mkdir -p Userdata
+          printf 'SettingsMan\n' > Userdata/Settings.ini
+          timeout 120 xvfb-run -a ./build/CortexCommand -headless -netselftest
+
       - name: Run scripted determinism suite (headless + windowed via Xvfb)
         run: |
           mkdir -p Userdata

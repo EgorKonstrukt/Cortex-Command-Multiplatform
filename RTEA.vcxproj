@@ -837,6 +837,10 @@
     <ClInclude Include="Source\System\PlayerInputFrame.h" />
     <ClInclude Include="Source\System\PlayerColorTable.h" />
     <ClInclude Include="Source\System\SelfTest.h" />
+    <ClInclude Include="Source\System\NetSocket.h" />
+    <ClInclude Include="Source\System\NetProtocol.h" />
+    <ClInclude Include="Source\System\NetConnection.h" />
+    <ClInclude Include="Source\System\NetSelfTest.h" />
     <ClInclude Include="Source\System\InputScript.h" />
     <ClInclude Include="Source\System\SimConfig.h" />
     <ClInclude Include="Source\System\System.h" />
@@ -1403,6 +1407,10 @@
     <ClCompile Include="Source\System\PlayerInputFrame.cpp" />
     <ClCompile Include="Source\System\PlayerColorTable.cpp" />
     <ClCompile Include="Source\System\SelfTest.cpp" />
+    <ClCompile Include="Source\System\NetSocket.cpp" />
+    <ClCompile Include="Source\System\NetProtocol.cpp" />
+    <ClCompile Include="Source\System\NetConnection.cpp" />
+    <ClCompile Include="Source\System\NetSelfTest.cpp" />
     <ClCompile Include="Source\System\InputScript.cpp" />
     <ClCompile Include="Source\System\SimConfig.cpp" />
     <ClCompile Include="Source\System\System.cpp" />

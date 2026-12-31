@@ -56,6 +56,7 @@
 #include "DeterminismChecker.h"
 #include "InputScript.h"
 #include "SelfTest.h"
+#include "NetSelfTest.h"
 #include "SimConfig.h"
 
 #include "RenderTarget.h"
@@ -111,6 +112,11 @@ static bool s_SeedSpecified = false;
 /// Whether the headless -selftest command-line hook was requested.
 /// </summary>
 static bool s_SelfTest = false;
+
+/// <summary>
+/// Whether the headless -netselftest command-line hook was requested.
+/// </summary>
+static bool s_NetSelfTest = false;
 
 /// <summary>
 /// Optional file path written when this process reaches the end of main (used by the Android determinism harness).
@@ -280,6 +286,9 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 			System::EnableHeadlessMode();
 		} else if (currentArg == "-selftest") {
 			s_SelfTest = true;
+		} else if (currentArg == "-netselftest") {
+			s_NetSelfTest = true;
+			System::EnableHeadlessMode();
 		} else if (currentArg == "-profile") {
 			Profiler::Instance().SetEnabled(true);
 		} else if (currentArg == "-profile-report" || currentArg == "-profile-csv" || currentArg == "-determinism-record" || currentArg == "-determinism-verify" || currentArg == "-seed" || currentArg == "-input-script" || currentArg == "-completion-marker") {
@@ -723,6 +732,17 @@ int main(int argc, char** argv) {
 		HandleMainArgs(argc, argv);
 	}
 
+	if (s_NetSelfTest) {
+		const bool netSelfTestPassed = NetSelfTest::Run();
+#ifdef __ANDROID__
+		ReleaseMulticastLock();
+#endif
+		DestroyManagers();
+		allegro_exit();
+		SDL_Quit();
+		return netSelfTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+
 	{
 		PROFILE_SCOPE("Load Data Modules");
 		g_PresetMan.LoadAllDataModules();
@@ -730,6 +750,9 @@ int main(int argc, char** argv) {
 
 	if (s_SelfTest) {
 		const bool selfTestPassed = SelfTest::Run();
+#ifdef __ANDROID__
+		ReleaseMulticastLock();
+#endif
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
@@ -774,6 +797,10 @@ int main(int argc, char** argv) {
 	}
 
 	DestroyManagers();
+
+#ifdef __ANDROID__
+	ReleaseMulticastLock();
+#endif
 
 	allegro_exit();
 	SDL_Quit();

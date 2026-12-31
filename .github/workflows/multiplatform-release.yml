@@ -194,12 +194,13 @@ jobs:
           (
             cd "$STAGE"
             timeout 300 xvfb-run -a ./CortexCommand -headless -selftest
+            timeout 120 xvfb-run -a ./CortexCommand -headless -netselftest
           )
           # The self-test may create runtime files; keep them out of the release tarball.
           rm -rf "${STAGE}/Userdata" "${STAGE}/Screenshots"
           find "${STAGE}" -maxdepth 1 -type f \( -name '*.log' -o -name 'AbortScreen.*' -o -name 'Log*.txt' -o -name 'AbortLog.txt' \) -delete
           find "${STAGE}" -type f -name 'AbortLog.txt' -delete
-          echo "Staged Linux binary passed -headless -selftest."
+          echo "Staged Linux binary passed -headless -selftest and -headless -netselftest."
 
       - name: Create Linux tar.gz
         shell: bash

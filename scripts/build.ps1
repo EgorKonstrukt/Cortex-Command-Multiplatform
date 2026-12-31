@@ -14,8 +14,8 @@ SHA256SUMS.txt for the produced artifacts.
   Optional CCCP_VERSION_NAME and CCCP_VERSION_CODE environment variables override
   the Android version.
 - Linux/macOS: configures and compiles the Meson build in build-linux/build-macos.
-- -RunTests runs the baseline determinism check (Tools/determinism_test.py) against
-  the built Windows executable.
+- -RunTests runs the headless network self-test (-headless -netselftest) and the baseline
+  determinism check (Tools/determinism_test.py) against the built Windows executable.
 
 .EXAMPLE
 pwsh scripts/build.ps1 -Target All -Configuration Final -Task assembleRelease
@@ -305,6 +305,41 @@ function Build-Meson {
     }
 }
 
+function Invoke-NetSelfTest {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath
+    )
+
+    Write-Host "=== Running network self-test ==="
+    $stdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stdout.txt")
+    $stderrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stderr.txt")
+    try {
+        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if (-not $process.WaitForExit(120000)) {
+            try {
+                $process.Kill($true)
+            } catch {
+                try {
+                    $process.Kill()
+                } catch {
+                }
+            }
+            throw "Network self-test timed out after 120 seconds."
+        }
+        if (Test-Path -LiteralPath $stdoutPath) {
+            Get-Content -LiteralPath $stdoutPath | Write-Host
+        }
+        if (Test-Path -LiteralPath $stderrPath) {
+            Get-Content -LiteralPath $stderrPath | Write-Host
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "Network self-test failed with exit code $($process.ExitCode)."
+        }
+    } finally {
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-BaselineTests {
     param(
         $WindowsBuild
@@ -347,6 +382,8 @@ function Invoke-BaselineTests {
         [System.IO.File]::WriteAllText($settingsPath, "SettingsMan`n", [System.Text.UTF8Encoding]::new($false))
         Write-Host "Created minimal $settingsPath for the determinism test"
     }
+
+    Invoke-NetSelfTest -ExePath $exePath
 
     $pythonArgs = @()
     $python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1

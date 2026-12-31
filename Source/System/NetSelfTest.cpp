@@ -1,0 +1,1466 @@
+#include "NetSelfTest.h"
+
+#include "GameVersion.h"
+#include "NetConnection.h"
+#include "NetProtocol.h"
+#include "NetSocket.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace RTE;
+
+namespace {
+
+	bool s_AllPassed = true;
+
+	void Check(bool condition, const std::string& description) {
+		if (condition) {
+			std::cout << "[netselftest] PASS " << description << "\n";
+		} else {
+			s_AllPassed = false;
+			std::cerr << "[netselftest] FAIL " << description << "\n";
+		}
+	}
+
+	void SleepOneMs() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+
+	template <typename Predicate>
+	bool WaitFor(Predicate predicate, int timeoutMs = 1000) {
+		const auto startTime = std::chrono::steady_clock::now();
+		while (!predicate()) {
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			SleepOneMs();
+		}
+		return true;
+	}
+
+	std::span<const uint8_t> Bytes(const std::vector<uint8_t>& data) {
+		if (data.empty()) {
+			return std::span<const uint8_t>();
+		}
+		return std::span<const uint8_t>(data.data(), data.size());
+	}
+
+	NetProtocol::AdmissionPolicy MakePolicy() {
+		NetProtocol::AdmissionPolicy policy;
+		policy.GameVersion = c_VersionString;
+		policy.ActivityName = "NetTest";
+		policy.ScenarioName = "NetTestArena";
+		policy.ModManifestDigest = {};
+		policy.CurrentPlayerCount = 0;
+		policy.MaxPlayers = NetProtocol::c_MaxPlayers;
+		return policy;
+	}
+
+	NetProtocol::HandshakeRequest MakeRequest() {
+		NetProtocol::HandshakeRequest request;
+		request.GameVersion = c_VersionString;
+		request.ActivityName = "NetTest";
+		request.ScenarioName = "NetTestArena";
+		request.PlayerName = "Loopback";
+		request.ModManifestDigest = {};
+		request.ClientNonce = 0x1122334455667788ULL;
+		return request;
+	}
+
+	bool RawSendAll(NetSocket& socket, const uint8_t* data, size_t size) {
+		size_t sent = 0;
+		int idleIterations = 0;
+		while (sent < size) {
+			size_t chunk = 0;
+			const NetSocket::IoStatus status = socket.Send(data + sent, size - sent, chunk);
+			if (status == NetSocket::IoStatus::Ok && chunk > 0) {
+				sent += chunk;
+				idleIterations = 0;
+				continue;
+			}
+			if (status == NetSocket::IoStatus::WouldBlock) {
+				if (++idleIterations > 1000) {
+					return false;
+				}
+				SleepOneMs();
+				continue;
+			}
+			return false;
+		}
+		return true;
+	}
+
+	bool RawSendTo(NetSocket& socket, const NetAddress& destination, const uint8_t* data, size_t size) {
+		for (int attempt = 0; attempt < 100; ++attempt) {
+			size_t sent = 0;
+			const NetSocket::IoStatus status = socket.SendTo(data, size, destination, sent);
+			if (status == NetSocket::IoStatus::Ok && sent == size) {
+				return true;
+			}
+			if (status != NetSocket::IoStatus::WouldBlock) {
+				return false;
+			}
+			SleepOneMs();
+		}
+		return false;
+	}
+
+	bool RawReceiveFrame(NetSocket& socket, std::vector<uint8_t>& buffer, uint16_t& outType, std::vector<uint8_t>& outPayload, int timeoutMs = 1000) {
+		const auto startTime = std::chrono::steady_clock::now();
+		for (;;) {
+			if (buffer.size() >= NetProtocol::c_FrameHeaderBytes) {
+				uint16_t type = 0;
+				uint32_t payloadLength = 0;
+				if (!NetProtocol::DecodeFrameHeader(buffer.data(), buffer.size(), type, payloadLength)) {
+					return false;
+				}
+				const size_t frameSize = NetProtocol::c_FrameHeaderBytes + static_cast<size_t>(payloadLength);
+				if (buffer.size() >= frameSize) {
+					outType = type;
+					outPayload.assign(buffer.begin() + static_cast<std::ptrdiff_t>(NetProtocol::c_FrameHeaderBytes), buffer.begin() + static_cast<std::ptrdiff_t>(frameSize));
+					buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(frameSize));
+					return true;
+				}
+			}
+			uint8_t temp[1024];
+			size_t received = 0;
+			const NetSocket::IoStatus status = socket.Receive(temp, sizeof(temp), received);
+			if (status == NetSocket::IoStatus::Ok) {
+				if (received > 0) {
+					buffer.insert(buffer.end(), temp, temp + received);
+				}
+				continue;
+			}
+			if (status == NetSocket::IoStatus::WouldBlock) {
+				const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+				if (elapsed > timeoutMs) {
+					return false;
+				}
+				SleepOneMs();
+				continue;
+			}
+			return false;
+		}
+	}
+
+	bool CreateConnectionPair(std::unique_ptr<NetConnection>& outClient, std::unique_ptr<NetConnection>& outHost) {
+		NetSocket listener;
+		if (!listener.Listen(0, true)) {
+			return false;
+		}
+		const uint16_t port = listener.GetLocalPort();
+		if (port == 0) {
+			return false;
+		}
+		auto client = std::make_unique<NetConnection>();
+		client->SetHeartbeatIntervalMs(0);
+		if (!client->Connect(NetAddress::FromLoopback(port), 1000)) {
+			return false;
+		}
+		std::unique_ptr<NetSocket> accepted;
+		WaitFor(
+		    [&]() {
+			    accepted = listener.Accept();
+			    return accepted != nullptr;
+		    },
+		    1000);
+		if (!accepted) {
+			return false;
+		}
+		listener.Close();
+		auto host = std::make_unique<NetConnection>();
+		host->SetHeartbeatIntervalMs(0);
+		host->AttachAcceptedSocket(std::move(accepted));
+		outClient = std::move(client);
+		outHost = std::move(host);
+		return true;
+	}
+
+	bool EstablishConnectionPair(std::unique_ptr<NetConnection>& outClient, std::unique_ptr<NetConnection>& outHost, const NetProtocol::AdmissionPolicy& policy, const NetProtocol::HandshakeRequest& request, uint8_t assignedSlot = 3, uint32_t sessionToken = 0xA1B2C3D4U, uint16_t udpPort = NetProtocol::c_DefaultPort, uint64_t hostNonce = 0x0102030405060708ULL) {
+		if (!CreateConnectionPair(outClient, outHost)) {
+			return false;
+		}
+		outHost->ConfigureHostHandshake(policy, assignedSlot, sessionToken, udpPort, hostNonce);
+		if (!outClient->SendHandshakeRequest(request)) {
+			return false;
+		}
+		return WaitFor(
+		    [&]() {
+			    outHost->Update();
+			    outClient->Update();
+			    return outClient->IsEstablished() && outHost->IsEstablished();
+		    },
+		    1000);
+	}
+
+	bool CreateRawHostPair(std::unique_ptr<NetSocket>& outRawClient, std::unique_ptr<NetConnection>& outHost, const NetProtocol::AdmissionPolicy& policy, uint8_t assignedSlot = 0, uint32_t sessionToken = 0x55667788U, uint16_t udpPort = NetProtocol::c_DefaultPort, uint64_t hostNonce = 0x1111222233334444ULL) {
+		NetSocket listener;
+		if (!listener.Listen(0, true)) {
+			return false;
+		}
+		const uint16_t port = listener.GetLocalPort();
+		if (port == 0) {
+			return false;
+		}
+		auto rawClient = std::make_unique<NetSocket>();
+		if (!rawClient->Connect(NetAddress::FromLoopback(port), 1000)) {
+			return false;
+		}
+		std::unique_ptr<NetSocket> accepted;
+		WaitFor(
+		    [&]() {
+			    accepted = listener.Accept();
+			    return accepted != nullptr;
+		    },
+		    1000);
+		if (!accepted) {
+			return false;
+		}
+		listener.Close();
+		auto host = std::make_unique<NetConnection>();
+		host->SetHeartbeatIntervalMs(0);
+		host->AttachAcceptedSocket(std::move(accepted));
+		host->ConfigureHostHandshake(policy, assignedSlot, sessionToken, udpPort, hostNonce);
+		outRawClient = std::move(rawClient);
+		outHost = std::move(host);
+		return true;
+	}
+
+	bool BuildHandshakeFrame(const NetProtocol::HandshakeRequest& request, std::vector<uint8_t>& outFrame) {
+		std::vector<uint8_t> payload;
+		if (!NetProtocol::EncodeHandshakeRequestPayload(request, payload)) {
+			return false;
+		}
+		return NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), payload.data(), payload.size(), outFrame);
+	}
+
+	void TestProtocolPrimitives() {
+		NetProtocol::NetWriter writer;
+		const bool writeOk = writer.WriteU8(0xAB) && writer.WriteU16(0x1234) && writer.WriteU32(0x89ABCDEFU) && writer.WriteU64(0x0123456789ABCDEFULL);
+		const std::vector<uint8_t> primitiveBytes = writer.GetData();
+		Check(writeOk && primitiveBytes.size() == 15 && primitiveBytes[0] == 0xAB && primitiveBytes[1] == 0x34 && primitiveBytes[2] == 0x12 && primitiveBytes[3] == 0xEF && primitiveBytes[4] == 0xCD && primitiveBytes[5] == 0xAB && primitiveBytes[6] == 0x89 && primitiveBytes[7] == 0xEF && primitiveBytes[14] == 0x01, "NetWriter writes fixed-width little-endian primitives");
+
+		NetProtocol::NetReader reader(primitiveBytes.data(), primitiveBytes.size());
+		uint8_t readU8 = 0;
+		uint16_t readU16 = 0;
+		uint32_t readU32 = 0;
+		uint64_t readU64 = 0;
+		const bool readOk = reader.ReadU8(readU8) && reader.ReadU16(readU16) && reader.ReadU32(readU32) && reader.ReadU64(readU64) && reader.Ok() && reader.Remaining() == 0;
+		Check(readOk && readU8 == 0xAB && readU16 == 0x1234 && readU32 == 0x89ABCDEFU && readU64 == 0x0123456789ABCDEFULL, "NetReader round-trips fixed-width primitives");
+
+		NetProtocol::NetReader shortReader(primitiveBytes.data(), 3);
+		uint32_t failedValue = 0;
+		Check(!shortReader.ReadU32(failedValue) && !shortReader.Ok(), "NetReader rejects truncated fixed-width reads");
+		NetProtocol::NetReader trailingReader(primitiveBytes.data(), 3);
+		uint16_t trailingValue = 0;
+		trailingReader.ReadU16(trailingValue);
+		Check(!trailingReader.ExpectEnd() && trailingReader.Remaining() == 1, "NetReader ExpectEnd detects trailing bytes");
+
+		const std::string overlong("\xC0\xAF", 2);
+		const std::string surrogate("\xED\xA0\x80", 3);
+		const std::string tooHigh("\xF4\x90\x80\x80", 4);
+		Check(!NetProtocol::IsValidUtf8(overlong) && !NetProtocol::IsValidUtf8(surrogate) && !NetProtocol::IsValidUtf8(tooHigh) && NetProtocol::IsValidUtf8("Loopback"), "UTF-8 validation rejects overlong, surrogate and out-of-range sequences");
+
+		const std::string controlInput = std::string("a") + '\x01' + "b" + '\x7F' + "c" + "\xC2\x80" + "d";
+		std::string stripped;
+		Check(NetProtocol::StripControlCharacters(controlInput, stripped) && stripped == "abcd", "StripControlCharacters removes C0, DEL and C1 controls");
+
+		std::string longName;
+		for (int index = 0; index < 9; ++index) {
+			longName += "\xE2\x82\xAC";
+		}
+		std::string normalizedName;
+		Check(NetProtocol::NormalizePlayerName(longName, normalizedName) && normalizedName.size() == NetProtocol::c_MaxPlayerNameBytes, "NormalizePlayerName truncates on a UTF-8 code point boundary to 24 bytes");
+
+		NetProtocol::NetWriter cappedWriter;
+		Check(!cappedWriter.WriteString(std::string(25, 'A'), NetProtocol::c_MaxPlayerNameBytes), "NetWriter rejects player names over 24 UTF-8 bytes");
+		NetProtocol::NetWriter invalidWriter;
+		Check(!invalidWriter.WriteString(std::string("\xFF", 1), NetProtocol::c_MaxPlayerNameBytes), "NetWriter rejects invalid UTF-8 strings");
+		NetProtocol::NetWriter chatWriter;
+		Check(chatWriter.WriteString(std::string(240, 'c'), NetProtocol::c_MaxChatBytes) && !chatWriter.WriteString(std::string(241, 'c'), NetProtocol::c_MaxChatBytes), "chat string cap of 240 UTF-8 bytes is enforced");
+
+		NetProtocol::NetWriter stringWriter;
+		const bool stringWriteOk = stringWriter.WriteString("Loopback", NetProtocol::c_MaxPlayerNameBytes);
+		std::string readStringValue;
+		NetProtocol::NetReader stringReader(stringWriter.GetData().data(), stringWriter.GetSize());
+		Check(stringWriteOk && stringReader.ReadString(readStringValue, NetProtocol::c_MaxPlayerNameBytes) && readStringValue == "Loopback" && stringReader.ExpectEnd(), "str16 string round-trip preserves UTF-8 text");
+
+		const std::vector<uint8_t> samplePayload = {1, 2, 3};
+		std::vector<uint8_t> frame;
+		const bool frameOk = NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::Ping), samplePayload.data(), samplePayload.size(), frame);
+		uint16_t decodedType = 0;
+		uint32_t decodedLength = 0;
+		Check(frameOk && frame.size() == 9 && frame[0] == 3 && frame[1] == 0 && frame[2] == 0 && frame[3] == 0 && frame[4] == 0x01 && frame[5] == 0x02 && NetProtocol::DecodeFrameHeader(frame.data(), frame.size(), decodedType, decodedLength) && decodedType == static_cast<uint16_t>(NetProtocol::MessageType::Ping) && decodedLength == 3, "control frame header encodes payload length LE then type LE");
+
+		const std::vector<uint8_t> oversizedPayload(NetProtocol::c_MaxMessagePayloadBytes + 1, 0);
+		std::vector<uint8_t> unusedFrame;
+		Check(!NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::Ping), oversizedPayload.data(), oversizedPayload.size(), unusedFrame), "EncodeFrame rejects payloads over 64 KiB");
+		const uint8_t oversizeHeader[NetProtocol::c_FrameHeaderBytes] = {0x01, 0x00, 0x01, 0x00, 0x01, 0x02};
+		Check(!NetProtocol::DecodeFrameHeader(oversizeHeader, sizeof(oversizeHeader), decodedType, decodedLength), "DecodeFrameHeader rejects frame payload over 64 KiB");
+		Check(!NetProtocol::DecodeFrameHeader(frame.data(), 5, decodedType, decodedLength), "DecodeFrameHeader rejects truncated headers");
+		Check(!NetProtocol::IsKnownMessageType(0x7777) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest)), "unknown control message IDs are rejected");
+
+		NetProtocol::HandshakeRequest request = MakeRequest();
+		std::vector<uint8_t> requestPayload;
+		NetProtocol::HandshakeRequest decodedRequest;
+		const bool requestRoundTrip = NetProtocol::EncodeHandshakeRequestPayload(request, requestPayload) && NetProtocol::DecodeHandshakeRequestPayload(Bytes(requestPayload), decodedRequest) && decodedRequest.GameVersion == request.GameVersion && decodedRequest.ActivityName == request.ActivityName && decodedRequest.ScenarioName == request.ScenarioName && decodedRequest.PlayerName == request.PlayerName && decodedRequest.ModManifestDigest == request.ModManifestDigest && decodedRequest.ClientNonce == request.ClientNonce && request.ModManifestDigest == NetProtocol::ModManifestDigest{};
+		Check(requestRoundTrip, "HandshakeRequest round-trips with the 32-byte zero digest placeholder");
+
+		std::vector<uint8_t> truncatedRequest = requestPayload;
+		if (!truncatedRequest.empty()) {
+			truncatedRequest.pop_back();
+		}
+		NetProtocol::HandshakeRequest ignoredRequest;
+		Check(!requestPayload.empty() && !NetProtocol::DecodeHandshakeRequestPayload(Bytes(truncatedRequest), ignoredRequest), "HandshakeRequest decode rejects truncated payloads");
+		std::vector<uint8_t> trailingRequest = requestPayload;
+		trailingRequest.push_back(0);
+		Check(!NetProtocol::DecodeHandshakeRequestPayload(Bytes(trailingRequest), ignoredRequest), "HandshakeRequest decode rejects trailing bytes");
+
+		NetProtocol::NetWriter badNameWriter;
+		badNameWriter.WriteU32(NetProtocol::c_ProtocolMagic);
+		badNameWriter.WriteU16(NetProtocol::c_ProtocolVersion);
+		badNameWriter.WriteString(c_VersionString, NetProtocol::c_MaxGameVersionBytes);
+		badNameWriter.WriteString("NetTest", NetProtocol::c_MaxActivityNameBytes);
+		badNameWriter.WriteString("NetTestArena", NetProtocol::c_MaxScenarioNameBytes);
+		badNameWriter.WriteU16(2);
+		const uint8_t badNameBytes[2] = {0xFF, 0xFE};
+		badNameWriter.WriteBytes(badNameBytes, 2);
+		NetProtocol::ModManifestDigest zeroDigest{};
+		badNameWriter.WriteDigest(zeroDigest);
+		badNameWriter.WriteU64(0);
+		Check(!NetProtocol::DecodeHandshakeRequestPayload(Bytes(badNameWriter.GetData()), ignoredRequest), "HandshakeRequest decode rejects invalid UTF-8 player names");
+
+		NetProtocol::HandshakeResponse response;
+		response.AssignedSlot = 15;
+		response.SessionToken = 0x12345678U;
+		response.UdpPort = NetProtocol::c_DefaultPort;
+		response.HostNonce = 0xAAAABBBBCCCCDDDDULL;
+		std::vector<uint8_t> responsePayload;
+		NetProtocol::HandshakeResponse decodedResponse;
+		const bool responseRoundTrip = NetProtocol::EncodeHandshakeResponsePayload(response, responsePayload) && NetProtocol::DecodeHandshakeResponsePayload(Bytes(responsePayload), decodedResponse) && decodedResponse.AssignedSlot == 15 && decodedResponse.SessionToken == response.SessionToken && decodedResponse.UdpPort == response.UdpPort && decodedResponse.HostNonce == response.HostNonce;
+		Check(responseRoundTrip, "HandshakeResponse round-trips slot, token, UDP port and host nonce");
+
+		std::vector<uint8_t> badSlot = responsePayload;
+		badSlot[6] = 16;
+		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(badSlot), decodedResponse), "HandshakeResponse decode rejects slot >= 16");
+		std::vector<uint8_t> zeroToken = responsePayload;
+		for (size_t index = 8; index < 12; ++index) {
+			zeroToken[index] = 0;
+		}
+		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(zeroToken), decodedResponse), "HandshakeResponse decode rejects zero session token");
+		std::vector<uint8_t> zeroPort = responsePayload;
+		zeroPort[12] = 0;
+		zeroPort[13] = 0;
+		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(zeroPort), decodedResponse), "HandshakeResponse decode rejects zero UDP port");
+		std::vector<uint8_t> badVersion = responsePayload;
+		badVersion[4] = 2;
+		badVersion[5] = 0;
+		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(badVersion), decodedResponse), "HandshakeResponse decode rejects wrong protocol version");
+		std::vector<uint8_t> badResponseMagic = responsePayload;
+		badResponseMagic[0] = 0;
+		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(badResponseMagic), decodedResponse), "HandshakeResponse decode rejects bad magic");
+		NetProtocol::HandshakeResponse badEncodeResponse = response;
+		badEncodeResponse.Magic = 0x12345678U;
+		std::vector<uint8_t> unusedResponsePayload;
+		Check(!NetProtocol::EncodeHandshakeResponsePayload(badEncodeResponse, unusedResponsePayload), "HandshakeResponse encode rejects bad magic");
+
+		bool allRejectReasonsRoundTrip = true;
+		std::vector<uint8_t> rejectPayload;
+		for (uint8_t value = 0; value < static_cast<uint8_t>(NetProtocol::HandshakeRejectReason::Count); ++value) {
+			NetProtocol::HandshakeReject reject;
+			reject.Reason = static_cast<NetProtocol::HandshakeRejectReason>(value);
+			reject.Detail = std::string("reject-") + std::to_string(value);
+			NetProtocol::HandshakeReject decodedReject;
+			if (!NetProtocol::EncodeHandshakeRejectPayload(reject, rejectPayload) || !NetProtocol::DecodeHandshakeRejectPayload(Bytes(rejectPayload), decodedReject) || decodedReject.Reason != reject.Reason || decodedReject.Detail != reject.Detail) {
+				allRejectReasonsRoundTrip = false;
+			}
+			const char* reasonName = NetProtocol::HandshakeRejectReasonName(reject.Reason);
+			if (reasonName == nullptr || reasonName[0] == '\0' || std::string(reasonName) == "Unknown") {
+				allRejectReasonsRoundTrip = false;
+			}
+		}
+		Check(allRejectReasonsRoundTrip, "HandshakeReject round-trips every typed reason with names");
+		std::vector<uint8_t> badReason = rejectPayload;
+		badReason[6] = 0xFF;
+		NetProtocol::HandshakeReject ignoredReject;
+		Check(!NetProtocol::DecodeHandshakeRejectPayload(Bytes(badReason), ignoredReject), "HandshakeReject decode rejects unknown reason values");
+		std::vector<uint8_t> badRejectMagic = rejectPayload;
+		badRejectMagic[0] = 0;
+		Check(!NetProtocol::DecodeHandshakeRejectPayload(Bytes(badRejectMagic), ignoredReject), "HandshakeReject decode rejects bad magic");
+
+		NetProtocol::PingMessage ping;
+		ping.Sequence = 7;
+		ping.SentTimestampUs = 123456789ULL;
+		std::vector<uint8_t> pingPayload;
+		NetProtocol::PingMessage decodedPing;
+		const bool pingRoundTrip = NetProtocol::EncodePingPayload(ping, pingPayload) && NetProtocol::DecodePingPayload(Bytes(pingPayload), decodedPing) && decodedPing.Sequence == 7 && decodedPing.SentTimestampUs == 123456789ULL;
+		const std::vector<uint8_t> truncatedPing(pingPayload.begin(), pingPayload.end() - 1);
+		Check(pingRoundTrip && !NetProtocol::DecodePingPayload(Bytes(truncatedPing), decodedPing), "Ping payload round-trips and rejects truncation");
+
+		NetProtocol::PongMessage pong;
+		pong.Sequence = 8;
+		pong.EchoedTimestampUs = 987654321ULL;
+		std::vector<uint8_t> pongPayload;
+		NetProtocol::PongMessage decodedPong;
+		Check(NetProtocol::EncodePongPayload(pong, pongPayload) && NetProtocol::DecodePongPayload(Bytes(pongPayload), decodedPong) && decodedPong.Sequence == 8 && decodedPong.EchoedTimestampUs == 987654321ULL, "Pong payload round-trips");
+
+		NetProtocol::DisconnectMessage disconnect;
+		disconnect.Reason = 1;
+		disconnect.Detail = "bye";
+		std::vector<uint8_t> disconnectPayload;
+		NetProtocol::DisconnectMessage decodedDisconnect;
+		Check(NetProtocol::EncodeDisconnectPayload(disconnect, disconnectPayload) && NetProtocol::DecodeDisconnectPayload(Bytes(disconnectPayload), decodedDisconnect) && decodedDisconnect.Reason == 1 && decodedDisconnect.Detail == "bye", "Disconnect payload round-trips");
+
+		const auto basePolicy = MakePolicy();
+		const auto baseRequest = MakeRequest();
+		NetProtocol::HandshakeRejectReason outReason = NetProtocol::HandshakeRejectReason::ProtocolError;
+		bool admissionOk = NetProtocol::ValidateHandshakeRequest(baseRequest, basePolicy, outReason);
+		auto expectReject = [](const NetProtocol::HandshakeRequest& candidateRequest, const NetProtocol::AdmissionPolicy& candidatePolicy, NetProtocol::HandshakeRejectReason expected) {
+			NetProtocol::HandshakeRejectReason result = NetProtocol::HandshakeRejectReason::ProtocolError;
+			return !NetProtocol::ValidateHandshakeRequest(candidateRequest, candidatePolicy, result) && result == expected;
+		};
+		{
+			auto candidate = baseRequest;
+			candidate.ProtocolVersion = 2;
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::VersionMismatch);
+		}
+		{
+			auto candidate = baseRequest;
+			candidate.Magic = 0x12345678U;
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::VersionMismatch);
+		}
+		{
+			auto candidate = baseRequest;
+			candidate.GameVersion = "0.0.1";
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::GameVersionMismatch);
+		}
+		{
+			auto candidate = baseRequest;
+			candidate.ActivityName = "OtherActivity";
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::ActivityMismatch);
+		}
+		{
+			auto candidate = baseRequest;
+			candidate.ScenarioName = "OtherScenario";
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::ScenarioMismatch);
+		}
+		{
+			auto candidate = baseRequest;
+			candidate.ModManifestDigest[0] = 1;
+			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::ModMismatch);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.CurrentPlayerCount = candidatePolicy.MaxPlayers;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::Full);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.PasswordRequired = true;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::PasswordRequired);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.ForcedReject = NetProtocol::HandshakeRejectReason::AuthFailed;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::AuthFailed);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.ForcedReject = NetProtocol::HandshakeRejectReason::ProtocolError;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::ProtocolError);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.ForcedReject = NetProtocol::HandshakeRejectReason::Timeout;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::Timeout);
+		}
+		{
+			auto candidatePolicy = basePolicy;
+			candidatePolicy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+			admissionOk = admissionOk && expectReject(baseRequest, candidatePolicy, NetProtocol::HandshakeRejectReason::ShuttingDown);
+		}
+		Check(admissionOk, "ValidateHandshakeRequest accepts valid identity and returns every typed reject reason");
+
+		NetProtocol::TokenBucketRateLimiter limiter(4, 4);
+		bool rateLimiterOk = limiter.Consume(0, 1) && limiter.Consume(0, 1) && limiter.Consume(0, 1) && limiter.Consume(0, 1) && !limiter.Consume(0, 1);
+		rateLimiterOk = rateLimiterOk && limiter.Consume(1000001ULL, 1) && limiter.Consume(1000001ULL, 1) && limiter.Consume(1000001ULL, 1) && limiter.Consume(1000001ULL, 1) && !limiter.Consume(1000001ULL, 1);
+		rateLimiterOk = rateLimiterOk && !limiter.Consume(1000001ULL, 5);
+		NetProtocol::TokenBucketRateLimiter boundedLimiter(8, 4);
+		const uint64_t hugeTime = std::numeric_limits<uint64_t>::max() / 2ULL;
+		bool hugeOk = boundedLimiter.Consume(0, 1) && boundedLimiter.Consume(hugeTime, 1);
+		int consumedAfterHuge = 0;
+		for (int index = 0; index < 20; ++index) {
+			if (boundedLimiter.Consume(hugeTime, 1)) {
+				consumedAfterHuge++;
+			}
+		}
+		Check(rateLimiterOk && hugeOk && consumedAfterHuge == 7, "TokenBucketRateLimiter enforces integer tokens, refill, cost and overflow bounds");
+
+		NetProtocol::TokenBucketRateLimiter resetLimiter(4, 4);
+		bool resetOk = resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && !resetLimiter.Consume(0, 1);
+		resetLimiter.Reset();
+		resetOk = resetOk && resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && resetLimiter.Consume(0, 1) && !resetLimiter.Consume(0, 1) && resetLimiter.Consume(1000001ULL, 1);
+		Check(resetOk, "TokenBucketRateLimiter Reset restores full burst and preserves the configured refill rate");
+
+		NetProtocol::TokenBucketRateLimiter pollLimiter(4, 4);
+		bool pollOk = pollLimiter.Consume(0, 1) && pollLimiter.Consume(0, 1) && pollLimiter.Consume(0, 1) && pollLimiter.Consume(0, 1) && !pollLimiter.Consume(0, 1);
+		int pollSuccesses = 0;
+		bool pollExact = true;
+		for (int step = 1; step <= 10; ++step) {
+			const bool consumed = pollLimiter.Consume(static_cast<uint64_t>(step) * 100000ULL, 1);
+			if (consumed) {
+				pollSuccesses++;
+			}
+			const bool expectSuccess = (step == 3 || step == 5 || step == 8 || step == 10);
+			if (consumed != expectSuccess) {
+				pollExact = false;
+			}
+		}
+		Check(pollOk && pollExact && pollSuccesses == 4, "sub-second 100 ms polling accumulates fractional tokens without starvation");
+
+		NetProtocol::TokenBucketRateLimiter highFrequencyLimiter(4, 4);
+		bool highFrequencyOk = highFrequencyLimiter.Consume(0, 1) && highFrequencyLimiter.Consume(0, 1) && highFrequencyLimiter.Consume(0, 1) && highFrequencyLimiter.Consume(0, 1) && !highFrequencyLimiter.Consume(0, 1);
+		int highFrequencySuccesses = 0;
+		for (int step = 1; step <= 60; ++step) {
+			if (highFrequencyLimiter.Consume(static_cast<uint64_t>(step) * 16667ULL, 1)) {
+				highFrequencySuccesses++;
+			}
+		}
+		Check(highFrequencyOk && highFrequencySuccesses == 4, "60 Hz-style 16667 us polling sustains ~4 tokens/second refill");
+
+		NetProtocol::SessionState sessionState = NetProtocol::SessionState::Idle;
+		const bool sessionOk = NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::WaitingForConfig) && !NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::Ready) && NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::ConfigAck) && NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::Ready) && NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::Started) && !NetProtocol::AdvanceSessionState(sessionState, NetProtocol::SessionState::Idle);
+		Check(sessionOk && NetProtocol::SessionStateName(NetProtocol::SessionState::Started)[0] != '\0', "session state machine enforces Idle->WaitingForConfig->ConfigAck->Ready->Started");
+
+		const uint8_t udpPayload[3] = {9, 8, 7};
+		std::vector<uint8_t> udpPacket;
+		NetProtocol::UdpHeader udpHeader;
+		const uint8_t* decodedUdpPayload = nullptr;
+		size_t decodedUdpPayloadSize = 0;
+		const bool udpOk = NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), 0xDEADBEEFU, udpPayload, sizeof(udpPayload), udpPacket) && udpPacket.size() == NetProtocol::c_UdpHeaderBytes + 3 && NetProtocol::DecodeUdpPacket(Bytes(udpPacket), udpHeader, decodedUdpPayload, decodedUdpPayloadSize) && udpHeader.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket) && udpHeader.SessionToken == 0xDEADBEEFU && decodedUdpPayloadSize == 3 && decodedUdpPayload[0] == 9 && decodedUdpPayload[2] == 7;
+		Check(udpOk, "UDP packet encodes magic/version/type/token and payload");
+
+		const std::vector<uint8_t> maxUdpPayload(NetProtocol::c_MaxUdpPayloadBytes, 0x5A);
+		const std::vector<uint8_t> oversizedUdpPayload(NetProtocol::c_MaxUdpPayloadBytes + 1, 0x5A);
+		std::vector<uint8_t> maxUdpPacket;
+		std::vector<uint8_t> unusedUdpPacket;
+		Check(NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), 1, maxUdpPayload.data(), maxUdpPayload.size(), maxUdpPacket) && maxUdpPacket.size() == NetProtocol::c_MaxUdpPacketBytes && !NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), 1, oversizedUdpPayload.data(), oversizedUdpPayload.size(), unusedUdpPacket), "UDP payload cap of 1200 bytes (1212-byte packet) is enforced");
+
+		Check(!NetProtocol::DecodeUdpPacket(std::span<const uint8_t>(udpPacket.data(), NetProtocol::c_UdpHeaderBytes - 1), udpHeader, decodedUdpPayload, decodedUdpPayloadSize), "UDP decode rejects truncated headers");
+		std::vector<uint8_t> badUdpMagic = udpPacket;
+		badUdpMagic[0] = 0;
+		Check(!NetProtocol::DecodeUdpPacket(Bytes(badUdpMagic), udpHeader, decodedUdpPayload, decodedUdpPayloadSize), "UDP decode rejects bad magic");
+		std::vector<uint8_t> badUdpVersion = udpPacket;
+		badUdpVersion[4] = 2;
+		badUdpVersion[5] = 0;
+		Check(!NetProtocol::DecodeUdpPacket(Bytes(badUdpVersion), udpHeader, decodedUdpPayload, decodedUdpPayloadSize), "UDP decode rejects wrong protocol version");
+		Check(NetProtocol::IsKnownUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket)) && !NetProtocol::IsKnownUdpMessageType(0x7777), "unknown UDP message types are rejected");
+	}
+
+	void TestSockets() {
+		NetAddress parsed;
+		bool parseOk = NetAddress::ParseHostPort("127.0.0.1:47600", 0, parsed) && parsed.Port == 47600 && parsed.IsLoopback() && parsed == NetAddress::FromLoopback(47600);
+		parseOk = parseOk && NetAddress::ParseHostPort("127.0.0.1", 47600, parsed) && parsed.Port == 47600;
+		parseOk = parseOk && !NetAddress::ParseHostPort("999.0.0.1:1", 0, parsed) && !NetAddress::ParseHostPort("[::1]:47600", 0, parsed) && !NetAddress::ParseHostPort("127.0.0.1:70000", 0, parsed) && !NetAddress::ParseHostPort("127.0.0.1:0", 0, parsed);
+		Check(parseOk, "IPv4 direct IP:port parsing accepts dotted-quad and rejects IPv6/out-of-range");
+
+		NetSocket listener;
+		const bool listenOk = listener.Listen(0, true);
+		const uint16_t tcpPort = listener.GetLocalPort();
+		Check(listenOk && tcpPort != 0, "TCP listener binds an ephemeral IPv4 port");
+		if (listenOk && tcpPort != 0) {
+			NetSocket client;
+			const bool connectOk = client.Connect(NetAddress::FromLoopback(tcpPort), 1000);
+			std::unique_ptr<NetSocket> accepted;
+			WaitFor(
+			    [&]() {
+				    accepted = listener.Accept();
+				    return accepted != nullptr;
+			    },
+			    1000);
+			Check(connectOk && accepted != nullptr, "TCP non-blocking loopback connect/accept succeeds");
+			if (connectOk && accepted) {
+				const uint8_t outBytes[5] = {'h', 'e', 'l', 'l', 'o'};
+				const bool sendOk = RawSendAll(client, outBytes, sizeof(outBytes));
+				uint8_t received[16] = {};
+				size_t receivedCount = 0;
+				const bool receiveOk = WaitFor(
+				                           [&]() {
+					                           const NetSocket::IoStatus status = accepted->Receive(received, sizeof(received), receivedCount);
+					                           return status == NetSocket::IoStatus::Ok;
+				                           },
+				                           1000) &&
+				                       receivedCount == 5 && std::string(reinterpret_cast<const char*>(received), receivedCount) == "hello";
+				Check(sendOk && receiveOk, "TCP loopback send/recv carries bytes");
+
+				size_t wouldBlockCount = 0;
+				const NetSocket::IoStatus emptyStatus = accepted->Receive(received, sizeof(received), wouldBlockCount);
+				Check(emptyStatus == NetSocket::IoStatus::WouldBlock && wouldBlockCount == 0, "TCP non-blocking receive reports WouldBlock when empty");
+
+				const uint8_t reply[4] = {'b', 'a', 'c', 'k'};
+				const bool replySendOk = RawSendAll(*accepted, reply, sizeof(reply));
+				uint8_t replyBuffer[16] = {};
+				size_t replyCount = 0;
+				const bool replyReceiveOk = WaitFor(
+				                                [&]() {
+					                                const NetSocket::IoStatus status = client.Receive(replyBuffer, sizeof(replyBuffer), replyCount);
+					                                return status == NetSocket::IoStatus::Ok;
+				                                },
+				                                1000) &&
+				                            replyCount == 4 && replyBuffer[0] == 'b';
+				Check(replySendOk && replyReceiveOk, "TCP loopback bidirectional send/recv works");
+			}
+		}
+
+		// Prefer OS-assigned ephemeral TCP ports, but retry because Windows excluded port ranges
+		// (netsh int ipv4 show excludedportrange protocol=udp) can reject the matching UDP bind
+		// with WSAEACCES even though the port is free. Fall back to fixed unprivileged ports
+		// near the protocol default when every ephemeral candidate is rejected.
+		NetSocket tcpShared;
+		NetSocket udpShared;
+		uint16_t sharedPort = 0;
+		std::string lastSharedBindError;
+		const auto tryBindSharedPort = [&](uint16_t tcpListenPort) {
+			NetSocket tcpCandidate;
+			if (!tcpCandidate.Listen(tcpListenPort, true)) {
+				lastSharedBindError = NetSocket::GetLastErrorString();
+				return false;
+			}
+			const uint16_t candidatePort = tcpCandidate.GetLocalPort();
+			if (candidatePort == 0) {
+				lastSharedBindError = "TCP listener returned ephemeral port 0";
+				return false;
+			}
+			NetSocket udpCandidate;
+			if (!udpCandidate.BindUdp(candidatePort, true, false)) {
+				lastSharedBindError = NetSocket::GetLastErrorString();
+				return false;
+			}
+			tcpShared = std::move(tcpCandidate);
+			udpShared = std::move(udpCandidate);
+			sharedPort = candidatePort;
+			return true;
+		};
+		bool sharedPortBound = false;
+		for (int attempt = 0; attempt < 16 && !sharedPortBound; ++attempt) {
+			sharedPortBound = tryBindSharedPort(0);
+		}
+		static constexpr uint16_t c_FallbackSharedPorts[] = {47600, 47601, 47602, 47610, 47611, 47612, 47620, 47621, 47622};
+		for (const uint16_t fallbackPort: c_FallbackSharedPorts) {
+			if (sharedPortBound) {
+				break;
+			}
+			sharedPortBound = tryBindSharedPort(fallbackPort);
+		}
+		if (!sharedPortBound) {
+			std::cerr << "[netselftest] shared TCP/UDP port bind attempts failed; last socket error: " << lastSharedBindError << "\n";
+		}
+		Check(sharedPortBound && sharedPort != 0 && tcpShared.GetLocalPort() == sharedPort && udpShared.GetLocalPort() == sharedPort, "TCP listener and UDP socket share the same numeric ephemeral port");
+
+		NetSocket udpA;
+		NetSocket udpB;
+		const bool bindA = udpA.BindUdp(0, true, false);
+		const bool bindB = udpB.BindUdp(0, true, false);
+		const uint16_t portA = udpA.GetLocalPort();
+		const uint16_t portB = udpB.GetLocalPort();
+		const bool broadcastOk = udpB.SetBroadcast(true);
+		Check(bindA && bindB && portA != 0 && portB != 0 && broadcastOk, "UDP sockets bind ephemeral ports and set SO_BROADCAST");
+		if (bindA && bindB && portA != 0 && portB != 0) {
+			const uint8_t datagram[4] = {1, 2, 3, 4};
+			const bool udpSendOk = RawSendTo(udpB, NetAddress::FromLoopback(portA), datagram, sizeof(datagram));
+			uint8_t recvBuffer[16] = {};
+			NetAddress source;
+			size_t recvCount = 0;
+			const bool udpRecvOk = WaitFor(
+			    [&]() {
+				    const NetSocket::IoStatus status = udpA.ReceiveFrom(recvBuffer, sizeof(recvBuffer), source, recvCount);
+				    return status == NetSocket::IoStatus::Ok;
+			    },
+			    1000);
+			Check(udpSendOk && udpRecvOk && recvCount == 4 && source.Port == portB && recvBuffer[3] == 4, "UDP loopback sendto/recvfrom carries a datagram and source address");
+		}
+	}
+
+	void TestHandshakeAccept() {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		const uint8_t slot = 3;
+		const uint32_t token = 0xA1B2C3D4U;
+		const uint64_t hostNonce = 0x0102030405060708ULL;
+		const bool established = EstablishConnectionPair(client, host, MakePolicy(), MakeRequest(), slot, token, NetProtocol::c_DefaultPort, hostNonce);
+		Check(established, "loopback handshake accepted (both sides Established)");
+		if (!established) {
+			return;
+		}
+		const bool fieldsOk = client->GetAssignedSlot() == slot && host->GetAssignedSlot() == slot && client->GetSessionToken() == token && host->GetSessionToken() == token && client->GetUdpPort() == NetProtocol::c_DefaultPort && host->GetUdpPort() == NetProtocol::c_DefaultPort && client->GetHostNonce() == hostNonce && host->GetHostNonce() == hostNonce && !client->HasReject() && !host->HasReject();
+		Check(fieldsOk, "handshake response binds slot, session token, UDP port and host nonce");
+
+		client->RequestDisconnect(0, "done");
+		const bool clientClosed = client->GetState() == NetConnection::State::Closed || client->GetState() == NetConnection::State::Closing;
+		const bool hostClosed = WaitFor(
+		    [&]() {
+			    host->Update();
+			    return host->GetState() == NetConnection::State::Closed;
+		    },
+		    500);
+		Check(clientClosed && hostClosed, "clean disconnect closes connection and peer observes it");
+		Check(host->GetPendingSendBytes() == 0 && client->GetPendingSendBytes() == 0, "disconnect clears pending send bytes");
+	}
+
+	bool RunRejectCase(const NetProtocol::AdmissionPolicy& policy, const NetProtocol::HandshakeRequest& request, NetProtocol::HandshakeRejectReason expected) {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!CreateConnectionPair(client, host)) {
+			return false;
+		}
+		host->ConfigureHostHandshake(policy, 0, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+		if (!client->SendHandshakeRequest(request)) {
+			return false;
+		}
+		const bool rejected = WaitFor(
+		    [&]() {
+			    host->Update();
+			    client->Update();
+			    return client->GetState() == NetConnection::State::Rejected && host->GetState() == NetConnection::State::Rejected;
+		    },
+		    1000);
+		return rejected && client->HasReject() && client->GetRejectReason() == expected && host->HasReject() && host->GetRejectReason() == expected;
+	}
+
+	void TestHandshakeRejectReasons() {
+		const auto basePolicy = MakePolicy();
+		const auto baseRequest = MakeRequest();
+		bool allOk = true;
+		{
+			auto request = baseRequest;
+			request.ProtocolVersion = 2;
+			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::VersionMismatch);
+		}
+		{
+			auto request = baseRequest;
+			request.GameVersion = "0.0.1";
+			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::GameVersionMismatch);
+		}
+		{
+			auto request = baseRequest;
+			request.ActivityName = "OtherActivity";
+			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::ActivityMismatch);
+		}
+		{
+			auto request = baseRequest;
+			request.ScenarioName = "OtherScenario";
+			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::ScenarioMismatch);
+		}
+		{
+			auto request = baseRequest;
+			request.ModManifestDigest[0] = 1;
+			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::ModMismatch);
+		}
+		{
+			auto policy = basePolicy;
+			policy.CurrentPlayerCount = policy.MaxPlayers;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::Full);
+		}
+		{
+			auto policy = basePolicy;
+			policy.PasswordRequired = true;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::PasswordRequired);
+		}
+		{
+			auto policy = basePolicy;
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::AuthFailed;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::AuthFailed);
+		}
+		{
+			auto policy = basePolicy;
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::ProtocolError;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::ProtocolError);
+		}
+		{
+			auto policy = basePolicy;
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::Timeout;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::Timeout);
+		}
+		{
+			auto policy = basePolicy;
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+			allOk = allOk && RunRejectCase(policy, baseRequest, NetProtocol::HandshakeRejectReason::ShuttingDown);
+		}
+		Check(allOk, "loopback handshake returns every typed reject reason (11 cases)");
+	}
+
+	void TestDuplicateHandshake() {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+			Check(false, "duplicate handshake after Established is rejected as ProtocolError");
+			return;
+		}
+		std::vector<uint8_t> payload;
+		const bool encoded = NetProtocol::EncodeHandshakeRequestPayload(MakeRequest(), payload);
+		const bool sent = encoded && client->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), payload);
+		const bool rejected = sent && WaitFor(
+		                                  [&]() {
+			                                  host->Update();
+			                                  client->Update();
+			                                  return host->GetState() == NetConnection::State::ProtocolError && client->GetState() == NetConnection::State::Rejected;
+		                                  },
+		                                  1000);
+		Check(rejected && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::ProtocolError && client->GetRejectReason() == NetProtocol::HandshakeRejectReason::ProtocolError, "duplicate handshake after Established is rejected as ProtocolError");
+	}
+
+	void TestRawFraming() {
+		{
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			if (!CreateRawHostPair(rawClient, host, MakePolicy())) {
+				Check(false, "fragmented TCP handshake frame reassembled across reads");
+				Check(false, "host sends a valid HandshakeResponse frame");
+				Check(false, "coalesced Ping frames in one TCP read are processed in order");
+				return;
+			}
+			std::vector<uint8_t> frame;
+			const bool frameBuilt = BuildHandshakeFrame(MakeRequest(), frame) && frame.size() > 12;
+			bool fragmentedOk = frameBuilt && RawSendAll(*rawClient, frame.data(), 2);
+			host->Update();
+			fragmentedOk = fragmentedOk && host->GetState() == NetConnection::State::Handshaking;
+			fragmentedOk = fragmentedOk && RawSendAll(*rawClient, frame.data() + 2, 4);
+			host->Update();
+			fragmentedOk = fragmentedOk && host->GetState() == NetConnection::State::Handshaking;
+			fragmentedOk = fragmentedOk && RawSendAll(*rawClient, frame.data() + 6, frame.size() - 6);
+			const bool established = fragmentedOk && WaitFor(
+			                                             [&]() {
+				                                             host->Update();
+				                                             return host->GetState() == NetConnection::State::Established;
+			                                             },
+			                                             1000);
+			Check(fragmentedOk && established, "fragmented TCP handshake frame reassembled across reads");
+
+			std::vector<uint8_t> rawBuffer;
+			uint16_t responseType = 0;
+			std::vector<uint8_t> responsePayload;
+			const bool gotResponse = RawReceiveFrame(*rawClient, rawBuffer, responseType, responsePayload, 1000);
+			NetProtocol::HandshakeResponse decodedResponse;
+			const bool responseOk = gotResponse && responseType == static_cast<uint16_t>(NetProtocol::MessageType::HandshakeResponse) && NetProtocol::DecodeHandshakeResponsePayload(Bytes(responsePayload), decodedResponse) && decodedResponse.AssignedSlot == 0 && decodedResponse.SessionToken == 0x55667788U;
+			Check(responseOk, "host sends a valid HandshakeResponse frame");
+
+			NetProtocol::PingMessage pingOne;
+			pingOne.Sequence = 11;
+			pingOne.SentTimestampUs = 1000;
+			NetProtocol::PingMessage pingTwo;
+			pingTwo.Sequence = 12;
+			pingTwo.SentTimestampUs = 2000;
+			std::vector<uint8_t> pingOnePayload;
+			std::vector<uint8_t> pingTwoPayload;
+			std::vector<uint8_t> pingOneFrame;
+			std::vector<uint8_t> pingTwoFrame;
+			std::vector<uint8_t> combined;
+			const bool built = NetProtocol::EncodePingPayload(pingOne, pingOnePayload) && NetProtocol::EncodePingPayload(pingTwo, pingTwoPayload) && NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingOnePayload.data(), pingOnePayload.size(), pingOneFrame) && NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingTwoPayload.data(), pingTwoPayload.size(), pingTwoFrame);
+			if (built) {
+				combined.insert(combined.end(), pingOneFrame.begin(), pingOneFrame.end());
+				combined.insert(combined.end(), pingTwoFrame.begin(), pingTwoFrame.end());
+			}
+			const bool coalescedSent = built && RawSendAll(*rawClient, combined.data(), combined.size());
+			uint16_t pongTypeOne = 0;
+			uint16_t pongTypeTwo = 0;
+			std::vector<uint8_t> pongPayloadOne;
+			std::vector<uint8_t> pongPayloadTwo;
+			bool pongReceivedOne = false;
+			bool pongReceivedTwo = false;
+			const bool coalescedPumped = coalescedSent && WaitFor(
+			                                                  [&]() {
+				                                                  host->Update();
+				                                                  if (!pongReceivedOne) {
+					                                                  pongReceivedOne = RawReceiveFrame(*rawClient, rawBuffer, pongTypeOne, pongPayloadOne, 0);
+				                                                  }
+				                                                  if (pongReceivedOne && !pongReceivedTwo) {
+					                                                  pongReceivedTwo = RawReceiveFrame(*rawClient, rawBuffer, pongTypeTwo, pongPayloadTwo, 0);
+				                                                  }
+				                                                  return pongReceivedTwo;
+			                                                  },
+			                                                  1000);
+			NetProtocol::PongMessage pongOne;
+			NetProtocol::PongMessage pongTwo;
+			const bool coalescedOk = coalescedPumped && pongReceivedOne && pongReceivedTwo && pongTypeOne == static_cast<uint16_t>(NetProtocol::MessageType::Pong) && pongTypeTwo == static_cast<uint16_t>(NetProtocol::MessageType::Pong) && NetProtocol::DecodePongPayload(Bytes(pongPayloadOne), pongOne) && NetProtocol::DecodePongPayload(Bytes(pongPayloadTwo), pongTwo) && pongOne.Sequence == 11 && pongTwo.Sequence == 12;
+			Check(coalescedOk, "coalesced Ping frames in one TCP read are processed in order");
+		}
+
+		{
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			bool ok = CreateRawHostPair(rawClient, host, MakePolicy());
+			std::vector<uint8_t> frame;
+			ok = ok && BuildHandshakeFrame(MakeRequest(), frame);
+			ok = ok && RawSendAll(*rawClient, frame.data(), 5);
+			if (ok) {
+				host->Update();
+			}
+			const bool stillHandshaking = ok && host->GetState() == NetConnection::State::Handshaking;
+			if (ok) {
+				rawClient->Close();
+			}
+			const bool closed = ok && WaitFor(
+			                              [&]() {
+				                              host->Update();
+				                              return host->GetState() == NetConnection::State::Closed;
+			                              },
+			                              500);
+			Check(stillHandshaking && closed, "truncated TCP stream closes cleanly when peer closes");
+		}
+
+		{
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			const bool created = CreateRawHostPair(rawClient, host, MakePolicy());
+			const uint8_t oversizeHeader[NetProtocol::c_FrameHeaderBytes] = {0x01, 0x00, 0x01, 0x00, 0x01, 0x02};
+			const bool sent = created && RawSendAll(*rawClient, oversizeHeader, sizeof(oversizeHeader));
+			const bool protocolError = sent && WaitFor(
+			                                       [&]() {
+				                                       host->Update();
+				                                       return host->GetState() == NetConnection::State::ProtocolError;
+			                                       },
+			                                       500);
+			Check(protocolError, "oversize frame header fails closed with ProtocolError");
+		}
+
+		{
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			const bool created = CreateRawHostPair(rawClient, host, MakePolicy());
+			const std::vector<uint8_t> unknownPayload = {1, 2};
+			std::vector<uint8_t> unknownFrame;
+			const bool built = NetProtocol::EncodeFrame(0x7777, unknownPayload.data(), unknownPayload.size(), unknownFrame);
+			const bool sent = created && built && RawSendAll(*rawClient, unknownFrame.data(), unknownFrame.size());
+			const bool protocolError = sent && WaitFor(
+			                                       [&]() {
+				                                       host->Update();
+				                                       return host->GetState() == NetConnection::State::ProtocolError;
+			                                       },
+			                                       500);
+			Check(protocolError, "unknown message ID frame fails closed with ProtocolError");
+		}
+
+		{
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			const bool created = CreateRawHostPair(rawClient, host, MakePolicy());
+			NetProtocol::NetWriter badNameWriter;
+			badNameWriter.WriteU32(NetProtocol::c_ProtocolMagic);
+			badNameWriter.WriteU16(NetProtocol::c_ProtocolVersion);
+			badNameWriter.WriteString(c_VersionString, NetProtocol::c_MaxGameVersionBytes);
+			badNameWriter.WriteString("NetTest", NetProtocol::c_MaxActivityNameBytes);
+			badNameWriter.WriteString("NetTestArena", NetProtocol::c_MaxScenarioNameBytes);
+			badNameWriter.WriteU16(2);
+			const uint8_t badNameBytes[2] = {0xFF, 0xFE};
+			badNameWriter.WriteBytes(badNameBytes, 2);
+			NetProtocol::ModManifestDigest zeroDigest{};
+			badNameWriter.WriteDigest(zeroDigest);
+			badNameWriter.WriteU64(0);
+			std::vector<uint8_t> badFrame;
+			const bool built = NetProtocol::EncodeFrame(static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), badNameWriter.GetData().data(), badNameWriter.GetSize(), badFrame);
+			const bool sent = created && built && RawSendAll(*rawClient, badFrame.data(), badFrame.size());
+			const bool protocolError = sent && WaitFor(
+			                                       [&]() {
+				                                       host->Update();
+				                                       return host->GetState() == NetConnection::State::ProtocolError;
+			                                       },
+			                                       500);
+			Check(protocolError, "bad UTF-8 handshake request fails closed with ProtocolError");
+		}
+	}
+
+	void TestRateLimitAndBackpressure() {
+		{
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+				Check(false, "rate-limit flood transitions connection to RateLimited");
+			} else {
+				host->SetInboundRateLimit(4, 0);
+				for (uint32_t sequence = 1; sequence <= 6; ++sequence) {
+					client->SendPing(sequence);
+				}
+				client->Update();
+				const bool rateLimited = WaitFor(
+				    [&]() {
+					    host->Update();
+					    return host->GetState() == NetConnection::State::RateLimited;
+				    },
+				    1000);
+				Check(rateLimited, "rate-limit flood transitions connection to RateLimited");
+			}
+		}
+		{
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+				Check(false, "send queue backpressure rejects frames beyond 256 KiB bound");
+			} else {
+				const std::vector<uint8_t> largePayload(NetProtocol::c_MaxMessagePayloadBytes, 0x5A);
+				const bool first = client->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Ping), largePayload);
+				const bool second = client->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Ping), largePayload);
+				const bool third = client->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Ping), largePayload);
+				const bool fourth = client->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Ping), largePayload);
+				const size_t expectedPending = 3 * (NetProtocol::c_FrameHeaderBytes + largePayload.size());
+				Check(first && second && third && !fourth && client->GetPendingSendBytes() == expectedPending, "send queue backpressure rejects frames beyond 256 KiB bound");
+			}
+		}
+	}
+
+	void TestTimeoutAndRtt() {
+		bool timeoutOk = false;
+		NetSocket listener;
+		if (listener.Listen(0, true)) {
+			const uint16_t port = listener.GetLocalPort();
+			auto idleClient = std::make_unique<NetConnection>();
+			idleClient->SetHandshakeTimeoutMs(20);
+			if (port != 0 && idleClient->Connect(NetAddress::FromLoopback(port), 1000)) {
+				std::unique_ptr<NetSocket> accepted;
+				WaitFor(
+				    [&]() {
+					    accepted = listener.Accept();
+					    return accepted != nullptr;
+				    },
+				    1000);
+				if (accepted) {
+					timeoutOk = WaitFor(
+					    [&]() {
+						    idleClient->Update();
+						    return idleClient->GetState() == NetConnection::State::TimedOut;
+					    },
+					    500);
+				}
+			}
+		}
+		Check(timeoutOk, "handshake timeout expires with bounded time and closes connection");
+
+		bool heartbeatTimeoutOk = false;
+		{
+			std::unique_ptr<NetConnection> hbClient;
+			std::unique_ptr<NetConnection> hbHost;
+			if (EstablishConnectionPair(hbClient, hbHost, MakePolicy(), MakeRequest())) {
+				hbClient->SetHeartbeatIntervalMs(0);
+				hbClient->SetHeartbeatTimeoutMs(30);
+				heartbeatTimeoutOk = WaitFor(
+				    [&]() {
+					    hbClient->Update();
+					    return hbClient->GetState() == NetConnection::State::TimedOut;
+				    },
+				    500);
+			}
+		}
+		Check(heartbeatTimeoutOk, "heartbeat timeout expires after inactivity and closes connection");
+
+		bool connectRefusedOk = false;
+		{
+			NetSocket closedListener;
+			if (closedListener.Listen(0, true)) {
+				const uint16_t closedPort = closedListener.GetLocalPort();
+				closedListener.Close();
+				if (closedPort != 0) {
+					auto refused = std::make_unique<NetConnection>();
+					const auto startTime = std::chrono::steady_clock::now();
+					const bool connected = refused->Connect(NetAddress::FromLoopback(closedPort), 200);
+					const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+					connectRefusedOk = !connected && refused->GetState() == NetConnection::State::Closed && elapsedMs < 2000;
+				}
+			}
+		}
+		Check(connectRefusedOk, "connect to closed loopback port fails bounded with Closed state");
+
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+			Check(false, "integer RTT/jitter probe updates bounded microsecond values");
+			return;
+		}
+		const bool pingSent = client->SendPing(42);
+		const bool gotSample = pingSent && WaitFor(
+		                                       [&]() {
+			                                       host->Update();
+			                                       client->Update();
+			                                       return client->HasRttSample();
+		                                       },
+		                                       1000);
+		Check(gotSample && client->GetRttMicroseconds() <= 2000000U && client->GetJitterMicroseconds() <= 2000000U, "integer RTT/jitter probe updates bounded microsecond values");
+	}
+
+	void TestPingPongHardening() {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+			Check(false, "unsolicited Pong before Ping is ignored and does not poison RTT");
+			Check(false, "Ping/Pong matching sequence and echoed timestamp updates bounded RTT");
+			Check(false, "tampered Pong timestamp is ignored and does not poison RTT");
+			Check(false, "multi-sample Ping/Pong EWMA stays bounded over consecutive rounds");
+			return;
+		}
+		NetProtocol::PongMessage unsolicited;
+		unsolicited.Sequence = 0;
+		unsolicited.EchoedTimestampUs = 0;
+		std::vector<uint8_t> unsolicitedPayload;
+		const bool unsolicitedQueued = NetProtocol::EncodePongPayload(unsolicited, unsolicitedPayload) && host->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Pong), unsolicitedPayload);
+		bool unsolicitedPumped = unsolicitedQueued;
+		for (int iteration = 0; iteration < 50 && unsolicitedPumped; ++iteration) {
+			host->Update();
+			client->Update();
+			SleepOneMs();
+		}
+		Check(unsolicitedPumped && !client->HasRttSample() && !client->HasOutstandingPing() && client->GetRttMicroseconds() == 0 && client->GetJitterMicroseconds() == 0, "unsolicited Pong before Ping is ignored and does not poison RTT");
+
+		const bool pingSent = client->SendPing(42);
+		const bool pingOutstanding = pingSent && client->HasOutstandingPing();
+		const bool gotSample = pingOutstanding && WaitFor(
+		                                              [&]() {
+			                                              host->Update();
+			                                              client->Update();
+			                                              return client->HasRttSample() && !client->HasOutstandingPing();
+		                                              },
+		                                              1000);
+		const bool firstBounded = gotSample && client->GetRttMicroseconds() <= 2000000U && client->GetJitterMicroseconds() <= 2000000U;
+		Check(firstBounded, "Ping/Pong matching sequence and echoed timestamp updates bounded RTT");
+
+		// Matching sequence but mismatched echoed timestamp must be ignored (RTT unchanged, Ping stays outstanding).
+		const uint32_t rttBeforeMismatch = client->GetRttMicroseconds();
+		const uint32_t jitterBeforeMismatch = client->GetJitterMicroseconds();
+		const bool mismatchPingSent = firstBounded && client->SendPing(44);
+		const bool mismatchOutstanding = mismatchPingSent && client->HasOutstandingPing();
+		NetProtocol::PongMessage mismatched;
+		mismatched.Sequence = 44;
+		mismatched.EchoedTimestampUs = 0xDEADULL;
+		std::vector<uint8_t> mismatchedPayload;
+		const bool mismatchQueued = mismatchOutstanding && NetProtocol::EncodePongPayload(mismatched, mismatchedPayload) && host->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::Pong), mismatchedPayload);
+		bool mismatchPumped = mismatchQueued;
+		if (mismatchPumped) {
+			host->Update(); // flush the mismatched Pong (client Ping is still queued locally)
+			client->Update(); // flush client Ping, consume mismatched Pong -> ignored
+			const bool mismatchIgnored = client->GetRttMicroseconds() == rttBeforeMismatch && client->GetJitterMicroseconds() == jitterBeforeMismatch && client->HasOutstandingPing();
+			mismatchPumped = mismatchIgnored && WaitFor(
+			                                        [&]() {
+				                                        host->Update();
+				                                        client->Update();
+				                                        return !client->HasOutstandingPing();
+			                                        },
+			                                        1000);
+		}
+		Check(mismatchPumped && client->GetRttMicroseconds() <= 2000000U && client->GetJitterMicroseconds() <= 2000000U, "tampered Pong timestamp is ignored and does not poison RTT");
+
+		const bool secondSent = firstBounded && client->SendPing(43);
+		const bool secondOutstanding = secondSent && client->HasOutstandingPing();
+		const bool secondPumped = secondOutstanding && WaitFor(
+		                                                   [&]() {
+			                                                   host->Update();
+			                                                   client->Update();
+			                                                   return !client->HasOutstandingPing();
+		                                                   },
+		                                                   1000);
+		Check(secondPumped && client->HasRttSample() && client->GetRttMicroseconds() <= 2000000U && client->GetJitterMicroseconds() <= 2000000U, "multi-sample Ping/Pong EWMA stays bounded over consecutive rounds");
+	}
+
+	void TestConnectionReuseAfterReject() {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!CreateConnectionPair(client, host)) {
+			Check(false, "handshake reject clears pending send bytes");
+			Check(false, "reused NetConnection starts with clean session state");
+			Check(false, "reused NetConnection completes a fresh handshake");
+			return;
+		}
+		host->ConfigureHostHandshake(MakePolicy(), 0, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+		auto badRequest = MakeRequest();
+		badRequest.GameVersion = "0.0.1";
+		const bool sent = client->SendHandshakeRequest(badRequest);
+		const bool rejected = sent && WaitFor(
+		                                  [&]() {
+			                                  host->Update();
+			                                  client->Update();
+			                                  return client->GetState() == NetConnection::State::Rejected && host->GetState() == NetConnection::State::Rejected;
+		                                  },
+		                                  1000);
+		Check(rejected && client->GetPendingSendBytes() == 0 && host->GetPendingSendBytes() == 0, "handshake reject clears pending send bytes");
+
+		NetSocket listener;
+		const bool listenOk = listener.Listen(0, true);
+		const uint16_t port = listenOk ? listener.GetLocalPort() : 0;
+		const bool reconnect = port != 0 && client->Connect(NetAddress::FromLoopback(port), 1000);
+		std::unique_ptr<NetSocket> accepted;
+		if (reconnect) {
+			WaitFor(
+			    [&]() {
+				    accepted = listener.Accept();
+				    return accepted != nullptr;
+			    },
+			    1000);
+		}
+		listener.Close();
+		const bool cleanState = reconnect && client->GetState() == NetConnection::State::Handshaking && client->GetAssignedSlot() == 0 && client->GetSessionToken() == 0 && client->GetUdpPort() == NetProtocol::c_DefaultPort && client->GetHostNonce() == 0 && client->GetRttMicroseconds() == 0 && client->GetJitterMicroseconds() == 0 && !client->HasRttSample() && !client->HasReject() && client->GetRejectDetail().empty() && client->GetPendingSendBytes() == 0;
+		Check(cleanState, "reused NetConnection starts with clean session state");
+
+		bool reestablished = false;
+		if (accepted && reconnect) {
+			auto newHost = std::make_unique<NetConnection>();
+			newHost->SetHeartbeatIntervalMs(0);
+			newHost->AttachAcceptedSocket(std::move(accepted));
+			newHost->ConfigureHostHandshake(MakePolicy(), 5, 0xC0DEC0DEU, NetProtocol::c_DefaultPort, 0x0102030405060708ULL);
+			const bool requestSent = client->SendHandshakeRequest(MakeRequest());
+			reestablished = requestSent && WaitFor([&]() {
+				                newHost->Update();
+				                client->Update();
+				                return client->IsEstablished() && newHost->IsEstablished();
+			                },
+			                                       1000) &&
+			                client->GetAssignedSlot() == 5 && client->GetSessionToken() == 0xC0DEC0DEU && client->GetUdpPort() == NetProtocol::c_DefaultPort && !client->HasRttSample() && !client->HasReject();
+		}
+		Check(reestablished, "reused NetConnection completes a fresh handshake");
+	}
+
+	void TestUdpBinding() {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+			Check(false, "UDP input packet send/recv succeeds with bound token");
+			return;
+		}
+		const bool bindOk = host->BindUdpSocket(0, true) && client->BindUdpSocket(0, true);
+		const uint16_t hostPort = host->GetLocalUdpPort();
+		const uint16_t clientPort = client->GetLocalUdpPort();
+		Check(bindOk && hostPort != 0 && clientPort != 0, "UDP input sockets bind ephemeral ports");
+		if (!bindOk || hostPort == 0 || clientPort == 0) {
+			return;
+		}
+		const uint32_t token = client->GetSessionToken();
+		const bool endpointOk = token != 0 && host->BindUdpEndpoint(NetAddress::FromLoopback(clientPort), token) && client->BindUdpEndpoint(NetAddress::FromLoopback(hostPort), token);
+		Check(endpointOk, "UDP endpoints bind peer address and session token");
+		if (!endpointOk) {
+			return;
+		}
+		const uint8_t payload[5] = {10, 20, 30, 40, 50};
+		bool sent = client->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload));
+		if (!sent) {
+			WaitFor(
+			    [&]() {
+				    sent = client->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload));
+				    return sent;
+			    },
+			    100);
+		}
+		uint16_t receivedType = 0;
+		std::vector<uint8_t> receivedPayload;
+		NetConnection::UdpReceiveStatus receiveStatus = NetConnection::UdpReceiveStatus::None;
+		const bool received = WaitFor(
+		    [&]() {
+			    receiveStatus = host->PollUdp(receivedType, receivedPayload);
+			    return receiveStatus == NetConnection::UdpReceiveStatus::Received;
+		    },
+		    500);
+		Check(sent && received && receivedType == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket) && receivedPayload.size() == 5 && receivedPayload[4] == 50, "UDP input packet send/recv succeeds with bound token");
+
+		NetSocket rawUdp;
+		const bool rawBind = rawUdp.BindUdp(0, true, false);
+		Check(rawBind, "raw UDP test socket binds an ephemeral port");
+		if (!rawBind) {
+			return;
+		}
+		const NetAddress hostEndpoint = NetAddress::FromLoopback(hostPort);
+		auto expectUdpReject = [&](NetConnection::UdpReceiveStatus expected, const std::string& description) {
+			uint16_t type = 0;
+			std::vector<uint8_t> polledPayload;
+			NetConnection::UdpReceiveStatus status = NetConnection::UdpReceiveStatus::None;
+			const bool ok = WaitFor(
+			                    [&]() {
+				                    status = host->PollUdp(type, polledPayload);
+				                    return status != NetConnection::UdpReceiveStatus::None;
+			                    },
+			                    500) &&
+			                status == expected;
+			Check(ok, description);
+		};
+		{
+			std::vector<uint8_t> packet;
+			const bool encoded = NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), token ^ 1U, payload, sizeof(payload), packet);
+			const bool rawSent = encoded && RawSendTo(rawUdp, hostEndpoint, packet.data(), packet.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedToken, "UDP token mismatch is rejected");
+			} else {
+				Check(false, "UDP token mismatch is rejected");
+			}
+		}
+		{
+			std::vector<uint8_t> packet;
+			const bool encoded = NetProtocol::EncodeUdpPacket(0x7777, token, payload, sizeof(payload), packet);
+			const bool rawSent = encoded && RawSendTo(rawUdp, hostEndpoint, packet.data(), packet.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedUnknownType, "unknown UDP type is rejected");
+			} else {
+				Check(false, "unknown UDP type is rejected");
+			}
+		}
+		{
+			std::vector<uint8_t> packet;
+			const bool encoded = NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), token, payload, sizeof(payload), packet);
+			const bool rawSent = encoded && RawSendTo(rawUdp, hostEndpoint, packet.data(), packet.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedSource, "UDP source endpoint mismatch is rejected");
+			} else {
+				Check(false, "UDP source endpoint mismatch is rejected");
+			}
+		}
+		{
+			const uint8_t junk[4] = {1, 2, 3, 4};
+			const bool rawSent = RawSendTo(rawUdp, hostEndpoint, junk, sizeof(junk));
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedMalformed, "malformed UDP packet is rejected");
+			} else {
+				Check(false, "malformed UDP packet is rejected");
+			}
+		}
+		{
+			const std::vector<uint8_t> oversized(NetProtocol::c_MaxUdpPacketBytes + 1, 0xAA);
+			const bool rawSent = RawSendTo(rawUdp, hostEndpoint, oversized.data(), oversized.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedMalformed, "oversize UDP datagram is rejected");
+			} else {
+				Check(false, "oversize UDP datagram is rejected");
+			}
+		}
+		{
+			const std::vector<uint8_t> oversize1400(1400, 0x55);
+			const bool rawSent = RawSendTo(rawUdp, hostEndpoint, oversize1400.data(), oversize1400.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedMalformed, "1400-byte UDP datagram is rejected as malformed");
+			} else {
+				Check(false, "1400-byte UDP datagram is rejected as malformed");
+			}
+		}
+		{
+			const std::vector<uint8_t> oversize3000(3000, 0x77);
+			const bool rawSent = RawSendTo(rawUdp, hostEndpoint, oversize3000.data(), oversize3000.size());
+			if (rawSent) {
+				expectUdpReject(NetConnection::UdpReceiveStatus::RejectedMalformed, "3000-byte UDP datagram is rejected as malformed");
+			} else {
+				Check(false, "3000-byte UDP datagram is rejected as malformed");
+			}
+		}
+
+		// Terminal transitions must clear the bound UDP endpoint and stop accepting/sending UDP input.
+		client->RequestDisconnect(0, "done");
+		const bool hostDisconnected = WaitFor(
+		    [&]() {
+			    host->Update();
+			    return host->GetState() == NetConnection::State::Closed;
+		    },
+		    500);
+		client->Update();
+		uint16_t clientTerminalType = 0;
+		std::vector<uint8_t> clientTerminalPayload;
+		const NetConnection::UdpReceiveStatus clientTerminalPoll = client->PollUdp(clientTerminalType, clientTerminalPayload);
+		uint16_t hostTerminalType = 0;
+		std::vector<uint8_t> hostTerminalPayload;
+		const NetConnection::UdpReceiveStatus hostTerminalPoll = host->PollUdp(hostTerminalType, hostTerminalPayload);
+		const bool terminalCleared = client->GetState() == NetConnection::State::Closed && hostDisconnected && !client->HasUdpEndpointBinding() && !host->HasUdpEndpointBinding() && !client->HasOutstandingPing() && !host->HasOutstandingPing() && clientTerminalPoll == NetConnection::UdpReceiveStatus::None && hostTerminalPoll == NetConnection::UdpReceiveStatus::None && clientTerminalPayload.empty() && hostTerminalPayload.empty() && !client->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload)) && !host->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload));
+		Check(terminalCleared, "terminal disconnect clears UDP endpoint binding and rejects UDP send/poll");
+	}
+
+	void TestFuzzVectors() {
+		uint32_t randomState = 0x12345678U;
+		auto nextRandom = [&randomState]() {
+			randomState ^= randomState << 13;
+			randomState ^= randomState >> 17;
+			randomState ^= randomState << 5;
+			return randomState;
+		};
+		bool protocolFuzzOk = true;
+		for (int iteration = 0; iteration < 200; ++iteration) {
+			const size_t length = static_cast<size_t>(nextRandom() % 300U);
+			std::vector<uint8_t> buffer(length);
+			for (size_t index = 0; index < length; ++index) {
+				buffer[index] = static_cast<uint8_t>(nextRandom() & 0xFFU);
+			}
+			const std::span<const uint8_t> span = Bytes(buffer);
+			NetProtocol::HandshakeRequest request;
+			NetProtocol::HandshakeResponse response;
+			NetProtocol::HandshakeReject reject;
+			NetProtocol::PingMessage ping;
+			NetProtocol::PongMessage pong;
+			NetProtocol::DisconnectMessage disconnect;
+			NetProtocol::UdpHeader udpHeader;
+			const uint8_t* udpPayload = nullptr;
+			size_t udpPayloadSize = 0;
+			uint16_t frameType = 0;
+			uint32_t frameLength = 0;
+			NetProtocol::DecodeHandshakeRequestPayload(span, request);
+			NetProtocol::DecodeHandshakeResponsePayload(span, response);
+			NetProtocol::DecodeHandshakeRejectPayload(span, reject);
+			NetProtocol::DecodePingPayload(span, ping);
+			NetProtocol::DecodePongPayload(span, pong);
+			NetProtocol::DecodeDisconnectPayload(span, disconnect);
+			if (NetProtocol::DecodeUdpPacket(span, udpHeader, udpPayload, udpPayloadSize)) {
+				protocolFuzzOk = protocolFuzzOk && udpPayloadSize <= NetProtocol::c_MaxUdpPayloadBytes;
+			}
+			if (NetProtocol::DecodeFrameHeader(buffer.data(), buffer.size(), frameType, frameLength)) {
+				protocolFuzzOk = protocolFuzzOk && frameLength <= NetProtocol::c_MaxMessagePayloadBytes;
+			}
+		}
+		Check(protocolFuzzOk, "deterministic malformed protocol fuzz vectors do not crash or over-allocate");
+
+		bool connectionFuzzOk = true;
+		for (int iteration = 0; iteration < 12; ++iteration) {
+			std::unique_ptr<NetSocket> rawClient;
+			std::unique_ptr<NetConnection> host;
+			if (!CreateRawHostPair(rawClient, host, MakePolicy())) {
+				connectionFuzzOk = false;
+				break;
+			}
+			const size_t length = 1 + static_cast<size_t>(nextRandom() % 128U);
+			std::vector<uint8_t> bytes(length);
+			for (size_t index = 0; index < length; ++index) {
+				bytes[index] = static_cast<uint8_t>(nextRandom() & 0xFFU);
+			}
+			RawSendAll(*rawClient, bytes.data(), bytes.size());
+			host->Update();
+			host->Update();
+			rawClient->Close();
+			host->Update();
+		}
+		Check(connectionFuzzOk, "malformed loopback streams are handled without crash or hang");
+	}
+
+} // namespace
+
+bool NetSelfTest::Run() {
+	s_AllPassed = true;
+	std::cout << "[netselftest] Starting Phase 4 network self-test\n";
+	if (!NetSocket::InitializeSockets()) {
+		Check(false, "socket runtime initializes");
+		std::cerr << "[netselftest] FAILED\n";
+		return false;
+	}
+	Check(true, "socket runtime initializes");
+	TestProtocolPrimitives();
+	TestSockets();
+	TestHandshakeAccept();
+	TestHandshakeRejectReasons();
+	TestDuplicateHandshake();
+	TestRawFraming();
+	TestRateLimitAndBackpressure();
+	TestTimeoutAndRtt();
+	TestPingPongHardening();
+	TestConnectionReuseAfterReject();
+	TestUdpBinding();
+	TestFuzzVectors();
+	NetSocket::ShutdownSockets();
+	Check(!NetSocket::AreSocketsInitialized(), "socket runtime shuts down cleanly");
+	std::cout << "[netselftest] " << (s_AllPassed ? "ALL CHECKS PASSED" : "FAILED") << "\n";
+	return s_AllPassed;
+}

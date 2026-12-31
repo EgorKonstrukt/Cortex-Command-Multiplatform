@@ -121,6 +121,18 @@
     <ClInclude Include="Source\System\SelfTest.h">
       <Filter>System</Filter>
     </ClInclude>
+    <ClInclude Include="Source\System\NetSocket.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\NetProtocol.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\NetConnection.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\NetSelfTest.h">
+      <Filter>System</Filter>
+    </ClInclude>
     <ClInclude Include="Source\System\InputScript.h">
       <Filter>System</Filter>
     </ClInclude>
@@ -767,6 +779,18 @@
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\SelfTest.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\NetSocket.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\NetProtocol.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\NetConnection.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\NetSelfTest.cpp">
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\InputScript.cpp">
