@@ -854,8 +854,14 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 		return;
 	}
 
+	// Phase 10 restart-only fallback: spectator toggle is disabled in the room; surface the visible reason.
+	if (control == m_ButtonSpectatorToggle) {
+		SetTransientStatus(MultiplayerMan::SpectatorPolicyReasonText());
+		return;
+	}
+
 	// Room slot editing controls.
-	const bool slotButton = control == m_ButtonTeamPrev || control == m_ButtonTeamNext || control == m_ButtonColorPrev || control == m_ButtonColorNext || control == m_ButtonReadyToggle || control == m_ButtonSpectatorToggle || control == m_ButtonAIToggle;
+	const bool slotButton = control == m_ButtonTeamPrev || control == m_ButtonTeamNext || control == m_ButtonColorPrev || control == m_ButtonColorNext || control == m_ButtonReadyToggle || control == m_ButtonAIToggle;
 	if (!slotButton) {
 		return;
 	}
@@ -898,8 +904,6 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 		color = static_cast<uint8_t>((color + 1U) % 16U);
 	} else if (control == m_ButtonReadyToggle) {
 		ready = !ready;
-	} else if (control == m_ButtonSpectatorToggle) {
-		spectator = !spectator;
 	}
 	bool ok = false;
 	if (m_Snapshot.IsHost) {
@@ -908,7 +912,9 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 		ok = g_MultiplayerMan.RequestLobbyUpdate(ready, team, color, spectator, slot.PlayerName);
 	}
 	if (!ok) {
-		SetTransientStatus(m_Snapshot.IsHost ? "Update rejected (full color palette or started)" : "Request failed");
+		const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
+		const std::string failure = DescribeFailure(snapshot);
+		SetTransientStatus(failure.empty() ? (m_Snapshot.IsHost ? "Update rejected (full color palette or started)" : "Request failed") : failure);
 	}
 	m_ForceRoomRefresh = true;
 }
@@ -1205,6 +1211,10 @@ void MultiplayerMenuGUI::RefreshStatus() {
 		if (!m_Snapshot.LocalManifestDigest.empty()) {
 			info += " | mods " + m_Snapshot.LocalManifestDigest.substr(0, 12);
 		}
+		if (m_Snapshot.State == LobbyState::Hosting || m_Snapshot.State == LobbyState::InLobby) {
+			// Phase 10 restart-only fallback: the disabled rejoin/spectator policy lives on the full-width room info line.
+			info += " | rejoin/spectator disabled (restart-only fallback)";
+		}
 		m_RoomInfoLabel->SetText(info);
 	}
 }
@@ -1447,7 +1457,9 @@ void MultiplayerMenuGUI::RefreshRosterList(bool force) {
 		m_ButtonReadyToggle->SetEnabled(canLocalEdit);
 	}
 	if (m_ButtonSpectatorToggle) {
-		m_ButtonSpectatorToggle->SetEnabled(canLocalEdit && m_SelectedSlot != 0);
+		// Phase 10 restart-only fallback: spectators are disabled; keep the control visible but disabled.
+		m_ButtonSpectatorToggle->SetEnabled(false);
+		m_ButtonSpectatorToggle->SetText("Spectator disabled");
 	}
 	if (m_ButtonAIToggle) {
 		m_ButtonAIToggle->SetEnabled(editable && m_Snapshot.IsHost && m_SelectedSlot != 0);

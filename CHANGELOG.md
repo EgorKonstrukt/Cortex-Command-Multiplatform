@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Phase 10 risk-gate fallback: **restart-only rejoin** (recorded in `.context/RESYNC-DECISION.md`; full snapshot+replay resync deferred). Mid-match/late joins are refused with the existing typed `HandshakeReject` reason `ShuttingDown` carrying the visible detail `rejoin disabled: restart-only fallback (Phase 10); host must restart the match` (no slot/roster mutation); spectators are refused in lobby updates/`StartMatchFromLobby`/`HostUpdateLobbySlot` with the visible spectator-disabled detail; the lobby UI disables the spectator toggle with visible text and the `NetGameActivity` overlay appends `(rejoin disabled - restart match)` after AI takeover / clean match end. A dropped slot stays deterministic AI after the Phase 7 10 s grace, and the host restarts a fresh lobby/match.
+- `AdmissionPolicy::ForcedRejectDetail` (in-memory reject-detail override for `ForcedReject`, normalized/bounded to 128 bytes by `NetConnection::FailWithReject`; default `handshake rejected: <Reason>` unchanged) and `MultiplayerMan::RejoinPolicyReasonText()`/`SpectatorPolicyReasonText()`; host `handshake_reject` net log now includes the bounded detail.
+- `-headless -netselftest --resync` (13 additive fallback-contract checks; plain/fuzz/`--manifest`/`--modsync`/`--security` counts unchanged) and `Tools/net_rejoin_test.py` loopback e2e (`--fallback`, `--resync` alias, optional `--record-replay` replay audit); `scripts/build.ps1 -RunTests` runs the rejoin fallback smoke; CI/release Linux self-tests include `--resync`; `.context/NET-PROTOCOL.md` Section 17 and `Documentation/Multiplayer.md` "Rejoin, spectator, and restart-only fallback".
+
+### Changed
+
+- `MultiplayerMan::LobbyFailureReasonText(ShuttingDown)` and the lobby post-start reject detail now state that rejoin is disabled by the restart-only fallback (same `ShuttingDown` reason; protocol version stays 2, no new wire messages or reasons).
+
 ## [7.1.0] - 2026-12-31
 
 <details><summary><b>Added</b></summary>

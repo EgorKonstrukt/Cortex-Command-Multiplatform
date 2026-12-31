@@ -246,7 +246,7 @@ Typed reject reasons (`NetProtocol::HandshakeRejectReason`, 0..11):
 | 7 | `AuthFailed` | Authentication failed |
 | 8 | `ProtocolError` | Malformed/duplicate/oversize/unknown/rate-limited protocol data |
 | 9 | `Timeout` | Handshake/admission timeout |
-| 10 | `ShuttingDown` | Host is shutting down |
+| 10 | `ShuttingDown` | Host is shutting down; Phase 10: also the rejoin-disabled reason for late/mid-match joins and lobby post-start join attempts, with the fixed visible detail text (Section 17) |
 | 11 | `EncryptionRequired` | Host requires AEAD control + UDP MAC; plaintext/incapable client rejected |
 
 Unknown reason values are rejected on decode.
@@ -758,12 +758,16 @@ uses an explicit host-authority flag). Color collisions are resolved by
 `ResolveLobbyColorIndex(usedHumanColorMask, requested)` to the requested index when free, otherwise to
 the lowest free index from `PlayerColorTable` (`0..15`); full palette is rejected. The host only counts
 human active slots (excluding the slot itself) when resolving collisions. A spectator slot is a
-lobby-only flag in Phase 6: live spectator semantics are Phase 10, and the host refuses
-`StartMatchFromLobby` while a remote human spectator is present (spectators must clear the flag or
-leave). AI -> human conversion is unsupported in Phase 6 (`HostSetLobbySlotIsAI(slot, false)` on an AI
-slot returns false with a visible `LobbyFailure`/detail; no silent success). Remaining/reconnecting
-clients become AI after leaving; no hot-join after match start. `Revision` increments on every actual
-roster/selection change and on lobby state transitions (join/leave/start flags/matchRunning).
+lobby-only flag in Phase 6: live spectator semantics were deferred to Phase 10, whose risk gate chose
+the restart-only rejoin fallback (Section 17) - spectator requests are refused with the visible
+spectator-disabled detail (`LobbyError(InvalidRequest)` / `LobbyFailure`), the Phase 6 roster bit stays
+on the wire but can no longer be set, and the host still refuses `StartMatchFromLobby` while any
+remote human spectator is present. AI -> human conversion is unsupported in Phase 6
+(`HostSetLobbySlotIsAI(slot, false)` on an AI slot returns false with a visible `LobbyFailure`/detail;
+no silent success). Remaining/reconnecting clients become AI after leaving; no hot-join after match
+start (mid-match joins are rejected with `ShuttingDown` + the visible rejoin-disabled detail,
+Section 17). `Revision` increments on every actual roster/selection change and on lobby state
+transitions (join/leave/start flags/matchRunning).
 
 ### 10.2 `LobbyClientUpdate` (`0x0302`, client -> host)
 
@@ -849,7 +853,8 @@ logged to files or persisted.
   VersionMismatch, GameVersionMismatch, ActivityMismatch, ScenarioMismatch, ModMismatch, Full,
   PasswordRequired, AuthFailed, Refused, ProtocolError, ShuttingDown, HostLost, StartFailed,
   EncryptionRequired) and shown visibly in the lobby UI. Rejects: no free slot or `maxPlayers` reached
-  -> `Full`; start barrier begun or match started -> `ShuttingDown`; wrong game version ->
+  -> `Full`; start barrier begun or match started -> `ShuttingDown` with the fixed visible rejoin-
+  disabled/restart-only detail (Phase 10 fallback, Section 17); wrong game version ->
   `GameVersionMismatch`; wrong protocol/magic -> `VersionMismatch`; mod digest mismatch -> `ModMismatch`;
   password required -> `PasswordRequired`; wrong password proof -> `AuthFailed`; plaintext client to an
   encryption-required host -> `EncryptionRequired`; connect timeout -> `Timeout`; unexpected close ->
@@ -888,7 +893,10 @@ messages remain as in Section 8.9.
 
 ### 10.7 Phase 6 known limits
 
-- No resync/rejoin mid-match and no hot-join; no live spectator semantics (Phase 10); Phase 9 adds
+- No resync/rejoin mid-match and no hot-join; Phase 10's risk gate selected the restart-only rejoin
+  fallback (mid-match rejoin and spectators are disabled with visible typed reasons; a dropped slot
+  stays deterministic AI; host restarts a fresh lobby/match; recorded input logs remain auditable via
+  `-net-replay`) - see Section 17 and `.context/RESYNC-DECISION.md`. Phase 9 adds
   optional password challenge-response, AEAD control/UDP MAC secure mode, masked host/browser password
   fields and optional best-effort UPnP/NAT-PMP (`EnableUPnP` default false) - see Section 16; only
   `NetworkCompatible` activity presets whose scene matches and `GAScripted` excluded until audited;
@@ -1036,7 +1044,8 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   every 60-tick checksum boundary on Host/Client as a bounded liveness marker), `lobby_roster`, `start_config`,
   `order_issued`/`order_ack`/`order_received`/`slot_control`/`pause`/`resume`/`surrender`/`match_end`,
   `order_rejected` (`reason=late|window|cap`; client late/out-of-window/cap policy), `order_barrier_timeout`,
-  `grace_timeout`, `rtt_sample_timeout`, `nack_request`/`nack_retransmit`, `rate_limit`, `checksum_mismatch`,
+  `grace_timeout`, `handshake_reject` (includes the bounded reject `detail` for rejected late/mid-match
+  joins), `rtt_sample_timeout`, `nack_request`/`nack_retransmit`, `rate_limit`, `checksum_mismatch`,
   `stall`, `error` (`kind=fatal|replay_start`), `input_log_start`/`input_log_limit`/`input_log_stop`,
   `replay_start`/`replay_end`/`replay_mismatch`, `net_metrics` (only Host/Client sessions; includes observed
   `max_udp_sent_bytes`/`max_bundle_payload_bytes` and `bytes_scope=udp_input_lane`),
@@ -1801,3 +1810,96 @@ host mismatch rejection and parser metachar rejection.
   lockstep smoke with a per-run random env password and checks logs for
   `encrypted=1 login=challenge host_auth=password` events, no plaintext fallback and no password
   leak.
+
+## 17. Phase 10 restart-only rejoin fallback (risk-gate decision)
+
+Phase 10's risk gate (card 10, `.context/RESYNC-DECISION.md`) selected the card-allowed fallback:
+**restart-only rejoin**. No snapshot/replay resync is implemented or advertised, no resync/spectator
+message types are assigned, and the protocol version remains **2** (same-build required). The
+speculative snapshot+replay design (Lua/RNG state serialization, complete simulation snapshot,
+segmented input log, resync state machine) did not meet the determinism/bounds bar and is explicitly
+deferred.
+
+### 17.1 Observable behavior and policy
+
+- **Dropped human slot:** unchanged Phase 7 behavior. The host stalls visibly ("waiting for slot X"),
+  and after `c_GraceTimeoutMs = 10000 ms` issues the reliable tick-barriered
+  `SlotControlOrder(slot, AI, GraceTimeout, effectiveTick)` (Section 13.4). All peers apply the same
+  deterministic AI takeover at the explicit tick; the slot stays AI for the rest of the match. Logs:
+  `event=grace_timeout`, `event=order_issued kind=slot mode=AI`, `event=slot_control mode=AI`.
+- **Mid-match / late join:** disabled. The host accepts the TCP connection only far enough to answer
+  the handshake with the existing typed `HandshakeReject` (`ShuttingDown`, no new message type or
+  reason). The reject `detail` carries the fixed visible text
+  `rejoin disabled: restart-only fallback (Phase 10); host must restart the match` (bounded by the
+  existing 128-byte reject detail cap). No slot is assigned, no roster/start-participant state is
+  mutated, and the rejected peer is dropped immediately after the reject flush is attempted
+  (best-effort: `NetConnection::FlushSend` may stop early on `WouldBlock`; the peer is dropped
+  regardless). Lobby mode uses
+  the same reject reason/detail once `HostConfigSent`/`Started` is set; a pending handshake that
+  completes after start still gets `LobbyError(AlreadyStarted)` + disconnect as before. The host logs
+  `event=handshake_reject side=host reason=ShuttingDown detail=<...>`; the client fails fast with the
+  same visible detail (`NET: headless quit reason=fatal ... detail=host rejected connection:
+  ShuttingDown ...`; the lobby UI text for `LobbyFailureReason::ShuttingDown` also includes the
+  rejoin-disabled/restart-only wording).
+- **Spectators:** disabled. In an editable lobby, `LobbyClientUpdate` requests that set the spectator
+  flag are refused with `LobbyError(InvalidRequest)` whose detail is `spectators are disabled
+  (restart-only rejoin fallback; Phase 10)`; once `HostConfigSent`/`Started` is set the pre-existing
+  `LobbyError(AlreadyStarted)` rejection takes precedence (Section 10.5). `HostUpdateLobbySlot`,
+  `RequestLobbyUpdate` and `StartMatchFromLobby` refuse spectator requests with the same visible text
+  (`LobbyFailure::Refused`/`StartFailed` + detail) in editable lobby states; post-start update calls
+  return false without mutating lobby failure/detail. The Phase 6
+  `LobbyRoster`/`LobbyClientUpdate` spectator bit remains on the wire but can no longer be set; the
+  lobby UI disables the spectator toggle with visible text ("Spectator disabled" and the full-width
+  room info line "rejoin/spectator disabled (restart-only fallback)"). Spectators are not accepted
+  mid-match or at lobby start.
+- **Host restart:** the supported recovery is to end/leave the current match and start a fresh
+  lobby/match with the same activity, scenario, seed and SimConfig (`StartHostingLobby` /
+  `StartMatchFromLobby` via the UI, or the dedicated `-host`/`-net-host` CLI). A fresh match is a new
+  session (new session token/start tick); clients launch/join the new session normally.
+- **In-game overlay / UI:** with `AiControlledMask != 0` the palette-safe HUD overlay appends
+  `(rejoin disabled - restart match)` next to `AI/no-input slots`; a cleanly ended match shows
+  `Match ended - rejoin disabled, restart match`. No dead snapshot/resync UI exists.
+- **Offline audit:** the Phase 7 host input log (`-net-record-input`, Section 13.6) remains the audit
+  artifact for a recorded match; `-headless -net-replay <path>` verifies recorded checkpoints and the
+  final hash (`NET REPLAY OK ticks=<n> finalHash=<h>`), including applied `SlotControlOrder` AI
+  takeovers. The log remains whole-match, version 1, tick-0..FinalTick only (no seek/tick-range
+  resync API); bounds are 64 MiB file, 2,000,000 records, 4096 B uncompressed chunks, 8192 B stored
+  chunks, 2048 B record payloads.
+
+### 17.2 Implementation notes
+
+- `AdmissionPolicy::ForcedRejectDetail` (in-memory only, never on the wire by itself) lets the host
+  attach a fixed visible detail to an already-typed `ForcedReject`; `NetConnection::FailWithReject`
+  normalizes/truncates it to `c_MaxRejectDetailBytes = 128`. The override is applied only when the
+  rejection reason equals `*ForcedReject` and the detail is non-empty; every other rejection
+  (including when `ForcedReject` is unset) keeps the existing generated detail
+  `handshake rejected: <ReasonName>` unchanged (Phase 4-9 byte compatibility).
+- Stable helpers: `MultiplayerMan::RejoinPolicyReasonText()` and
+  `MultiplayerMan::SpectatorPolicyReasonText()`.
+- No new message IDs, no new `HandshakeRejectReason`, no new `LobbyErrorReason`, no snapshot or
+  input-log format change. Any future full resync must bump the protocol version and update this
+  section (Section 12 change control).
+- Known limits: no mid-match rejoin/spectator; no host migration; host loss still ends the match; a
+  dropped human becomes AI and cannot reclaim the slot; a restart discards in-match state (only the
+  recorded input log/replay remains).
+
+### 17.3 Tests
+
+- `-headless -netselftest --resync` (additive, 13 checks): protocol version stays 2 and no
+  snapshot/resync/spectator message IDs are assigned; visible policy texts and `ShuttingDown`
+  mapping; `ForcedReject` + `ForcedRejectDetail` delivers the exact detail to client and host; default
+  reject detail unchanged; oversized detail truncated to 128 bytes; reject encode rejects oversize
+  detail; `LobbyError` carries the spectator detail; 10 s grace constant; input log bounds/version.
+  Plain/fuzz/`--manifest`/`--modsync`/`--security` check counts are unchanged.
+- `Tools/net_rejoin_test.py --exe "<exe>" --fallback` (alias `--resync` prints the fallback decision
+  note): loopback headless host + client A run an indefinite match; mid-match client B join is
+  rejected fast with the visible rejoin-disabled detail while the host stays alive with no peer/slot
+  change; client A kill -> 10 s grace -> `grace_timeout`/`slot_control mode=AI` -> host keeps
+  advancing simulation ticks; restart-only flow starts a fresh host + client B with the same
+  activity/scenario/seed and completes `--ticks` with exit 0 and identical traces; optional
+  `--record-replay` records the restarted match input log and asserts `-headless -net-replay` prints
+  `NET REPLAY OK`.
+- `scripts/build.ps1 -RunTests` runs `--resync` in the network self-test and the rejoin fallback smoke
+  (`Tools/net_rejoin_test.py --fallback --ticks 600 --timeout 360`; `--timeout` is a single overall
+  deadline for the whole flow, tool default 300 s, normal run ~90-150 s); CI Linux and the release
+  Linux self-test invocations include `--resync`.

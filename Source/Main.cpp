@@ -151,6 +151,11 @@ static bool s_NetSelfTestModSync = true;
 static bool s_NetSelfTestSecurity = false;
 
 /// <summary>
+/// Phase 10: `-netselftest --resync` restart-only rejoin fallback contract checks requested.
+/// </summary>
+static bool s_NetSelfTestResync = false;
+
+/// <summary>
 /// Phase 8 headless scripted mod-sync test role (-net-modsync-test <role>), empty when not requested.
 /// </summary>
 static std::string s_ModSyncTestRole;
@@ -471,6 +476,8 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 			s_NetSelfTestModSync = true;
 		} else if (currentArg == "--security" || currentArg == "-security") {
 			s_NetSelfTestSecurity = true;
+		} else if (currentArg == "--resync" || currentArg == "-resync") {
+			s_NetSelfTestResync = true;
 		} else if (currentArg == "-net-sync-mods") {
 			s_NetConfig.AllowModSync = true;
 		} else if (currentArg == "-net-modsync-test") {
@@ -2087,7 +2094,7 @@ int main(int argc, char** argv) {
 	RTE::NetCrypto::WipeString(s_NetConfig.Password);
 
 	if (s_NetSelfTest) {
-		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz, s_NetSelfTestManifest, s_NetSelfTestModSync, s_NetSelfTestSecurity);
+		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz, s_NetSelfTestManifest, s_NetSelfTestModSync, s_NetSelfTestSecurity, s_NetSelfTestResync);
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();

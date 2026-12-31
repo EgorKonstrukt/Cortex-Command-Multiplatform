@@ -235,6 +235,8 @@ void NetGameActivity::RefreshNetworkOverlay() {
 					statusLine += (statusLine.back() == 's' ? " " : ",") + std::to_string(static_cast<int>(slot) + 1);
 				}
 			}
+			// Phase 10 restart-only fallback: a dropped human slot stays deterministic AI; rejoin is disabled.
+			statusLine += " (rejoin disabled - restart match)";
 		}
 		if (status.SurrenderedMask != 0) {
 			if (!statusLine.empty()) {

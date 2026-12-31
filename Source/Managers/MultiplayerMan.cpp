@@ -5163,6 +5163,11 @@ namespace RTE {
 						SendLobbyErrorToPeer(peer, NetProtocol::LobbyErrorReason::AlreadyStarted, "match start already requested");
 						return;
 					}
+					if ((update.RequestedFlags & NetProtocol::c_LobbyUpdateSpectator) != 0 && update.Spectator != 0) {
+						// Phase 10 restart-only fallback: spectators are disabled; refuse with a visible typed error.
+						SendLobbyErrorToPeer(peer, NetProtocol::LobbyErrorReason::InvalidRequest, MultiplayerMan::SpectatorPolicyReasonText());
+						return;
+					}
 					NetProtocol::LobbyErrorReason error = NetProtocol::LobbyErrorReason::None;
 					const uint32_t previousRevision = LobbyStateMessage.Revision;
 					if (!NetProtocol::ApplyLobbyClientUpdate(LobbyStateMessage, peer.Slot, update, error)) {
@@ -5698,9 +5703,13 @@ namespace RTE {
 				const bool closed = !it->Conn || IsClosedConnectionState(it->Conn->GetState());
 				const bool eraseEarly = closed && (!it->Established || it->LobbyRejectedAdmission || (!Config.LobbyMode && !HostConfigSent && !MatchStarted) || MatchEnded);
 				if (eraseEarly) {
-					if (Config.LobbyMode && it->Conn && it->Conn->HasReject()) {
-						++RejectedJoins;
-						RTE::NetLog::Instance().LogFields(0, "handshake_reject", {{"side", "host"}, {"reason", NetProtocol::HandshakeRejectReasonName(it->Conn->GetRejectReason())}});
+					if (it->Conn && it->Conn->HasReject() && (Config.LobbyMode || it->LobbyRejectedAdmission)) {
+						if (Config.LobbyMode) {
+							++RejectedJoins;
+						}
+						// Phase 10: rejected late/mid-match joins (rejected-admission peers) also log the stable
+						// visible reject reason/detail so tests and operators can audit fallback rejections.
+						RTE::NetLog::Instance().LogFields(0, "handshake_reject", {{"side", "host"}, {"reason", NetProtocol::HandshakeRejectReasonName(it->Conn->GetRejectReason())}, {"detail", it->Conn->GetRejectDetail()}});
 					}
 					it = Clients.erase(it);
 				} else {
@@ -5753,8 +5762,10 @@ namespace RTE {
 						policy.RequireEncryption = Config.RequireEncryption;
 						if (HostConfigSent || MatchStarted) {
 							// Typed late-join reject: accepted only to emit HandshakeReject(ShuttingDown); no slot
-							// is assigned and the peer is never added to the roster or start participants.
+							// is assigned, peer never joins roster/participants, and the reject flush is best-effort.
+							// Phase 10 restart-only fallback: tell the client rejoin is disabled and the host must restart.
 							policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+							policy.ForcedRejectDetail = MultiplayerMan::RejoinPolicyReasonText();
 							rejectAdmission = true;
 						} else {
 							const uint8_t totalSlots = std::clamp<uint8_t>(LobbyStateMessage.TotalSlots, 2, NetProtocol::c_MaxPlayers);
@@ -5778,34 +5789,37 @@ namespace RTE {
 						}
 					} else {
 						if (HostConfigSent || MatchStarted) {
-							// Never admit a late hot-join (e.g. into a slot freed by peer removal) once the start
-							// barrier has begun or the match is running; expected Phase 5 clients connected earlier.
-							NetCrypto::WipeString(policy.Password);
-							accepted->Close();
-							continue;
-						}
-						if (Clients.size() >= static_cast<size_t>(DesiredHumans - 1)) {
-							NetCrypto::WipeString(policy.Password);
-							accepted->Close();
-							continue;
-						}
-						for (uint8_t candidate = 1; candidate < DesiredHumans && candidate < NetProtocol::c_MaxPlayers; ++candidate) {
-							bool used = false;
-							for (const HostPeer& existing: Clients) {
-								if (existing.Slot == candidate) {
-									used = true;
+							// Phase 10 restart-only fallback: reject a late/mid-match join with a typed
+							// HandshakeReject(ShuttingDown) carrying the visible rejoin-disabled reason. The peer is
+							// accepted only to emit that reject: no slot is assigned, no roster/start state mutates
+							// and the peer is dropped once the reject flush is attempted (best-effort FlushSend).
+							policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+							policy.ForcedRejectDetail = MultiplayerMan::RejoinPolicyReasonText();
+							rejectAdmission = true;
+						} else {
+							if (Clients.size() >= static_cast<size_t>(DesiredHumans - 1)) {
+								NetCrypto::WipeString(policy.Password);
+								accepted->Close();
+								continue;
+							}
+							for (uint8_t candidate = 1; candidate < DesiredHumans && candidate < NetProtocol::c_MaxPlayers; ++candidate) {
+								bool used = false;
+								for (const HostPeer& existing: Clients) {
+									if (existing.Slot == candidate) {
+										used = true;
+										break;
+									}
+								}
+								if (!used) {
+									slot = candidate;
 									break;
 								}
 							}
-							if (!used) {
-								slot = candidate;
-								break;
+							if (slot == 0) {
+								NetCrypto::WipeString(policy.Password);
+								accepted->Close();
+								continue;
 							}
-						}
-						if (slot == 0) {
-							NetCrypto::WipeString(policy.Password);
-							accepted->Close();
-							continue;
 						}
 					}
 					// N2: per-source-IP pending-handshake quota (all hosts, plaintext and secure) plus the
@@ -5983,8 +5997,12 @@ namespace RTE {
 						if (Config.LobbyMode) {
 							OnLobbyPeerLeft(peer.Slot);
 						}
-					} else if (Config.LobbyMode && peer.Conn && peer.Conn->HasReject()) {
-						++RejectedJoins;
+					} else if (peer.Conn && peer.Conn->HasReject() && (Config.LobbyMode || peer.LobbyRejectedAdmission)) {
+						if (Config.LobbyMode) {
+							++RejectedJoins;
+						}
+						// Phase 10: audit rejected late/mid-match joins (rejected-admission peers) with reason/detail.
+						RTE::NetLog::Instance().LogFields(0, "handshake_reject", {{"side", "host"}, {"reason", NetProtocol::HandshakeRejectReasonName(peer.Conn->GetRejectReason())}, {"detail", peer.Conn->GetRejectDetail()}});
 					}
 					Clients.erase(Clients.begin() + static_cast<std::ptrdiff_t>(index));
 					continue;
@@ -6981,7 +6999,7 @@ std::string MultiplayerMan::GetOverlayMessage() const {
 		return "Network error: " + status.ErrorDetail;
 	}
 	if (status.MatchEnded) {
-		return "Match ended";
+		return "Match ended - rejoin disabled, restart match";
 	}
 	if (status.Paused) {
 		return "Paused by host order (slot " + FormatSlot(status.PauseSourceSlot) + " request)";
@@ -7398,11 +7416,14 @@ bool MultiplayerMan::HostUpdateLobbySlot(uint8_t slot, uint8_t team, uint8_t col
 	if (!entry) {
 		return false;
 	}
+	if (spectator) {
+		// Phase 10 restart-only fallback: spectators are disabled; visible typed detail, no roster change.
+		impl.LobbyFailure = LobbyFailureReason::Refused;
+		impl.LobbyErrorDetail = SpectatorPolicyReasonText();
+		return false;
+	}
 	const NetProtocol::LobbyRosterEntry before = *entry;
 	if (slot == 0) {
-		if (spectator) {
-			return false;
-		}
 		entry->Active = true;
 		entry->Human = true;
 		entry->Remote = false;
@@ -7543,7 +7564,7 @@ bool MultiplayerMan::StartMatchFromLobby() {
 	for (const NetProtocol::LobbyRosterEntry& entry: impl.LobbyStateMessage.Roster) {
 		if (entry.Human && entry.Remote && entry.Spectator) {
 			impl.LobbyFailure = LobbyFailureReason::StartFailed;
-			impl.LobbyErrorDetail = "spectators cannot join the match (Phase 10); clear spectator flag first";
+			impl.LobbyErrorDetail = SpectatorPolicyReasonText();
 			return false;
 		}
 	}
@@ -7562,7 +7583,13 @@ bool MultiplayerMan::RequestLobbyUpdate(bool ready, uint8_t team, uint8_t colorI
 	}
 	const uint8_t allFlags = static_cast<uint8_t>(NetProtocol::c_LobbyUpdateReady | NetProtocol::c_LobbyUpdateTeam | NetProtocol::c_LobbyUpdateColor | NetProtocol::c_LobbyUpdateSpectator | NetProtocol::c_LobbyUpdateName);
 	if (impl.SessionMode == Mode::Host) {
-		if (impl.HostConfigSent || impl.LobbyStateMessage.Started || spectator) {
+		if (impl.HostConfigSent || impl.LobbyStateMessage.Started) {
+			return false; // Post-start: no lobby edit is possible, leave failure/detail untouched.
+		}
+		if (spectator) {
+			// Phase 10 restart-only fallback: spectators are disabled; visible typed detail, no roster change.
+			impl.LobbyFailure = LobbyFailureReason::Refused;
+			impl.LobbyErrorDetail = SpectatorPolicyReasonText();
 			return false;
 		}
 		NetProtocol::LobbyClientUpdateMessage update;
@@ -7591,7 +7618,16 @@ bool MultiplayerMan::RequestLobbyUpdate(bool ready, uint8_t team, uint8_t colorI
 		impl.BroadcastLobbyRoster();
 		return true;
 	}
-	return impl.SendLobbyClientUpdate(allFlags, ready, team, colorIndex, spectator, normalizedName);
+	if (impl.SessionMode != Mode::Client || !impl.ClientConnection || !impl.ClientConnection->IsEstablished() || impl.LobbyStateMessage.Started) {
+		return false; // No editable client lobby: leave failure/detail untouched.
+	}
+	if (spectator) {
+		// Phase 10 restart-only fallback: spectators are disabled client-side too (no request sent).
+		impl.LobbyFailure = LobbyFailureReason::Refused;
+		impl.LobbyErrorDetail = SpectatorPolicyReasonText();
+		return false;
+	}
+	return impl.SendLobbyClientUpdate(allFlags, ready, team, colorIndex, false, normalizedName);
 }
 
 bool MultiplayerMan::SetLobbyReady(bool ready) {
@@ -7643,6 +7679,14 @@ uint32_t MultiplayerMan::GetChatRevision() const {
 	return m_Impl->ChatRevision;
 }
 
+const char* MultiplayerMan::RejoinPolicyReasonText() {
+	return "rejoin disabled: restart-only fallback (Phase 10); host must restart the match";
+}
+
+const char* MultiplayerMan::SpectatorPolicyReasonText() {
+	return "spectators are disabled (restart-only rejoin fallback; Phase 10)";
+}
+
 const char* MultiplayerMan::LobbyFailureReasonText(LobbyFailureReason reason) {
 	switch (reason) {
 		case LobbyFailureReason::None:
@@ -7672,7 +7716,7 @@ const char* MultiplayerMan::LobbyFailureReasonText(LobbyFailureReason reason) {
 		case LobbyFailureReason::ProtocolError:
 			return "Protocol error";
 		case LobbyFailureReason::ShuttingDown:
-			return "Host is starting or shutting down";
+			return "Host is starting or shutting down (rejoin disabled: restart-only fallback, Phase 10)";
 		case LobbyFailureReason::HostLost:
 			return "Host closed the lobby";
 		case LobbyFailureReason::StartFailed:

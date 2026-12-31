@@ -1,6 +1,7 @@
 #include "NetSelfTest.h"
 
 #include "GameVersion.h"
+#include "MultiplayerMan.h"
 #include "ModManifest.h"
 #include "ModSync.h"
 #include "NetConnection.h"
@@ -4719,9 +4720,100 @@ namespace {
 		}
 	}
 
+	bool RejectWithPolicyDetail(const NetProtocol::AdmissionPolicy& policy, NetProtocol::HandshakeRejectReason expectedReason, std::string& outClientDetail, std::string& outHostDetail) {
+		std::unique_ptr<NetConnection> client;
+		std::unique_ptr<NetConnection> host;
+		if (!CreateConnectionPair(client, host)) {
+			return false;
+		}
+		host->ConfigureHostHandshake(policy, 0, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+		if (!client->SendHandshakeRequest(MakeRequest())) {
+			return false;
+		}
+		const bool rejected = WaitFor(
+		    [&]() {
+			    host->Update();
+			    client->Update();
+			    return client->GetState() == NetConnection::State::Rejected && host->GetState() == NetConnection::State::Rejected;
+		    },
+		    1000);
+		if (!rejected || !client->HasReject() || !host->HasReject() || client->GetRejectReason() != expectedReason || host->GetRejectReason() != expectedReason) {
+			return false;
+		}
+		outClientDetail = client->GetRejectDetail();
+		outHostDetail = host->GetRejectDetail();
+		return true;
+	}
+
+	// Phase 10 risk-gate fallback (restart-only rejoin): contract checks for the disabled rejoin/spectator
+	// policy, bounded reject detail, unchanged wire version/message set, 10 s deterministic AI takeover grace
+	// and the bounded whole-match input log. Live drop->AI->reject->restart flow is covered by
+	// Tools/net_rejoin_test.py --fallback.
+	void TestPhase10ResyncFallback() {
+		Check(NetProtocol::c_ProtocolVersion == 2, "Phase 10 fallback keeps protocol version 2 (no wire bump)");
+		Check(!NetProtocol::IsKnownMessageType(0x0601) && !NetProtocol::IsKnownMessageType(0x0801) && !NetProtocol::IsKnownMessageType(0x0901), "Phase 10 adds no snapshot/resync/spectator message types (unassigned 0x0601/0x0801/0x0901 remain unknown)");
+
+		const std::string rejoinText = MultiplayerMan::RejoinPolicyReasonText();
+		const std::string spectatorText = MultiplayerMan::SpectatorPolicyReasonText();
+		Check(!rejoinText.empty() && rejoinText.find("rejoin disabled") != std::string::npos && rejoinText.find("restart-only") != std::string::npos && rejoinText.size() <= NetProtocol::c_MaxRejectDetailBytes, "RejoinPolicyReasonText is visible, names the restart-only fallback and fits the reject detail cap");
+		Check(!spectatorText.empty() && spectatorText.find("spectators are disabled") != std::string::npos && spectatorText.find("restart-only") != std::string::npos && spectatorText.size() <= NetProtocol::c_MaxRejectDetailBytes, "SpectatorPolicyReasonText is visible, names the restart-only fallback and fits the reject detail cap");
+		const std::string shuttingDownText = MultiplayerMan::LobbyFailureReasonText(LobbyFailureReason::ShuttingDown);
+		Check(!shuttingDownText.empty() && shuttingDownText.find("rejoin disabled") != std::string::npos && shuttingDownText.find("restart-only") != std::string::npos, "LobbyFailureReasonText(ShuttingDown) maps to visible rejoin-disabled restart-only text");
+
+		{
+			// Late/mid-match join reject path: ForcedReject ShuttingDown + ForcedRejectDetail reaches the client verbatim.
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+			policy.ForcedRejectDetail = rejoinText;
+			std::string clientDetail;
+			std::string hostDetail;
+			const bool ok = RejectWithPolicyDetail(policy, NetProtocol::HandshakeRejectReason::ShuttingDown, clientDetail, hostDetail) && clientDetail == rejoinText && hostDetail == rejoinText;
+			Check(ok, "ForcedReject ShuttingDown + ForcedRejectDetail delivers the visible rejoin-disabled detail to client and host");
+		}
+		{
+			// Regression: without an override the pre-Phase-10 generated detail is unchanged.
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.CurrentPlayerCount = policy.MaxPlayers;
+			std::string clientDetail;
+			std::string hostDetail;
+			const bool ok = RejectWithPolicyDetail(policy, NetProtocol::HandshakeRejectReason::Full, clientDetail, hostDetail) && clientDetail == "handshake rejected: Full" && hostDetail == "handshake rejected: Full";
+			Check(ok, "default handshake reject detail remains 'handshake rejected: <Reason>' when no override is set");
+		}
+		{
+			// Oversized override is truncated to the existing 128-byte reject-detail cap on both ends.
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
+			policy.ForcedRejectDetail = std::string(400, 'R');
+			std::string clientDetail;
+			std::string hostDetail;
+			const bool ok = RejectWithPolicyDetail(policy, NetProtocol::HandshakeRejectReason::ShuttingDown, clientDetail, hostDetail) && !clientDetail.empty() && clientDetail.size() <= NetProtocol::c_MaxRejectDetailBytes && clientDetail == hostDetail && clientDetail.find_first_not_of('R') == std::string::npos;
+			Check(ok, "oversized ForcedRejectDetail is truncated to the 128-byte reject detail cap on both ends");
+		}
+		{
+			NetProtocol::HandshakeReject oversizedReject;
+			oversizedReject.Reason = NetProtocol::HandshakeRejectReason::ShuttingDown;
+			oversizedReject.Detail = std::string(NetProtocol::c_MaxRejectDetailBytes + 1, 'X');
+			std::vector<uint8_t> unusedPayload;
+			Check(!NetProtocol::EncodeHandshakeRejectPayload(oversizedReject, unusedPayload), "HandshakeReject encode rejects details over the 128-byte cap (bounded reject detail)");
+		}
+		{
+			// Spectator refusal from the lobby path travels as the existing LobbyError payload with the visible detail.
+			NetProtocol::LobbyErrorMessage message;
+			message.Reason = NetProtocol::LobbyErrorReason::InvalidRequest;
+			message.Detail = spectatorText;
+			std::vector<uint8_t> payload;
+			NetProtocol::LobbyErrorMessage decoded;
+			const bool roundTrip = NetProtocol::EncodeLobbyErrorPayload(message, payload) && NetProtocol::DecodeLobbyErrorPayload(Bytes(payload), decoded) && decoded.Reason == message.Reason && decoded.Detail == spectatorText;
+			Check(roundTrip, "LobbyError carries the visible spectator-disabled fallback detail unchanged");
+		}
+		Check(NetProtocol::c_GraceTimeoutMs == 10000, "dropped-slot deterministic AI takeover grace stays 10 s (c_GraceTimeoutMs)");
+		Check(NetProtocol::c_InputLogMaxFileBytes == 64ULL * 1024ULL * 1024ULL && NetProtocol::c_MaxInputLogRecords == 2000000U && NetProtocol::c_InputLogMaxChunkUncompressedBytes == 4096 && NetProtocol::c_InputLogMaxStoredChunkBytes == 8192 && NetProtocol::c_MaxInputLogRecordBytes == 2048, "input log bounds unchanged: 64 MiB file, 2,000,000 records, 4096 B chunks, 8192 B stored, 2048 B records");
+		Check(NetProtocol::c_InputLogVersion == 1, "input log stays whole-match version 1 (tick-0-only recording; no tick-range/segment resync API)");
+	}
+
 } // namespace
 
-bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSync, bool includeSecurity) {
+bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSync, bool includeSecurity, bool includeResync) {
 	s_AllPassed = true;
 	s_CheckCount = 0;
 	s_CheckFailedCount = 0;
@@ -4756,6 +4848,9 @@ bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSyn
 	}
 	if (includeSecurity) {
 		TestPhase9Security();
+	}
+	if (includeResync) {
+		TestPhase10ResyncFallback();
 	}
 	if (includeFuzz) {
 		TestPhase7FuzzVectors();

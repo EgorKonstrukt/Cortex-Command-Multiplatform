@@ -1,9 +1,10 @@
-# Multiplayer Guide (Phase 9)
+# Multiplayer Guide (Phase 10)
 
 This document covers hosting and joining LAN/internet matches in Cortex Command Multiplatform, the
-optional password/encryption security features, manual port forwarding, and the dedicated/tournament
-host checklist. Protocol details are in `.context/NET-PROTOCOL.md`; the security threat model and review
-are in `.context/NET-SECURITY-REVIEW.md`.
+optional password/encryption security features, manual port forwarding, the dedicated/tournament
+host checklist, and the Phase 10 restart-only rejoin/spectator fallback. Protocol details are in
+`.context/NET-PROTOCOL.md` (Section 17 for the fallback); the security threat model and review are in
+`.context/NET-SECURITY-REVIEW.md`.
 
 ## 1. Ports and transport
 
@@ -126,6 +127,11 @@ Cortex Command.exe -headless -host -port 47600 -maxplayers 8 -autostart
   checksums detect simulation divergence (desync), not cheating.
 - Record **saved input logs** (`-net-record-input <path>`) for replay/audit and archive the
   `-net-log <path>` structured log (bounded/rotated; contains no passwords/keys/chat bodies).
+- **Rejoin/spectator policy (Phase 10):** mid-match rejoin and spectators are **disabled** (visible
+  `ShuttingDown` reject with the restart-only fallback reason; AI takes over a dropped slot after the
+  10 s grace). Tournament matches that cannot tolerate a dropped player must use stable connections;
+  the only recovery is to restart a fresh match, and the recorded input log remains the offline
+  audit artifact. Do not advertise rejoin/spectator capability for this build.
 - Use a fixed seed (`-seed`), the same game version, and the default activity/scenario on all peers.
 - Verify the router/firewall forwards TCP+UDP 47600; optionally enable UPnP/NAT-PMP but do not rely on
   it for tournaments. The mapper is local-network only, bounded in wall time, validates NAT-PMP source
@@ -134,7 +140,43 @@ Cortex Command.exe -headless -host -port 47600 -maxplayers 8 -autostart
 - Privacy: structured logs contain ids, slot numbers, checksums, reasons and timing, never chat text
   or secrets; logs are size-bounded and rotated (`*.1`). Treat logs/input logs as match records.
 
-## 6. Troubleshooting
+## 6. Rejoin, spectator, and restart-only fallback
+
+Phase 10's risk gate selected the card-allowed fallback **restart-only rejoin**. No snapshot/replay
+resync or spectator mode is shipped in v1; the decision and feasibility evidence are recorded in
+`.context/RESYNC-DECISION.md`.
+
+- **When a player drops:** the host stalls visibly ("waiting for slot X"). After the 10 s grace
+  timeout (`c_GraceTimeoutMs`) the host converts the missing human slot to deterministic AI with a
+  reliable `SlotControlOrder` applied at an explicit tick by every peer. The slot stays AI for the
+  rest of the match and **cannot be reclaimed** by reconnecting.
+- **Rejoin is disabled:** a client attempting a mid-match/late join is rejected fast with the
+  existing typed `HandshakeReject` reason `ShuttingDown` and the visible detail
+  `rejoin disabled: restart-only fallback (Phase 10); host must restart the match`. The rejected peer
+  never receives a slot and the host roster/peers are not modified. The in-game overlay shows
+  `(rejoin disabled - restart match)` next to `AI/no-input slots`; a clean match end shows
+  `Match ended - rejoin disabled, restart match`.
+- **Spectators are disabled:** the lobby's `Spectator disabled` toggle is disabled and the full-width
+  room info line shows `rejoin/spectator disabled (restart-only fallback)`. Spectator lobby updates
+  are refused in an editable lobby with the visible detail `spectators are disabled (restart-only
+  rejoin fallback; Phase 10)` (after start, `LobbyError(AlreadyStarted)` takes precedence), and
+  starting a match with a spectator slot is still refused. There is no mid-match spectator join.
+- **How to restart a match:** end/leave the current match, then the host starts a fresh lobby/match
+  with the same activity, scenario, seed and SimConfig (UI host/join flow, or a fresh dedicated
+  `-host`/`-net-host` process). Every player joins the new session normally; a restart is a new
+  session and does **not** restore in-match state.
+- **Offline audit of a recorded match:** run the host with `-net-record-input <path>` (bounded
+  whole-match input log). Afterwards `Cortex Command.exe -headless -net-replay <path>` re-simulates
+  the recorded match, applies recorded slot orders (including AI takeovers), verifies checkpoints
+  and prints `NET REPLAY OK ticks=<n> finalHash=<h>` (nonzero exit on any mismatch). Log bounds:
+  64 MiB file, 2,000,000 records, whole-match version 1 (no tick-range/seek API).
+- **Known gaps:** no mid-match rejoin, no spectator mode, no host migration/hot-join, no snapshot
+  restore; a dropped human becomes AI permanently. Revisit this fallback only after Lua/RNG state
+  serialization, a complete deterministic simulation snapshot with a stronger canonical hash,
+  input-log segmenting/retention, a resync protocol/state machine, and a PASS on the cross-platform
+  determinism gate (including on-device Android).
+
+## 7. Troubleshooting
 
 | Symptom | Likely cause / action |
 |---|---|
@@ -145,4 +187,6 @@ Cortex Command.exe -headless -host -port 47600 -maxplayers 8 -autostart
 | Joining LAN works, internet fails | Forward TCP+UDP 47600 (or chosen port) to the host; check firewall; NAT punch-through/relay is not available. |
 | UPnP/NAT-PMP failed log line | Router lacks/disabled UPnP IGD or NAT-PMP; forward the port manually; hosting still works. |
 | Session shows UNENCRYPTED | No host password/Require encryption was set; expected plaintext default. |
-| Client disconnected / match stalled | Host waits visibly for the missing slot; grace timeout converts the slot deterministically; host loss ends the match. |
+| Client disconnected / match stalled | Host waits visibly for the missing slot; the 10 s grace timeout converts the slot to deterministic AI. Rejoin is disabled (restart-only fallback); the host must start a fresh match. Host loss ends the match. |
+| "rejoin disabled: restart-only fallback (Phase 10)" | Mid-match/late join is disabled by the Phase 10 fallback. End/leave and start a fresh lobby/match with the same activity/scenario/seed. |
+| Spectators disabled | Phase 10 fallback: spectators are disabled at lobby start and mid-match; the spectator toggle is disabled with the visible reason. |

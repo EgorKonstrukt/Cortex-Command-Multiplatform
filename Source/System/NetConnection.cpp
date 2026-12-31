@@ -827,7 +827,11 @@ namespace RTE {
 			}
 			// Pre-auth admission reject: no hostDigest detail is disclosed (no pre-auth admission oracle).
 			// Detailed mismatch context stays local (host logs its manifest hex; client shows its own digest).
-			const std::string detail = std::string("handshake rejected: ") + NetProtocol::HandshakeRejectReasonName(rejectReason);
+			// Phase 10: the host admission policy may supply a fixed, non-secret visible detail (restart-only
+			// rejoin/spectator fallback text) for its ForcedReject only; FailWithReject normalizes and bounds
+			// it to c_MaxRejectDetailBytes. Any other reject reason keeps the generated default detail.
+			const bool useForcedDetail = m_AdmissionPolicy.ForcedReject.has_value() && rejectReason == *m_AdmissionPolicy.ForcedReject && !m_AdmissionPolicy.ForcedRejectDetail.empty();
+			const std::string detail = useForcedDetail ? m_AdmissionPolicy.ForcedRejectDetail : (std::string("handshake rejected: ") + NetProtocol::HandshakeRejectReasonName(rejectReason));
 			FailWithReject(rejectReason, detail, State::Rejected, nowUs);
 			return false;
 		}

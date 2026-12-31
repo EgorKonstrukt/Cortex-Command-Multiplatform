@@ -888,6 +888,7 @@ namespace RTE {
 			bool DeferActivitySelection = false; //!< Phase 6 lobby mode: activity/scenario chosen in lobby, not at handshake.
 			bool AllowModSync = false; //!< Phase 8: keep ModMismatch handshakes pending so the host can offer verified mod sync.
 			std::optional<HandshakeRejectReason> ForcedReject;
+			std::string ForcedRejectDetail; //!< Phase 10: optional visible reject detail used when ForcedReject is set (normalized/truncated to c_MaxRejectDetailBytes by NetConnection::FailWithReject).
 		};
 
 		/// Bounds-checked little-endian reader over untrusted bytes. Every read fails closed.

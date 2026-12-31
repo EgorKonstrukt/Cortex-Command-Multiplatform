@@ -15,10 +15,11 @@ SHA256SUMS.txt for the produced artifacts.
   the Android version.
 - Linux/macOS: configures and compiles the Meson build in build-linux/build-macos.
 - -RunTests runs the headless network self-test (-headless -netselftest --fuzz --manifest
-  --modsync --security), a short loopback lockstep smoke (Tools/net_lockstep_test.py), a
+  --modsync --security --resync), a short loopback lockstep smoke (Tools/net_lockstep_test.py), a
   secure (password + encryption) loopback lockstep smoke (Tools/net_lockstep_test.py --secure),
-  the lobby/mod-sync smokes and the baseline determinism check (Tools/determinism_test.py)
-  against the built Windows executable.
+  the lobby/mod-sync smokes, the Phase 10 restart-only rejoin fallback smoke
+  (Tools/net_rejoin_test.py --fallback) and the baseline determinism check
+  (Tools/determinism_test.py) against the built Windows executable.
 
 .EXAMPLE
 pwsh scripts/build.ps1 -Target All -Configuration Final -Task assembleRelease
@@ -317,7 +318,7 @@ function Invoke-NetSelfTest {
     $stdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stdout.txt")
     $stderrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stderr.txt")
     try {
-        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz', '--manifest', '--modsync', '--security') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz', '--manifest', '--modsync', '--security', '--resync') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
         if (-not $process.WaitForExit(600000)) {
             try {
                 $process.Kill($true)
@@ -468,6 +469,20 @@ function Invoke-BaselineTests {
             & $python.Source @pythonArgs $netModSyncScript '--exe' $exePath '--timeout' '300'
             if ($LASTEXITCODE -ne 0) {
                 throw "Phase 8 mod sync smoke test failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    $netRejoinScript = Join-Path $repoRoot 'Tools/net_rejoin_test.py'
+    if (Test-Path -LiteralPath $netRejoinScript) {
+        Write-Host "=== Running Phase 10 restart-only rejoin fallback smoke ==="
+        Push-Location $repoRoot
+        try {
+            & $python.Source @pythonArgs $netRejoinScript '--exe' $exePath '--fallback' '--ticks' '600' '--timeout' '360'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Phase 10 rejoin fallback smoke test failed with exit code $LASTEXITCODE."
             }
         } finally {
             Pop-Location

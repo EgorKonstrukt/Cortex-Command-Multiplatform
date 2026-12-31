@@ -462,6 +462,14 @@ namespace RTE {
 
 		/// Maps a typed failure reason to a short user-visible string.
 		static const char* LobbyFailureReasonText(LobbyFailureReason reason);
+
+		/// Phase 10 explicit risk-gate fallback (restart-only rejoin): stable visible reason text returned in
+		/// typed HandshakeReject(ShuttingDown) details for late/mid-match joins. No snapshot/resync protocol
+		/// exists in v1; the host restarts a fresh lobby/match instead.
+		static const char* RejoinPolicyReasonText();
+
+		/// Phase 10 risk-gate fallback: stable visible reason text for disabled spectators (lobby/UI detail).
+		static const char* SpectatorPolicyReasonText();
 #pragma endregion
 
 #pragma region Phase 8 Mod Manifest & Verified Sync API
