@@ -289,10 +289,10 @@ namespace RTE {
 		/// Clears all favorite host:port entries.
 		void ClearMultiplayerFavorites() { m_MultiplayerFavorites.clear(); }
 
-		/// Gets whether best-effort UPnP/NAT-PMP is enabled (Phase 9 placeholder, default false).
+		/// Gets whether best-effort UPnP/NAT-PMP port mapping is enabled for hosting (Phase 9, default false).
 		bool GetEnableUPnP() const { return m_EnableUPnP; }
 
-		/// Sets whether best-effort UPnP/NAT-PMP is enabled (Phase 9 placeholder).
+		/// Sets whether best-effort UPnP/NAT-PMP port mapping is enabled for hosting (Phase 9).
 		void SetEnableUPnP(bool enable) { m_EnableUPnP = enable; }
 #pragma endregion
 
@@ -595,7 +595,7 @@ namespace RTE {
 		bool m_UseExperimentalMultiplayerSpeedBoosts; //!< Turns on/off code changes from topkek that may speed up multiplayer.
 		uint16_t m_MultiplayerPort; //!< Phase 6 multiplayer TCP/UDP port (default 47600).
 		std::vector<std::string> m_MultiplayerFavorites; //!< Persisted favorite host:port entries.
-		bool m_EnableUPnP; //!< Phase 9 placeholder: best-effort UPnP/NAT-PMP enabled.
+		bool m_EnableUPnP; //!< Phase 9: best-effort UPnP/NAT-PMP enabled (default false, persisted as EnableUPnP).
 		std::string m_UIFont; //!< Font used for the game UI. Either "Classic", "Inter", or a "System:<path>" entry.
 
 		bool m_AllowSavingToBase; //!< Whether editors will allow to select Base.rte as a module to save in.

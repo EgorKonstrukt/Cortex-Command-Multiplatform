@@ -21,6 +21,7 @@ import argparse
 import os
 import random
 import socket
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -282,6 +283,7 @@ def main():
     parser.add_argument("--drop-client", action="store_true", help="kill a client mid-run and verify peers stall visibly (host alive, no exit 0, host trace stops growing)")
     parser.add_argument("--dedicated-host", action="store_true", help="launch the host with Phase 7 dedicated `-headless -host -autostart` lobby mode (clients still use -net-join)")
     parser.add_argument("--record-replay", type=Path, help="record host input log to this path, then run -headless -net-replay on it after the match and assert NET REPLAY OK")
+    parser.add_argument("--secure", action="store_true", help="Phase 9 secure session smoke: host -require-encryption + password from env (CCCP_NET_PASSWORD); clients use the same env; asserts encrypted security logs and no password in logs")
     parser.add_argument("--trace-dir", type=Path, help="keep traces/scripts/logs in this directory instead of a temp dir")
     options = parser.parse_args()
 
@@ -353,6 +355,9 @@ def main():
             host_args = [*common_args(0), "-host", "-port", str(port), "-maxplayers", str(options.clients), "-autostart"]
         else:
             host_args = ["-net-host", str(port), *common_args(0)]
+        secure_password = secrets.token_hex(16) if options.secure else ""
+        if options.secure:
+            host_args.extend(["-require-encryption"])
         if options.record_replay is not None:
             options.record_replay = options.record_replay.resolve()
             options.record_replay.parent.mkdir(parents=True, exist_ok=True)
@@ -360,6 +365,8 @@ def main():
                 options.record_replay.unlink()
             host_args.extend(["-net-record-input", str(options.record_replay)])
         env = {**env_base, "CCCP_SETTINGSPATH": str(settings_paths[0])}
+        if options.secure:
+            env["CCCP_NET_PASSWORD"] = secure_password
         host_log = work_dir / "Host.log"
         host_proc, host_log_file = launch_process(str(exe_path), host_args, env, host_log)
         processes.append(host_proc)
@@ -368,6 +375,8 @@ def main():
         for index in range(1, options.clients):
             client_args = ["-net-join", f"127.0.0.1:{port}", *common_args(index)]
             env = {**env_base, "CCCP_SETTINGSPATH": str(settings_paths[index])}
+            if options.secure:
+                env["CCCP_NET_PASSWORD"] = secure_password
             client_log = work_dir / f"{names[index]}.log"
             client_proc, client_log_file = launch_process(str(exe_path), client_args, env, client_log)
             processes.append(client_proc)
@@ -489,6 +498,27 @@ def main():
                 digest = zlib.crc32(data) & 0xFFFFFFFF
                 print(f"  {names[index]}: {len(data)} bytes crc32={digest:08x}", file=sys.stderr)
             return 1
+
+        if options.secure:
+            for index, name in enumerate(names):
+                log_text = tail(work_dir / f"{name}.log", limit=10_000_000)
+                if secure_password in log_text:
+                    print(f"FAILED: password value leaked into {name} log", file=sys.stderr)
+                    return 1
+                security_lines = [line for line in log_text.splitlines() if "event=security" in line]
+                if not security_lines or not any("encrypted=1" in line and "login=challenge" in line and "host_auth=password" in line for line in security_lines):
+                    print(f"FAILED: {name} log missing encrypted password-challenge security event (login=challenge host_auth=password)", file=sys.stderr)
+                    print(f"--- {name} log tail ---\n{log_text[-2000:]}", file=sys.stderr)
+                    return 1
+                if any("host_auth=<redacted>" in line for line in security_lines):
+                    print(f"FAILED: {name} log redacted the non-secret host_auth status field", file=sys.stderr)
+                    print(f"--- {name} log tail ---\n{log_text[-2000:]}", file=sys.stderr)
+                    return 1
+                if any("encrypted=0" in line or "login=none" in line for line in security_lines):
+                    print(f"FAILED: {name} log shows plaintext/unauthenticated security fallback", file=sys.stderr)
+                    print(f"--- {name} log tail ---\n{log_text[-2000:]}", file=sys.stderr)
+                    return 1
+            print("PASS net_secure: encrypted + password-authenticated security events (login=challenge host_auth=password), no plaintext fallback, password absent from logs")
 
         if options.record_replay is not None:
             if not options.record_replay.is_file() or options.record_replay.stat().st_size == 0:

@@ -23,6 +23,8 @@ sources += files(
 'NetSocket.cpp',
 'NetProtocol.cpp',
 'NetConnection.cpp',
+'NetCrypto.cpp',
+'NetPortMapper.cpp',
 'NetLog.cpp',
 'NetSelfTest.cpp',
 'Sha256.cpp',
@@ -56,6 +58,14 @@ sha256_impl_lib = static_library(
   include_directories: external_inc_dirs,
 )
 source_libs += sha256_impl_lib
+
+# Vendored Monocypher 4.0.2 implementation translation unit (Phase 9; isolated from the project PCH).
+monocypher_impl_lib = static_library(
+  'MonocypherImpl',
+  files('monocypher_impl.cpp'),
+  include_directories: external_inc_dirs,
+)
+source_libs += monocypher_impl_lib
 
 # Audio backend (vendored miniaudio + stb_vorbis) is built as a small static library without the
 # project's precompiled header, since miniaudio's implementation TU must be compiled standalone.

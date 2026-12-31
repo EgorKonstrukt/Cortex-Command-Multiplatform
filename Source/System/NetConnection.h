@@ -1,8 +1,10 @@
 #pragma once
 
+#include "NetCrypto.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -38,6 +40,16 @@ namespace RTE {
 			Error
 		};
 
+		/// Phase 9 token-bound UDP MAC and anti-replay verification outcome.
+		enum class UdpSecurityStatus : uint8_t {
+			Ok = 0,
+			NotSecure,
+			WrongDirection,
+			WrongSlot,
+			BadMac,
+			ReplayOrTooOld
+		};
+
 		NetConnection();
 		~NetConnection();
 		NetConnection(const NetConnection&) = delete;
@@ -56,6 +68,33 @@ namespace RTE {
 
 		/// Sends the HandshakeRequest on a connected client connection (state must be Handshaking).
 		bool SendHandshakeRequest(const NetProtocol::HandshakeRequest& request);
+
+		/// Phase 9: sets the client password used for challenge-response proof (in-memory only, zeroized on close/reset).
+		void SetClientPassword(const std::string& password);
+
+		/// Phase 9: sends HandshakeCapabilities before HandshakeRequest (plaintext, Handshaking only).
+		bool SendHandshakeCapabilities(uint16_t flags = NetProtocol::c_SecuritySupportedCapabilities, uint16_t cryptoSuite = NetProtocol::c_SupportedCryptoSuite);
+
+		/// Phase 9: true after AEAD control keys are active (all subsequent TCP frames encrypted/authenticated).
+		bool IsSecureControlActive() const { return m_SecureControlActive; }
+		bool IsSecureSession() const { return m_SecureSession; }
+		bool WasPasswordAuthenticated() const { return m_PasswordAuthenticated; }
+		bool IsSecurityHandshakeActive() const { return m_SecurityHandshakeActive || m_SecurityOfferSent || m_SecurityOfferReceived || m_SecureControlActive; }
+		bool IsPasswordRequiredByHost() const { return m_SecurityPasswordRequired; }
+		bool IsEncryptionRequiredByHost() const { return m_SecurityEncryptionRequired; }
+		uint16_t GetNegotiatedCryptoSuite() const { return (m_SecureControlActive && m_SecureSession) ? NetProtocol::c_SupportedCryptoSuite : 0; }
+
+		/// Resets the process-wide password authentication attempt rate limiter (tests/diagnostics only).
+		static void ResetAuthAttemptRateLimiter();
+		uint8_t GetOutboundUdpDirection() const { return m_IsHost ? NetProtocol::c_UdpDirectionHostToClient : NetProtocol::c_UdpDirectionClientToHost; }
+		uint8_t GetInboundUdpDirection() const { return m_IsHost ? NetProtocol::c_UdpDirectionClientToHost : NetProtocol::c_UdpDirectionHostToClient; }
+
+		/// Phase 9: computes the token-bound UDP MAC for an outbound input payload (secure sessions only).
+		bool ComputeOutboundUdpMac(uint32_t tick, const uint8_t* payload, size_t payloadSize, uint8_t outMac[NetProtocol::c_SecureUdpMacBytes]) const;
+
+		/// Phase 9: verifies an inbound secure UDP payload MAC (constant time) and enforces the
+		/// anti-replay tick window (64 ticks). Records the tick on success.
+		UdpSecurityStatus VerifyInboundUdp(uint32_t tick, const uint8_t* payload, size_t payloadSize, const uint8_t mac[NetProtocol::c_SecureUdpMacBytes]);
 
 		/// Polls the connection using the current monotonic clock.
 		void Update();
@@ -107,10 +146,14 @@ namespace RTE {
 		bool HasUdpEndpointBinding() const { return m_UdpEndpointBound; }
 		const NetAddress& GetUdpPeerAddress() const { return m_UdpPeerAddress; }
 
-		/// Sends one UDP input packet with the bound session token.
+		/// Legacy plaintext UDP helper (Phase 4/5 tests): sends one UDP input packet with the bound session
+		/// token. Fails closed (returns false) once a secure session is active; secure sessions use
+		/// ComputeOutboundUdpMac/VerifyInboundUdp with the token-bound InputPacketSecure layout instead.
 		bool SendUdpMessage(uint16_t udpType, const uint8_t* payload, size_t payloadSize);
 
-		/// Polls one UDP datagram, validating header bounds, known type, session token, and source endpoint.
+		/// Legacy plaintext UDP helper: polls one UDP datagram, validating header bounds, known type,
+		/// session token, and source endpoint. Returns UdpReceiveStatus::Error when a secure session is
+		/// active (secure UDP is handled by MultiplayerMan via VerifyInboundUdp).
 		UdpReceiveStatus PollUdp(uint16_t& outType, std::vector<uint8_t>& outPayload);
 
 		/// Bounded timeout/rate-limit configuration (defaults from NetProtocol; tests use short values).
@@ -139,15 +182,30 @@ namespace RTE {
 		void ClearSessionIdentity();
 		void ClearUdpEndpoint();
 		void ClearTransientState();
+		void ClearSecurityState();
+		void WipePasswords();
 		void CloseTcpSocket();
+		bool ConsumeAuthAttempt(uint64_t nowUs);
+		bool BuildOutboundFrame(uint16_t messageType, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outFrame);
+		bool AppendFrameToSendBuffer(const std::vector<uint8_t>& frame);
 		bool EnqueueFrame(uint16_t messageType, const uint8_t* payload, size_t payloadSize);
 		void FlushSend();
 		bool PollSocket(uint64_t nowUs);
 		bool ProcessFrames(uint64_t nowUs);
+		bool ProcessEncryptedFrame(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool ProcessFrame(uint16_t messageType, const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool HandleHandshakeRequest(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool HandleHandshakeResponse(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool HandleHandshakeReject(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		bool HandleHandshakeCapabilities(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		bool HandleHandshakeSecurityOffer(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		bool HandleHandshakeAuth(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		bool HandleHandshakeKeyConfirm(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		bool HandleHandshakeSecurityAccept(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
+		std::vector<uint8_t> BuildSecurityContext() const;
+		std::vector<uint8_t> BuildAuthContext() const;
+		bool ComputeKeyConfirmation(const NetCrypto::Key& key, const char domain[8], NetCrypto::Digest& outTag) const;
+		bool DeriveKeysFromShared(const NetCrypto::Key& sharedKey);
 		bool HandlePing(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool HandlePong(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
 		bool HandleDisconnect(const uint8_t* payload, size_t payloadSize, uint64_t nowUs);
@@ -170,6 +228,11 @@ namespace RTE {
 		bool m_HasReject = false;
 		std::string m_RejectDetail;
 		std::string m_RemotePlayerName; //!< Player name from an accepted handshake request (host side).
+		std::string m_RemoteActivityName; //!< Activity name from the peer HandshakeRequest (host side, transcript binding).
+		std::string m_RemoteScenarioName; //!< Scenario name from the peer HandshakeRequest (host side, transcript binding).
+		std::string m_SentPlayerName; //!< Player name sent in our HandshakeRequest (client side, transcript binding).
+		std::string m_SentActivityName; //!< Activity name sent in our HandshakeRequest (client side, transcript binding).
+		std::string m_SentScenarioName; //!< Scenario name sent in our HandshakeRequest (client side, transcript binding).
 		NetProtocol::ModManifestDigest m_RemoteManifestDigest{}; //!< Manifest digest from the peer HandshakeRequest (Host).
 		bool m_ModSyncPending = false; //!< Host awaiting mod-sync negotiation for a ModMismatch handshake.
 		uint8_t m_ModSyncAttempts = 0; //!< Bounded ModMismatch pending retries (fails closed after 2).
@@ -204,6 +267,39 @@ namespace RTE {
 		uint32_t m_UdpSessionToken = 0;
 		bool m_UdpEndpointBound = false;
 		uint16_t m_LocalUdpPort = 0;
+
+		// Phase 9 tournament transport security state.
+		bool m_PeerCapabilitiesReceived = false;
+		uint16_t m_PeerCapabilitiesFlags = 0;
+		uint16_t m_PeerCryptoSuite = 0;
+		bool m_SecurityOfferSent = false;
+		bool m_SecurityOfferReceived = false;
+		bool m_SecurityAuthReceived = false;
+		bool m_SecurityHandshakeActive = false;
+		bool m_SecureSession = false;
+		bool m_SecureControlActive = false;
+		bool m_PasswordAuthenticated = false;
+		bool m_SecurityPasswordRequired = false;
+		bool m_SecurityEncryptionRequired = false;
+		bool m_ClientSecurityKeysDerived = false;
+		bool m_ClientPasswordSentProof = false;
+		uint16_t m_LocalCapabilitiesFlags = 0;
+		uint64_t m_ClientNonce = 0;
+		std::string m_ClientPassword;
+		std::vector<uint8_t> m_SecurityContext;
+		std::array<uint8_t, 32> m_HostChallenge{};
+		NetCrypto::PublicKey m_LocalEphemeralPublic{};
+		NetCrypto::SecretKey m_LocalEphemeralSecret{};
+		NetCrypto::PublicKey m_PeerEphemeralPublic{};
+		NetCrypto::Key m_TxKey{};
+		NetCrypto::Key m_RxKey{};
+		NetCrypto::Key m_TxUdpMacKey{};
+		NetCrypto::Key m_RxUdpMacKey{};
+		uint64_t m_TxSequence = 1;
+		uint64_t m_RxSequence = 1;
+		uint32_t m_UdpReplayHighest = 0;
+		uint64_t m_UdpReplayBitmap = 0;
+		bool m_UdpHasReplayHighest = false;
 	};
 
 } // namespace RTE

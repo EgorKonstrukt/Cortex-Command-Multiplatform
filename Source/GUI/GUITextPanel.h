@@ -66,6 +66,10 @@ namespace RTE {
 		/// @param Text Text.
 		void SetText(const std::string& Text);
 
+		/// Best-effort secret wipe: overwrites the string storage bytes (compiler-resistant volatile writes)
+		/// then clears the text and resets cursor/selection. Used for password fields after submit/leave.
+		void WipeText();
+
 		/// Sets the extra text which appears right-justified in the textpanel.
 		/// @param rightText Text.
 		void SetRightText(const std::string& rightText);
@@ -120,6 +124,9 @@ namespace RTE {
 		/// @param maxLength The maximum length of the text this text panel can contain.
 		void SetMaxTextLength(int maxLength) { m_MaxTextLength = maxLength; }
 
+		/// Sets whether the displayed text is masked with '*' (Phase 9 password fields; GetText still returns the real value).
+		void SetPasswordMask(bool mask) { m_PasswordMask = mask; }
+
 	private:
 		unsigned long m_FontSelectColor;
 
@@ -152,6 +159,7 @@ namespace RTE {
 		int m_MaxTextLength; //!< The maximum length of the text this text panel can contain.
 		bool m_NumericOnly; //!< Whether this text panel only accepts numeric symbols.
 		int m_MaxNumericValue; //!< The maximum numeric value when in numeric only mode. 0 means no maximum value.
+		bool m_PasswordMask = false; //!< Phase 9 password field display mask (memory-only secret).
 
 		/// Updates the cursor and start positions.
 		/// @param Typing Typing, Increment. (default: false)

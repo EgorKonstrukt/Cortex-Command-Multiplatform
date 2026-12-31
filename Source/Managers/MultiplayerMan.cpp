@@ -7,7 +7,9 @@
 #include "ModManifest.h"
 #include "ModSync.h"
 #include "NetConnection.h"
+#include "NetCrypto.h"
 #include "NetLog.h"
+#include "NetPortMapper.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
 #include "PresetMan.h"
@@ -18,6 +20,7 @@
 #include "UInputMan.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -26,6 +29,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -50,6 +54,88 @@ namespace {
 
 	uint64_t NowUs() {
 		return NetProtocol::GetMonotonicTimeMicroseconds();
+	}
+
+	bool RandomNonZeroU32(uint32_t& outValue) {
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			uint8_t bytes[4] = {0, 0, 0, 0};
+			if (!NetCrypto::RandomBytes(bytes, sizeof(bytes))) {
+				return false;
+			}
+			uint32_t value = 0;
+			std::memcpy(&value, bytes, sizeof(value));
+			if (value != 0) {
+				outValue = value;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool RandomNonZeroU64(uint64_t& outValue) {
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			uint8_t bytes[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+			if (!NetCrypto::RandomBytes(bytes, sizeof(bytes))) {
+				return false;
+			}
+			uint64_t value = 0;
+			std::memcpy(&value, bytes, sizeof(value));
+			if (value != 0) {
+				outValue = value;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Bounded per-source coalescing for handshake_quota log lines (N2): at most one line per source
+	// address per window; fixed table with oldest-entry eviction and a mutex like the NetConnection
+	// auth rate table.
+	constexpr size_t c_QuotaLogTableEntries = 16;
+	constexpr uint64_t c_QuotaLogWindowUs = 5000000ULL; //!< 5 s per-source quota log window.
+	struct QuotaLogEntry {
+		uint32_t Address = 0;
+		uint64_t LastLogUs = 0;
+		bool Used = false;
+	};
+	struct QuotaLogState {
+		std::mutex Mutex;
+		std::array<QuotaLogEntry, c_QuotaLogTableEntries> Entries{};
+	};
+
+	QuotaLogState& GetQuotaLogState() {
+		static QuotaLogState state;
+		return state;
+	}
+
+	bool ShouldLogHandshakeQuota(uint32_t addressNetworkOrder, uint64_t nowUs) {
+		QuotaLogState& state = GetQuotaLogState();
+		std::lock_guard<std::mutex> lock(state.Mutex);
+		for (size_t index = 0; index < state.Entries.size(); ++index) {
+			QuotaLogEntry& entry = state.Entries[index];
+			if (!entry.Used) {
+				entry.Address = addressNetworkOrder;
+				entry.LastLogUs = nowUs;
+				entry.Used = true;
+				return true;
+			}
+			if (entry.Address == addressNetworkOrder) {
+				if (nowUs >= entry.LastLogUs && nowUs - entry.LastLogUs < c_QuotaLogWindowUs) {
+					return false;
+				}
+				entry.LastLogUs = nowUs;
+				return true;
+			}
+		}
+		size_t oldestIndex = 0;
+		for (size_t index = 1; index < state.Entries.size(); ++index) {
+			if (state.Entries[index].LastLogUs < state.Entries[oldestIndex].LastLogUs) {
+				oldestIndex = index;
+			}
+		}
+		state.Entries[oldestIndex].Address = addressNetworkOrder;
+		state.Entries[oldestIndex].LastLogUs = nowUs;
+		return true;
 	}
 
 	void AdvanceSessionTo(NetProtocol::SessionState& state, NetProtocol::SessionState target) {
@@ -130,6 +216,8 @@ namespace {
 				return LobbyFailureReason::PasswordRequired;
 			case NetProtocol::HandshakeRejectReason::AuthFailed:
 				return LobbyFailureReason::AuthFailed;
+			case NetProtocol::HandshakeRejectReason::EncryptionRequired:
+				return LobbyFailureReason::EncryptionRequired;
 			case NetProtocol::HandshakeRejectReason::Timeout:
 				return LobbyFailureReason::Timeout;
 			case NetProtocol::HandshakeRejectReason::ShuttingDown:
@@ -260,8 +348,7 @@ namespace RTE {
 		bool UdpBound = false;
 		uint16_t HostTcpPort = 0;
 		uint16_t HostUdpPort = 0;
-		uint32_t NextSessionToken = 1;
-		uint64_t NextHostNonce = 0x5254454C4F434B01ULL;
+
 		std::vector<HostPeer> Clients;
 		std::map<uint32_t, PendingTick> PendingByTick;
 		std::map<uint32_t, NetProtocol::InputBundle> HostReadyBundles;
@@ -346,7 +433,7 @@ namespace RTE {
 		uint16_t LocalUdpPort = 0;
 		uint64_t ConnectDeadlineUs = 0;
 		uint64_t NextConnectAttemptUs = 0;
-		uint64_t ClientNonce = 0x525445434C493031ULL;
+
 		std::map<uint32_t, NetProtocol::InputBundle> ReceivedBundles;
 		std::map<uint32_t, SentClientFrame> SentFrames;
 		uint32_t HighestReceivedBundleTick = 0;
@@ -403,7 +490,9 @@ namespace RTE {
 		std::string LobbyErrorDetail;
 		bool HostStartRolledBack = false; //!< Host rolled back a sent StartConfig; late StartReady from the aborted attempt is consumed.
 		bool ReceivedLobbyError = false; //!< Client received a typed LobbyError; a following connection close keeps that failure instead of HostLost.
-		std::string LobbyPassword; //!< In-memory host password only; never logged or persisted.
+		// Phase 9: host/client password lives only in Config.Password (in-memory; never logged/persisted/argv).
+		std::unique_ptr<NetPortMapper> PortMapper; //!< Optional best-effort UPnP/NAT-PMP mapper (host only).
+		bool PortMapperMapped = false;
 		NetProtocol::LobbyRosterStateMessage LobbyStateMessage;
 		bool LobbyStartRequested = false;
 		uint32_t RejectedJoins = 0;
@@ -435,9 +524,6 @@ namespace RTE {
 		std::string LocalManifestHex;
 		std::string LocalManifestError;
 		bool HostModSyncEnabled = false;
-		bool ModSyncSessionSeedInitialized = false;
-		uint32_t NextModSyncSessionId = 1;
-		uint32_t NextModSyncOfferId = 1;
 		uint32_t ModMismatchCount = 0;
 		std::string ModMismatchDetail;
 		std::vector<std::string> ModMismatchLines;
@@ -536,7 +622,16 @@ namespace RTE {
 			CloseAll();
 		}
 
+		void StopPortMapper() {
+			if (PortMapper) {
+				PortMapper->Stop();
+				PortMapper.reset();
+			}
+			PortMapperMapped = false;
+		}
+
 		void CloseAll() {
+			StopPortMapper();
 			for (HostPeer& peer: Clients) {
 				if (peer.Conn) {
 					peer.Conn->Close();
@@ -560,10 +655,7 @@ namespace RTE {
 		}
 
 		void ZeroPassword() {
-			for (char& character: LobbyPassword) {
-				character = '\0';
-			}
-			LobbyPassword.clear();
+			NetCrypto::WipeString(Config.Password);
 		}
 
 		void ResetLobbyState() {
@@ -892,19 +984,39 @@ namespace RTE {
 		}
 
 		void HostInitPendingModSync(HostPeer& peer, uint64_t nowUs) {
+			if (Config.RequireEncryption || !Config.Password.empty()) {
+				// H2 fail-closed defense in depth: secure hosts never begin plaintext mod-sync negotiation.
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_blocked", {{"slot", std::to_string(peer.Slot)}, {"reason", "secure_mode"}});
+				peer.RemoveRequested = true;
+				if (peer.Conn) {
+					peer.Conn->RequestDisconnect(0, "mod sync unavailable in secure mode");
+				}
+				return;
+			}
+			size_t pendingReservations = 0;
+			for (const HostPeer& other: Clients) {
+				if (&other != &peer && other.ModSyncPending) {
+					++pendingReservations;
+				}
+			}
+			if (pendingReservations >= NetProtocol::c_MaxPendingModSyncReservations) {
+				RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " mod sync deferred: too many concurrent pending sync reservations");
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_blocked", {{"slot", std::to_string(peer.Slot)}, {"reason", "pending_cap"}});
+				peer.RemoveRequested = true;
+				if (peer.Conn) {
+					peer.Conn->RequestDisconnect(0, "mod sync capacity exceeded");
+				}
+				return;
+			}
 			UpdateSyncModsRoot();
 			ClearHostPeerSyncOfferState(peer);
 			peer.ModSyncPending = true;
 			peer.ModSyncChunkLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_ModSyncChunkRateBurst, NetProtocol::c_ModSyncChunkRatePerSecond);
 			peer.ModSyncControlLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_ModSyncControlRateBurst, NetProtocol::c_ModSyncControlRatePerSecond);
-			if (!ModSyncSessionSeedInitialized) {
-				// Host process-unique non-zero session id seed (avoids stale client staging dir reuse across runs).
-				NextModSyncSessionId = (static_cast<uint32_t>(NetProtocol::GetMonotonicTimeMicroseconds()) & 0x7FFFFFFFU) | 1U;
-				ModSyncSessionSeedInitialized = true;
-			}
-			peer.ModSyncSessionId = NextModSyncSessionId++;
-			if (NextModSyncSessionId == 0) {
-				NextModSyncSessionId = 1;
+			// CSPRNG non-zero sync session id (unguessable; avoids stale client staging dir reuse).
+			if (!RandomNonZeroU32(peer.ModSyncSessionId)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "random source failed", nowUs);
+				return;
 			}
 			peer.ModSyncLastActivityUs = nowUs;
 			if (peer.Conn) {
@@ -1150,9 +1262,9 @@ namespace RTE {
 
 			NetProtocol::ModSyncOfferMessage offer;
 			offer.SessionId = peer.ModSyncSessionId;
-			offer.OfferId = NextModSyncOfferId++;
-			if (NextModSyncOfferId == 0) {
-				NextModSyncOfferId = 1;
+			if (!RandomNonZeroU32(offer.OfferId)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "random source failed", nowUs);
+				return;
 			}
 			offer.HostManifestDigest = LocalManifest.Digest;
 			offer.ClientManifestDigest = response.OverallDigest;
@@ -2454,7 +2566,7 @@ namespace RTE {
 			LobbyStateMessage.Started = HostConfigSent || LobbyStateMessage.Started;
 			LobbyStateMessage.MatchRunning = MatchRunning;
 			if (SessionMode == Mode::Host) {
-				LobbyStateMessage.PasswordRequired = !LobbyPassword.empty();
+				LobbyStateMessage.PasswordRequired = !Config.Password.empty();
 			}
 		}
 
@@ -2798,7 +2910,7 @@ namespace RTE {
 				return;
 			}
 			NetProtocol::DiscoveryResponse response;
-			response.Flags = !LobbyPassword.empty() ? 0x01 : 0x00;
+			response.Flags = !Config.Password.empty() ? 0x01 : 0x00;
 			response.MaxPlayers = Config.LobbyMode ? LobbyStateMessage.MaxPlayers : std::clamp<uint8_t>(Config.Slots, 2, NetProtocol::c_MaxPlayers);
 			uint8_t humanCount = 1;
 			for (const HostPeer& peer: Clients) {
@@ -2998,6 +3110,7 @@ namespace RTE {
 
 		void SetFatal(const std::string& detail) {
 			const bool firstFailure = !FatalError;
+			ZeroPassword(); // Fatal session failure must not keep a password in config memory.
 			HostDiscoveryLockRequested = false;
 			BrowserDiscoveryLockRequested = false;
 			UpdateMulticastLock();
@@ -3599,6 +3712,21 @@ namespace RTE {
 			return true;
 		}
 
+		bool EncodeInputPacketForConnection(NetConnection& conn, const NetProtocol::InputBundle& bundle, const std::vector<uint8_t>& payload, uint32_t sessionToken, std::vector<uint8_t>& outPacket) {
+			if (conn.IsSecureControlActive()) {
+				uint8_t mac[NetProtocol::c_SecureUdpMacBytes] = {};
+				if (!conn.ComputeOutboundUdpMac(bundle.Tick, payload.data(), payload.size(), mac)) {
+					return false;
+				}
+				std::vector<uint8_t> securePayload;
+				if (!NetProtocol::EncodeSecureInputPayload(conn.GetOutboundUdpDirection(), conn.GetAssignedSlot(), bundle.Tick, mac, payload.data(), payload.size(), securePayload)) {
+					return false;
+				}
+				return NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacketSecure), sessionToken, securePayload.data(), securePayload.size(), outPacket);
+			}
+			return NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), sessionToken, payload.data(), payload.size(), outPacket);
+		}
+
 		bool SendBundleToPeer(HostPeer& peer, const NetProtocol::InputBundle& bundle) {
 			if (!peer.Conn || !peer.Conn->IsEstablished() || !peer.UdpPeer.IsValid()) {
 				return false;
@@ -3608,7 +3736,7 @@ namespace RTE {
 				return false;
 			}
 			std::vector<uint8_t> packet;
-			if (!NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), peer.Conn->GetSessionToken(), payload.data(), payload.size(), packet)) {
+			if (!EncodeInputPacketForConnection(*peer.Conn, bundle, payload, peer.Conn->GetSessionToken(), packet)) {
 				return false;
 			}
 			MaxUdpPacketBytesSent = std::max(MaxUdpPacketBytesSent, static_cast<uint32_t>(packet.size()));
@@ -4076,6 +4204,11 @@ namespace RTE {
 		}
 
 		void StartHost() {
+			if (Config.AllowModSync && (Config.RequireEncryption || !Config.Password.empty())) {
+				// H2 fail-closed (defense in depth): secure hosts cannot negotiate plaintext mod sync.
+				SetFatal("mod sync cannot be combined with encryption or a password (secure mode)");
+				return;
+			}
 			EnsureLocalManifest(false, true);
 			if (!LocalManifestReady || LocalManifestFailed) {
 				SetFatal("local mod manifest failed: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError));
@@ -4106,7 +4239,28 @@ namespace RTE {
 			AdvanceSessionTo(SessionState, NetProtocol::SessionState::WaitingForConfig);
 			Started = true;
 			NetMessage("host started on port " + std::to_string(Config.Port));
-			RTE::NetLog::Instance().LogFields(0, "host_start", {{"port", std::to_string(Config.Port)}, {"mode", Config.DedicatedHost ? "dedicated" : "direct"}, {"lobby", Config.LobbyMode ? "1" : "0"}, {"slots", std::to_string(Config.Slots)}, {"humans", std::to_string(Config.Humans)}, {"mapper", "placeholder"}});
+			std::string mapperStatus = "disabled";
+			if (g_SettingsMan.GetEnableUPnP()) {
+				if (!PortMapper) {
+					PortMapper = std::make_unique<NetPortMapper>();
+				}
+				NetPortMapper::Config mapperConfig;
+				mapperConfig.InternalPort = HostUdpPort;
+				mapperConfig.ExternalPort = HostUdpPort;
+				mapperConfig.TimeoutMs = 800; // Total bounded budget so hosting start never blocks for seconds.
+				mapperConfig.EnableNatPmp = true;
+				mapperConfig.EnableUpnp = true;
+				const NetPortMapper::Result mapResult = PortMapper->Start(mapperConfig);
+				PortMapperMapped = mapResult.Mapped;
+				mapperStatus = mapResult.Mapped ? mapResult.Method : (mapResult.Attempted ? "failed" : "disabled");
+				RTE::NetLog::Instance().LogFields(0, "port_mapper", {{"enabled", "1"}, {"attempted", mapResult.Attempted ? "1" : "0"}, {"mapped", mapResult.Mapped ? "1" : "0"}, {"method", mapResult.Method}, {"detail", mapResult.Detail}, {"tcp_port", std::to_string(HostTcpPort)}, {"udp_port", std::to_string(HostUdpPort)}});
+				if (!mapResult.Mapped) {
+					NetMessage("UPnP/NAT-PMP mapping failed (" + mapResult.Detail + "); forward TCP+UDP " + std::to_string(HostTcpPort) + " manually on your router");
+				}
+			} else {
+				RTE::NetLog::Instance().LogFields(0, "port_mapper", {{"enabled", "0"}, {"attempted", "0"}, {"mapped", "0"}, {"method", "disabled"}, {"detail", "setting_off"}});
+			}
+			RTE::NetLog::Instance().LogFields(0, "host_start", {{"port", std::to_string(Config.Port)}, {"mode", Config.DedicatedHost ? "dedicated" : "direct"}, {"lobby", Config.LobbyMode ? "1" : "0"}, {"slots", std::to_string(Config.Slots)}, {"humans", std::to_string(Config.Humans)}, {"mapper", mapperStatus}, {"encryption_required", Config.RequireEncryption ? "1" : "0"}, {"login", Config.Password.empty() ? "none" : "required"}});
 			LogState("host", "WaitingForConfig");
 		}
 
@@ -4502,7 +4656,7 @@ namespace RTE {
 					continue;
 				}
 				std::vector<uint8_t> packet;
-				if (!NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), peer.Conn->GetSessionToken(), payload.data(), payload.size(), packet)) {
+				if (!EncodeInputPacketForConnection(*peer.Conn, bundle, payload, peer.Conn->GetSessionToken(), packet)) {
 					if (!peer.LoggedBroadcastEncodeFail) {
 						peer.LoggedBroadcastEncodeFail = true;
 						NetMessage("host broadcast encodeFail tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " bytes=" + std::to_string(payload.size()));
@@ -4802,7 +4956,7 @@ namespace RTE {
 				return;
 			}
 			std::vector<uint8_t> packet;
-			if (!NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), ClientConnection->GetSessionToken(), payload.data(), payload.size(), packet)) {
+			if (!EncodeInputPacketForConnection(*ClientConnection, bundle, payload, ClientConnection->GetSessionToken(), packet)) {
 				return;
 			}
 			size_t sent = 0;
@@ -4840,7 +4994,7 @@ namespace RTE {
 					std::vector<uint8_t> payload;
 					if (NetProtocol::EncodeInputBundlePayload(bundle, payload)) {
 						std::vector<uint8_t> packet;
-						if (NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), ClientConnection->GetSessionToken(), payload.data(), payload.size(), packet)) {
+						if (EncodeInputPacketForConnection(*ClientConnection, bundle, payload, ClientConnection->GetSessionToken(), packet)) {
 							size_t sent = 0;
 							const NetSocket::IoStatus resendStatus = UdpSocket.SendTo(packet.data(), packet.size(), HostUdpAddress, sent);
 							if (resendStatus == NetSocket::IoStatus::Ok && sent == packet.size()) {
@@ -5546,6 +5700,7 @@ namespace RTE {
 				if (eraseEarly) {
 					if (Config.LobbyMode && it->Conn && it->Conn->HasReject()) {
 						++RejectedJoins;
+						RTE::NetLog::Instance().LogFields(0, "handshake_reject", {{"side", "host"}, {"reason", NetProtocol::HandshakeRejectReasonName(it->Conn->GetRejectReason())}});
 					}
 					it = Clients.erase(it);
 				} else {
@@ -5574,6 +5729,9 @@ namespace RTE {
 					EnsureLocalManifest(false);
 					policy.ModManifestDigest = (LocalManifestReady && !LocalManifestFailed) ? LocalManifest.Digest : NetProtocol::ModManifestDigest{};
 					policy.AllowModSync = HostModSyncEnabled;
+					policy.RequireEncryption = Config.RequireEncryption;
+					policy.Password = Config.Password;
+					policy.PasswordRequired = !Config.Password.empty();
 					policy.CurrentPlayerCount = static_cast<uint8_t>(1 + Clients.size());
 					policy.MaxPlayers = DesiredHumans;
 					if ((!LocalManifestReady || LocalManifestFailed || !LocalManifestError.empty()) && !policy.ForcedReject.has_value()) {
@@ -5590,7 +5748,9 @@ namespace RTE {
 						policy.MaxPlayers = std::clamp<uint8_t>(LobbyStateMessage.MaxPlayers, 2, NetProtocol::c_MaxPlayers);
 						policy.CurrentPlayerCount = static_cast<uint8_t>(1 + lobbyClientCount);
 						policy.DeferActivitySelection = true;
-						policy.PasswordRequired = !LobbyPassword.empty();
+						policy.PasswordRequired = !Config.Password.empty();
+						policy.Password = Config.Password;
+						policy.RequireEncryption = Config.RequireEncryption;
 						if (HostConfigSent || MatchStarted) {
 							// Typed late-join reject: accepted only to emit HandshakeReject(ShuttingDown); no slot
 							// is assigned and the peer is never added to the roster or start participants.
@@ -5620,10 +5780,12 @@ namespace RTE {
 						if (HostConfigSent || MatchStarted) {
 							// Never admit a late hot-join (e.g. into a slot freed by peer removal) once the start
 							// barrier has begun or the match is running; expected Phase 5 clients connected earlier.
+							NetCrypto::WipeString(policy.Password);
 							accepted->Close();
 							continue;
 						}
 						if (Clients.size() >= static_cast<size_t>(DesiredHumans - 1)) {
+							NetCrypto::WipeString(policy.Password);
 							accepted->Close();
 							continue;
 						}
@@ -5641,9 +5803,44 @@ namespace RTE {
 							}
 						}
 						if (slot == 0) {
+							NetCrypto::WipeString(policy.Password);
 							accepted->Close();
 							continue;
 						}
+					}
+					// N2: per-source-IP pending-handshake quota (all hosts, plaintext and secure) plus the
+					// existing global pending secure cap. Established peers and already-admitted loopback
+					// clients do not count as pending, so the 8-peer loopback smoke still fits. Over-quota
+					// connections are closed without a slot assignment (no typed reject is sent because the
+					// peer has not been admitted to a handshake yet); the accept path stays bounded.
+					{
+						const bool securePolicy = Config.RequireEncryption || !Config.Password.empty();
+						std::vector<NetProtocol::PendingHandshakePeer> pendingPeers;
+						pendingPeers.reserve(Clients.size());
+						for (const HostPeer& existing: Clients) {
+							NetProtocol::PendingHandshakePeer view;
+							view.AddressNetworkOrder = existing.TcpPeer.IPv4NetworkOrder;
+							view.Established = existing.Established;
+							pendingPeers.push_back(view);
+						}
+						const uint32_t candidateAddress = peerAddress.IsValid() ? peerAddress.IPv4NetworkOrder : 0U;
+						const size_t globalPendingQuota = securePolicy ? NetProtocol::c_MaxPendingSecureHandshakes : 0;
+						const NetProtocol::PendingHandshakeQuota quota = NetProtocol::EvaluatePendingHandshakeQuota(pendingPeers, candidateAddress, NetProtocol::c_MaxPendingHandshakesPerIp, globalPendingQuota);
+						if (!quota.Allowed) {
+							NetCrypto::WipeString(policy.Password);
+							if (ShouldLogHandshakeQuota(candidateAddress, nowUs)) {
+								RTE::NetLog::Instance().LogFields(0, "handshake_quota", {{"reason", quota.PendingFromAddress >= NetProtocol::c_MaxPendingHandshakesPerIp ? "per_ip_pending" : "global_pending"}, {"pending", std::to_string(quota.PendingTotal)}});
+							}
+							accepted->Close();
+							continue;
+						}
+					}
+					uint32_t token = 0;
+					uint64_t nonce = 0;
+					if (!RandomNonZeroU32(token) || !RandomNonZeroU64(nonce)) {
+						NetCrypto::WipeString(policy.Password);
+						accepted->Close();
+						continue;
 					}
 					peer.Slot = slot;
 					peer.TcpPeer = peerAddress;
@@ -5652,12 +5849,8 @@ namespace RTE {
 					peer.Conn->SetHeartbeatIntervalMs(100);
 					peer.Conn->SetHeartbeatTimeoutMs(15000);
 					peer.Conn->AttachAcceptedSocket(std::move(accepted), peerAddress);
-					const uint32_t token = NextSessionToken++;
-					if (NextSessionToken == 0) {
-						NextSessionToken = 1;
-					}
-					const uint64_t nonce = NextHostNonce + static_cast<uint64_t>(token);
 					peer.Conn->ConfigureHostHandshake(policy, slot, token, HostUdpPort, nonce);
+					NetCrypto::WipeString(policy.Password);
 					if (!peer.TcpPeer.IsValid()) {
 						peer.TcpPeer = peer.Conn->GetRemoteAddress();
 					}
@@ -5688,6 +5881,8 @@ namespace RTE {
 							}
 							NetMessage("host handshake established slot " + FormatSlot(peer.Slot));
 							RTE::NetLog::Instance().LogFields(0, "handshake", {{"side", "host"}, {"slot", std::to_string(peer.Slot)}, {"peer", FormatAddress(peer.TcpPeer)}});
+							const std::string hostAuth = peer.Conn->IsSecureControlActive() ? (peer.Conn->WasPasswordAuthenticated() ? "password" : "unauthenticated") : "none";
+							RTE::NetLog::Instance().LogFields(0, "security", {{"side", "host"}, {"slot", std::to_string(peer.Slot)}, {"encrypted", peer.Conn->IsSecureControlActive() ? "1" : "0"}, {"login", peer.Conn->WasPasswordAuthenticated() ? "challenge" : "none"}, {"host_auth", hostAuth}, {"suite", std::to_string(peer.Conn->GetNegotiatedCryptoSuite())}});
 							LogState("host", "Established");
 						}
 						peer.Established = true;
@@ -5940,7 +6135,8 @@ namespace RTE {
 				if (!MatchRunning) {
 					continue;
 				}
-				if (received > NetProtocol::c_MaxUdpPacketBytes || !packetDecoded || header.Type != static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket)) {
+				const bool inputType = packetDecoded && (header.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket) || header.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacketSecure));
+				if (received > NetProtocol::c_MaxUdpPacketBytes || !inputType) {
 					++BundlesRejected;
 					continue;
 				}
@@ -5976,8 +6172,46 @@ namespace RTE {
 					continue;
 				}
 				BytesReceived += received;
+				const bool peerSecure = matchedPeer->Conn->IsSecureControlActive();
+				const uint8_t* bundlePtr = payloadPtr;
+				size_t bundleSize = payloadSize;
+				bool hasSecureTick = false;
+				uint32_t secureTick = 0;
+				if (peerSecure) {
+					if (header.Type != static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacketSecure)) {
+						++BundlesRejected;
+						continue;
+					}
+					uint8_t direction = 0;
+					uint8_t slot = 0;
+					const uint8_t* mac = nullptr;
+					const uint8_t* innerPayload = nullptr;
+					size_t innerSize = 0;
+					if (!NetProtocol::DecodeSecureInputPayload(std::span<const uint8_t>(payloadPtr, payloadSize), direction, slot, secureTick, mac, innerPayload, innerSize)) {
+						++BundlesRejected;
+						continue;
+					}
+					if (direction != matchedPeer->Conn->GetInboundUdpDirection() || slot != matchedPeer->Slot) {
+						++BundlesRejected;
+						continue;
+					}
+					if (matchedPeer->Conn->VerifyInboundUdp(secureTick, innerPayload, innerSize, mac) != NetConnection::UdpSecurityStatus::Ok) {
+						++BundlesRejected;
+						continue;
+					}
+					bundlePtr = innerPayload;
+					bundleSize = innerSize;
+					hasSecureTick = true;
+				} else if (header.Type != static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket)) {
+					++BundlesRejected;
+					continue;
+				}
 				NetProtocol::InputBundle bundle;
-				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(payloadPtr, payloadSize), bundle)) {
+				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(bundlePtr, bundleSize), bundle)) {
+					++BundlesRejected;
+					continue;
+				}
+				if (hasSecureTick && bundle.Tick != secureTick) {
 					++BundlesRejected;
 					continue;
 				}
@@ -6033,8 +6267,14 @@ namespace RTE {
 					return;
 				}
 				request.ModManifestDigest = LocalManifest.Digest;
-				request.ClientNonce = ClientNonce++;
-				if (!connection->SendHandshakeRequest(request)) {
+				if (!RandomNonZeroU64(request.ClientNonce)) {
+					LobbyFailure = LobbyFailureReason::ProtocolError;
+					SetFatal("secure random source failed");
+					return;
+				}
+				connection->SetClientPassword(Config.Password);
+				if (!connection->SendHandshakeCapabilities() || !connection->SendHandshakeRequest(request)) {
+					connection->Close();
 					return;
 				}
 				ClientConnection = std::move(connection);
@@ -6058,6 +6298,9 @@ namespace RTE {
 				AdvanceSessionTo(SessionState, NetProtocol::SessionState::WaitingForConfig);
 				NetMessage("client handshake established slot " + FormatSlot(LocalSlot));
 				RTE::NetLog::Instance().LogFields(0, "handshake", {{"side", "client"}, {"slot", std::to_string(LocalSlot)}});
+				const std::string clientHostAuth = ClientConnection->IsSecureControlActive() ? (ClientConnection->WasPasswordAuthenticated() ? "password" : "unauthenticated") : "none";
+				RTE::NetLog::Instance().LogFields(0, "security", {{"side", "client"}, {"slot", std::to_string(LocalSlot)}, {"encrypted", ClientConnection->IsSecureControlActive() ? "1" : "0"}, {"login", ClientConnection->WasPasswordAuthenticated() ? "challenge" : "none"}, {"host_auth", clientHostAuth}, {"suite", std::to_string(ClientConnection->GetNegotiatedCryptoSuite())}});
+				ZeroPassword(); // Password no longer needed after the client handshake completed.
 				LogState("client", "WaitingForConfig");
 			}
 
@@ -6114,6 +6357,7 @@ namespace RTE {
 				if (ClientConnection->HasReject()) {
 					const NetProtocol::HandshakeRejectReason rejectReason = ClientConnection->GetRejectReason();
 					LobbyFailure = MapRejectReason(rejectReason);
+					RTE::NetLog::Instance().LogFields(0, "handshake_reject", {{"side", "client"}, {"reason", NetProtocol::HandshakeRejectReasonName(rejectReason)}});
 					if (rejectReason == NetProtocol::HandshakeRejectReason::ModMismatch) {
 						RecordModMismatchLine("local " + ShortHexText(LocalManifestHex, 12) + "; " + ClientConnection->GetRejectDetail());
 					}
@@ -6187,7 +6431,7 @@ namespace RTE {
 				if (decoded && NetProtocol::IsDiscoveryUdpMessageType(header.Type)) {
 					continue;
 				}
-				const bool typeOk = decoded && header.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket);
+				const bool typeOk = decoded && (header.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket) || header.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacketSecure));
 				const bool tokenMatch = decoded && ClientConnection && header.SessionToken == ClientConnection->GetSessionToken();
 				const bool sourceMatch = decoded && source == HostUdpAddress;
 				if (!LoggedClientUdpRx) {
@@ -6226,12 +6470,50 @@ namespace RTE {
 					++BundlesRejected;
 					continue;
 				}
+				const bool clientSecure = ClientConnection && ClientConnection->IsSecureControlActive();
+				const uint8_t* bundlePayloadPtr = payloadPtr;
+				size_t bundlePayloadSize = payloadSize;
+				uint32_t secureTick = 0;
+				bool hasSecureTick = false;
+				if (clientSecure) {
+					if (header.Type != static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacketSecure)) {
+						++BundlesRejected;
+						continue;
+					}
+					uint8_t direction = 0;
+					uint8_t slot = 0;
+					const uint8_t* mac = nullptr;
+					const uint8_t* innerPayload = nullptr;
+					size_t innerSize = 0;
+					if (!NetProtocol::DecodeSecureInputPayload(std::span<const uint8_t>(payloadPtr, payloadSize), direction, slot, secureTick, mac, innerPayload, innerSize)) {
+						++BundlesRejected;
+						continue;
+					}
+					if (direction != ClientConnection->GetInboundUdpDirection() || slot != ClientConnection->GetAssignedSlot()) {
+						++BundlesRejected;
+						continue;
+					}
+					if (ClientConnection->VerifyInboundUdp(secureTick, innerPayload, innerSize, mac) != NetConnection::UdpSecurityStatus::Ok) {
+						++BundlesRejected;
+						continue;
+					}
+					bundlePayloadPtr = innerPayload;
+					bundlePayloadSize = innerSize;
+					hasSecureTick = true;
+				} else if (header.Type != static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket)) {
+					++BundlesRejected;
+					continue;
+				}
 				NetProtocol::InputBundle bundle;
-				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(payloadPtr, payloadSize), bundle)) {
+				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(bundlePayloadPtr, bundlePayloadSize), bundle)) {
 					if (!LoggedClientRejectBundleDecode) {
 						LoggedClientRejectBundleDecode = true;
-						NetMessage("client reject bundleDecode payloadBytes=" + std::to_string(payloadSize));
+						NetMessage("client reject bundleDecode payloadBytes=" + std::to_string(bundlePayloadSize));
 					}
+					++BundlesRejected;
+					continue;
+				}
+				if (hasSecureTick && bundle.Tick != secureTick) {
 					++BundlesRejected;
 					continue;
 				}
@@ -6331,6 +6613,7 @@ MultiplayerMan::~MultiplayerMan() {
 }
 
 void MultiplayerMan::Configure(const NetLaunchConfig& config) {
+	m_Impl->ZeroPassword();
 	m_Impl->Config = config;
 	m_Impl->Configured = config.Enabled;
 	m_Impl->HostModSyncEnabled = config.AllowModSync;
@@ -6339,6 +6622,35 @@ void MultiplayerMan::Configure(const NetLaunchConfig& config) {
 		return;
 	}
 	m_Impl->SessionMode = config.Mode == static_cast<uint8_t>(Mode::Host) ? Mode::Host : Mode::Client;
+	// M2: unified password length cap (UI/crypto/env all 64 bytes) fails closed with a typed visible error.
+	if (config.Password.size() > NetCrypto::c_MaxPasswordBytes) {
+		m_Impl->ZeroPassword();
+		m_Impl->Config = NetLaunchConfig();
+		m_Impl->Config.Enabled = false;
+		m_Impl->Configured = false;
+		m_Impl->FatalError = true;
+		m_Impl->LobbyFailure = LobbyFailureReason::ProtocolError;
+		m_Impl->LobbyErrorDetail = "password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes";
+		m_Impl->ErrorDetail = m_Impl->LobbyErrorDetail;
+		m_Impl->LobbyUiState = LobbyState::Error;
+		m_Impl->HostModSyncEnabled = false;
+		return;
+	}
+	// H2 fail-closed: mod sync negotiation is plaintext during the handshake phase, so it cannot be
+	// combined with a secure host policy (RequireEncryption / password). Reject visibly instead of leaking.
+	if (m_Impl->SessionMode == Mode::Host && config.AllowModSync && (config.RequireEncryption || !config.Password.empty())) {
+		m_Impl->ZeroPassword();
+		m_Impl->Config = NetLaunchConfig();
+		m_Impl->Config.Enabled = false;
+		m_Impl->Configured = false;
+		m_Impl->HostModSyncEnabled = false;
+		m_Impl->FatalError = true;
+		m_Impl->LobbyFailure = LobbyFailureReason::ProtocolError;
+		m_Impl->LobbyErrorDetail = "mod sync cannot be combined with encryption or a password (secure mode)";
+		m_Impl->ErrorDetail = m_Impl->LobbyErrorDetail;
+		m_Impl->LobbyUiState = LobbyState::Error;
+		return;
+	}
 	std::string normalizedName;
 	if (!NetProtocol::NormalizePlayerName(config.PlayerName.empty() ? (m_Impl->SessionMode == Mode::Host ? "Host" : "Client") : config.PlayerName, normalizedName)) {
 		normalizedName.clear();
@@ -6355,11 +6667,8 @@ bool MultiplayerMan::IsNetRequested() const {
 }
 
 void MultiplayerMan::Start() {
-	if (!m_Impl->Configured || m_Impl->Started) {
-		return;
-	}
-	if (m_Impl->Config.RequireEncryption) {
-		m_Impl->SetFatal("encryption required (-require-encryption) is not supported until Phase 9");
+	if (!m_Impl->Configured || m_Impl->Started || m_Impl->FatalError) {
+		m_Impl->ZeroPassword();
 		return;
 	}
 	ModSync::SweepStaleStaging(System::GetWorkingDirectory() + System::GetModDirectory());
@@ -6624,6 +6933,26 @@ MultiplayerMan::Status MultiplayerMan::GetStatus() const {
 	status.ModSyncBytesCompleted = impl.SyncBytesCompleted;
 	status.ModSyncBytesTotal = impl.SyncBytesTotal;
 	if (impl.SessionMode == Mode::Host) {
+		// Configured policy (PasswordRequired/EncryptionRequired) is distinct from active session facts.
+		status.PasswordRequired = !impl.Config.Password.empty();
+		status.EncryptionRequired = impl.Config.RequireEncryption;
+		for (const auto& peer: impl.Clients) {
+			if (peer.Conn && peer.Conn->IsEstablished()) {
+				if (peer.Conn->IsSecureControlActive()) {
+					status.Encrypted = true;
+				}
+				if (peer.Conn->WasPasswordAuthenticated()) {
+					status.PasswordAuthenticated = true;
+				}
+			}
+		}
+	} else if (impl.SessionMode == Mode::Client && impl.ClientConnection) {
+		status.Encrypted = impl.ClientConnection->IsSecureControlActive();
+		status.PasswordAuthenticated = impl.ClientConnection->WasPasswordAuthenticated();
+		status.PasswordRequired = impl.LobbyStateMessage.PasswordRequired || impl.ClientConnection->IsPasswordRequiredByHost();
+		status.EncryptionRequired = impl.Config.RequireEncryption || impl.ClientConnection->IsEncryptionRequiredByHost();
+	}
+	if (impl.SessionMode == Mode::Host) {
 		for (const Impl::HostPeer& peer: impl.Clients) {
 			if (peer.Conn && peer.Conn->HasRttSample()) {
 				status.RttMicroseconds = std::max(status.RttMicroseconds, peer.Conn->GetRttMicroseconds());
@@ -6657,11 +6986,25 @@ std::string MultiplayerMan::GetOverlayMessage() const {
 	if (status.Paused) {
 		return "Paused by host order (slot " + FormatSlot(status.PauseSourceSlot) + " request)";
 	}
+	std::string securityLabel;
+	if (status.Encrypted) {
+		if (status.PasswordAuthenticated) {
+			securityLabel = " [ENCRYPTED + PASSWORD]";
+		} else if (status.SessionMode == Mode::Client) {
+			securityLabel = " [ENCRYPTED - UNAUTHENTICATED HOST]";
+		} else {
+			securityLabel = " [ENCRYPTED]";
+		}
+	} else if (status.EncryptionRequired || status.PasswordRequired) {
+		securityLabel = " [SECURE HANDSHAKE PENDING]";
+	} else {
+		securityLabel = " [UNENCRYPTED]";
+	}
 	if (!status.MatchRunning) {
 		if (status.SessionMode == Mode::Host) {
-			return "Waiting for players... (" + std::to_string(status.HumanCount) + " humans, " + std::to_string(status.TotalSlots) + " slots)";
+			return "Waiting for players... (" + std::to_string(status.HumanCount) + " humans, " + std::to_string(status.TotalSlots) + " slots)" + securityLabel;
 		}
-		return "Joining host... (slot " + std::to_string(static_cast<int>(status.LocalSlot) + 1) + ")";
+		return "Joining host... (slot " + std::to_string(static_cast<int>(status.LocalSlot) + 1) + ")" + securityLabel;
 	}
 	if (status.Waiting) {
 		if (status.WaitingSlotMask != 0) {
@@ -6678,11 +7021,20 @@ std::string MultiplayerMan::GetOverlayMessage() const {
 			if (status.StallDeadlineExceeded) {
 				message += " [stalled]";
 			}
-			return message;
+			return message + securityLabel;
 		}
-		return "Waiting for host bundle (tick " + std::to_string(status.WaitingTick) + ")";
+		return std::string("Waiting for host bundle (tick ") + std::to_string(status.WaitingTick) + ")" + securityLabel;
 	}
-	return std::string();
+	if (status.Encrypted) {
+		if (status.PasswordAuthenticated) {
+			return std::string("Encrypted + password-authenticated session");
+		}
+		return status.SessionMode == Mode::Client ? std::string("Encrypted session (unauthenticated host)") : std::string("Encrypted session");
+	}
+	if (status.EncryptionRequired || status.PasswordRequired) {
+		return std::string("UNENCRYPTED session (secure handshake pending/required)");
+	}
+	return std::string("UNENCRYPTED session");
 }
 
 bool MultiplayerMan::HasFatalError() const {
@@ -6721,6 +7073,22 @@ bool MultiplayerMan::StartHostingLobby(const LobbyHostConfig& config) {
 		impl.StopLobbyAndReset();
 	}
 	impl.StopDiscoveryInternal();
+	if (config.Password.size() > NetCrypto::c_MaxPasswordBytes) {
+		impl.LobbyFailure = LobbyFailureReason::ProtocolError;
+		impl.LobbyErrorDetail = "password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes";
+		impl.ErrorDetail = impl.LobbyErrorDetail;
+		impl.LobbyUiState = LobbyState::Error;
+		impl.ZeroPassword();
+		return false;
+	}
+	if (config.AllowModSync && (config.RequireEncryption || !config.Password.empty())) {
+		impl.LobbyFailure = LobbyFailureReason::ProtocolError;
+		impl.LobbyErrorDetail = "mod sync cannot be combined with encryption or a password (secure mode)";
+		impl.ErrorDetail = impl.LobbyErrorDetail;
+		impl.LobbyUiState = LobbyState::Error;
+		impl.ZeroPassword();
+		return false;
+	}
 	NetLaunchConfig launch;
 	launch.Enabled = true;
 	launch.Mode = static_cast<uint8_t>(Mode::Host);
@@ -6736,11 +7104,12 @@ bool MultiplayerMan::StartHostingLobby(const LobbyHostConfig& config) {
 	launch.DedicatedHost = config.DedicatedHost;
 	launch.AutoStart = config.AutoStart;
 	launch.RequireEncryption = config.RequireEncryption;
+	launch.Password = config.Password; // In-memory only; wiped from launch after Configure copies it.
 	launch.InputLogPath = config.InputLogPath;
 	launch.AllowModSync = config.AllowModSync;
 	Configure(launch);
+	NetCrypto::WipeString(launch.Password);
 	impl.ResetLobbyState();
-	impl.LobbyPassword = config.Password;
 	impl.InitHostLobbyRoster();
 	if (!NetProtocol::ValidateLobbyRoster(impl.LobbyStateMessage)) {
 		impl.LobbyFailure = LobbyFailureReason::StartFailed;
@@ -6774,7 +7143,17 @@ bool MultiplayerMan::StartJoiningLobby(const LobbyJoinConfig& config) {
 	if (config.Address.empty()) {
 		impl.LobbyFailure = LobbyFailureReason::Refused;
 		impl.LobbyErrorDetail = "empty join address";
+		impl.ErrorDetail = impl.LobbyErrorDetail;
 		impl.LobbyUiState = LobbyState::Error;
+		impl.ZeroPassword();
+		return false;
+	}
+	if (config.Password.size() > NetCrypto::c_MaxPasswordBytes) {
+		impl.LobbyFailure = LobbyFailureReason::ProtocolError;
+		impl.LobbyErrorDetail = "password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes";
+		impl.ErrorDetail = impl.LobbyErrorDetail;
+		impl.LobbyUiState = LobbyState::Error;
+		impl.ZeroPassword();
 		return false;
 	}
 	NetLaunchConfig launch;
@@ -6790,7 +7169,9 @@ bool MultiplayerMan::StartJoiningLobby(const LobbyJoinConfig& config) {
 	launch.ActivityName = config.ActivityName.empty() ? "Net Test" : config.ActivityName;
 	launch.ScenarioName = config.ScenarioName.empty() ? "Net Test Arena" : config.ScenarioName;
 	launch.JoinTimeoutMs = config.TimeoutMs >= 100 ? config.TimeoutMs : 15000;
+	launch.Password = config.Password; // In-memory only; wiped from launch after Configure copies it.
 	Configure(launch);
+	NetCrypto::WipeString(launch.Password);
 	impl.ResetLobbyState();
 	impl.LobbyUiState = LobbyState::Joining;
 	Start();
@@ -6940,7 +7321,27 @@ LobbySnapshot MultiplayerMan::GetLobbySnapshot() const {
 	snapshot.RejectedJoins = impl.RejectedJoins;
 	snapshot.Started = impl.LobbyStateMessage.Started;
 	snapshot.MatchRunning = impl.LobbyStateMessage.MatchRunning || impl.MatchRunning;
-	snapshot.PasswordRequired = impl.LobbyStateMessage.PasswordRequired || !impl.LobbyPassword.empty();
+	snapshot.PasswordRequired = impl.LobbyStateMessage.PasswordRequired || (impl.SessionMode == Mode::Host && !impl.Config.Password.empty());
+	snapshot.EncryptionRequired = impl.Config.RequireEncryption;
+	if (impl.SessionMode == Mode::Host) {
+		// Host: PasswordRequired/EncryptionRequired are configured policy; Encrypted/PasswordAuthenticated
+		// reflect active established peer sessions (false before a client completes the handshake).
+		for (const auto& peer: impl.Clients) {
+			if (peer.Conn && peer.Conn->IsEstablished()) {
+				if (peer.Conn->IsSecureControlActive()) {
+					snapshot.Encrypted = true;
+				}
+				if (peer.Conn->WasPasswordAuthenticated()) {
+					snapshot.PasswordAuthenticated = true;
+				}
+			}
+		}
+	} else if (impl.SessionMode == Mode::Client && impl.ClientConnection) {
+		snapshot.Encrypted = impl.ClientConnection->IsSecureControlActive();
+		snapshot.PasswordAuthenticated = impl.ClientConnection->WasPasswordAuthenticated();
+		snapshot.PasswordRequired = snapshot.PasswordRequired || impl.ClientConnection->IsPasswordRequiredByHost();
+		snapshot.EncryptionRequired = snapshot.EncryptionRequired || impl.ClientConnection->IsEncryptionRequiredByHost();
+	}
 	snapshot.ActivityType = impl.LobbyStateMessage.ActivityType;
 	snapshot.ActivityName = impl.LobbyStateMessage.ActivityName;
 	snapshot.ScenarioName = impl.LobbyStateMessage.ScenarioName;
@@ -7261,9 +7662,11 @@ const char* MultiplayerMan::LobbyFailureReasonText(LobbyFailureReason reason) {
 		case LobbyFailureReason::Full:
 			return "Lobby is full";
 		case LobbyFailureReason::PasswordRequired:
-			return "Password required (authentication arrives in Phase 9)";
+			return "Password required (enter the join password in the browser)";
 		case LobbyFailureReason::AuthFailed:
-			return "Authentication failed";
+			return "Authentication failed (wrong password or host failed authentication)";
+		case LobbyFailureReason::EncryptionRequired:
+			return "Host requires an encrypted session (secure client required)";
 		case LobbyFailureReason::Refused:
 			return "Connection refused by host";
 		case LobbyFailureReason::ProtocolError:
@@ -7526,6 +7929,14 @@ bool MultiplayerMan::IsModSyncEnabled() const {
 
 void MultiplayerMan::SetModSyncEnabled(bool enabled) {
 	if (!m_Impl) {
+		return;
+	}
+	if (enabled && (m_Impl->Config.RequireEncryption || !m_Impl->Config.Password.empty())) {
+		// H2 fail-closed: plaintext mod sync cannot be combined with a secure host policy. Refuse to
+		// enable it and keep the flag/config snapshot consistent (disabled) at every layer.
+		m_Impl->HostModSyncEnabled = false;
+		m_Impl->Config.AllowModSync = false;
+		RTE::NetLog::Instance().LogFields(0, "mod_sync_blocked", {{"reason", "secure_mode"}});
 		return;
 	}
 	m_Impl->HostModSyncEnabled = enabled;

@@ -55,7 +55,9 @@ namespace RTE {
 		/// @return The formatted line, capped at c_NetLogMaxLineBytes.
 		static std::string FormatLine(uint64_t tick, std::string_view event, std::string_view keyValues, uint64_t timestampMs);
 
-		/// Redacts values for sensitive keys (password/secret/token/key/chat) and sanitizes text.
+		/// Redacts values for sensitive keys (password/secret/token/key/auth/chat) and sanitizes text.
+		/// The non-secret status field `host_auth` (none|password|unauthenticated) is logged verbatim
+		/// (sanitized) so operators can distinguish password-authenticated hosts from encryption-only ones.
 		static std::string RedactValue(std::string_view key, std::string_view value);
 
 		/// Strips control characters, collapses unsafe chars, and truncates to maxBytes.

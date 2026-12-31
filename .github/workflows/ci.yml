@@ -84,7 +84,7 @@ jobs:
         run: |
           mkdir -p Userdata
           printf 'SettingsMan\n' > Userdata/Settings.ini
-          timeout 120 xvfb-run -a ./build/CortexCommand -headless -netselftest --fuzz
+          timeout 600 xvfb-run -a ./build/CortexCommand -headless -netselftest --fuzz --manifest --modsync --security
 
       - name: Run scripted determinism suite (headless + windowed via Xvfb)
         run: |

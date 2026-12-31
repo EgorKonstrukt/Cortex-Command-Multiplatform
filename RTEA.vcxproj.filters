@@ -139,6 +139,12 @@
     <ClInclude Include="Source\System\Sha256.h">
       <Filter>System</Filter>
     </ClInclude>
+    <ClInclude Include="Source\System\NetCrypto.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\NetPortMapper.h">
+      <Filter>System</Filter>
+    </ClInclude>
     <ClInclude Include="Source\System\ModManifest.h">
       <Filter>System</Filter>
     </ClInclude>
@@ -808,6 +814,12 @@
     <ClCompile Include="Source\System\NetConnection.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="Source\System\NetCrypto.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\NetPortMapper.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="Source\System\NetLog.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -818,6 +830,9 @@
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\sha256_impl.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\System\monocypher_impl.cpp">
       <Filter>System</Filter>
     </ClCompile>
     <ClCompile Include="Source\System\ModManifest.cpp">

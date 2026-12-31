@@ -9,6 +9,7 @@
 #include "Entity.h"
 #include "TouchUI.h"
 #include "PlayerColorTable.h"
+#include "NetCrypto.h"
 
 #include "allegro.h"
 #include "GUI.h"
@@ -128,6 +129,8 @@ void MultiplayerMenuGUI::Clear() {
 	m_BrowserStatusLabel = nullptr;
 	m_LobbyListBox = nullptr;
 	m_AddressTextBox = nullptr;
+	m_BrowserPasswordLabel = nullptr;
+	m_BrowserPasswordTextBox = nullptr;
 	m_ButtonJoin = nullptr;
 	m_ButtonRefresh = nullptr;
 	m_ButtonAddFavorite = nullptr;
@@ -143,6 +146,11 @@ void MultiplayerMenuGUI::Clear() {
 	m_HostPortLabel = nullptr;
 	m_HostPortTextBox = nullptr;
 	m_PasswordLabel = nullptr;
+	m_HostPasswordTextBox = nullptr;
+	m_RequireEncryptionLabel = nullptr;
+	m_ButtonRequireEncryption = nullptr;
+	m_EnableUPnPLabel = nullptr;
+	m_ButtonEnableUPnP = nullptr;
 	m_MaxPlayersLabel = nullptr;
 	m_MaxPlayersTextBox = nullptr;
 	m_AllowModSyncLabel = nullptr;
@@ -187,6 +195,7 @@ void MultiplayerMenuGUI::Clear() {
 	m_ModSyncControlsVisible = false;
 	m_WasOfferPending = false;
 	m_HostAllowModSync = false;
+	m_HostRequireEncryption = false;
 	m_LastModSyncSession = 0;
 	m_ModSyncSignature.clear();
 	m_TransientStatus.clear();
@@ -231,6 +240,8 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	m_BrowserStatusLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "BrowserStatusLabel");
 	m_LobbyListBox = FindControl<GUIListBox>(m_GUIControlManager.get(), "LobbyListBox");
 	m_AddressTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "AddressTextBox");
+	m_BrowserPasswordLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "BrowserPasswordLabel");
+	m_BrowserPasswordTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "BrowserPasswordTextBox");
 	m_ButtonJoin = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonJoin");
 	m_ButtonRefresh = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonRefresh");
 	m_ButtonAddFavorite = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonAddFavorite");
@@ -244,6 +255,8 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	addTo(m_BrowserControls, m_BrowserStatusLabel);
 	addTo(m_BrowserControls, m_LobbyListBox);
 	addTo(m_BrowserControls, m_AddressTextBox);
+	addTo(m_BrowserControls, m_BrowserPasswordLabel);
+	addTo(m_BrowserControls, m_BrowserPasswordTextBox);
 	addTo(m_BrowserControls, m_ButtonJoin);
 	addTo(m_BrowserControls, m_ButtonRefresh);
 	addTo(m_BrowserControls, m_ButtonAddFavorite);
@@ -261,6 +274,11 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	m_HostPortLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "HostPortLabel");
 	m_HostPortTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "HostPortTextBox");
 	m_PasswordLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "PasswordLabel");
+	m_HostPasswordTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "HostPasswordTextBox");
+	m_RequireEncryptionLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "RequireEncryptionLabel");
+	m_ButtonRequireEncryption = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonRequireEncryption");
+	m_EnableUPnPLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "EnableUPnPLabel");
+	m_ButtonEnableUPnP = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonEnableUPnP");
 	m_MaxPlayersLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "MaxPlayersLabel");
 	m_MaxPlayersTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "MaxPlayersTextBox");
 	m_AllowModSyncLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "AllowModSyncLabel");
@@ -275,6 +293,11 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	addTo(m_HostSetupControls, m_HostPortLabel);
 	addTo(m_HostSetupControls, m_HostPortTextBox);
 	addTo(m_HostSetupControls, m_PasswordLabel);
+	addTo(m_HostSetupControls, m_HostPasswordTextBox);
+	addTo(m_HostSetupControls, m_RequireEncryptionLabel);
+	addTo(m_HostSetupControls, m_ButtonRequireEncryption);
+	addTo(m_HostSetupControls, m_EnableUPnPLabel);
+	addTo(m_HostSetupControls, m_ButtonEnableUPnP);
 	addTo(m_HostSetupControls, m_MaxPlayersLabel);
 	addTo(m_HostSetupControls, m_MaxPlayersTextBox);
 	addTo(m_HostSetupControls, m_AllowModSyncLabel);
@@ -347,6 +370,14 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	if (m_AddressTextBox) {
 		m_AddressTextBox->SetMaxTextLength(64);
 	}
+	if (m_BrowserPasswordTextBox) {
+		m_BrowserPasswordTextBox->SetMaxTextLength(64);
+		m_BrowserPasswordTextBox->SetPasswordMask(true);
+	}
+	if (m_HostPasswordTextBox) {
+		m_HostPasswordTextBox->SetMaxTextLength(64);
+		m_HostPasswordTextBox->SetPasswordMask(true);
+	}
 	if (m_HostNameTextBox) {
 		m_HostNameTextBox->SetMaxTextLength(24);
 		m_HostNameTextBox->SetText(g_SettingsMan.GetPlayerNetworkName());
@@ -404,31 +435,38 @@ void MultiplayerMenuGUI::ApplyLayout() {
 	// Browser layout.
 	place(m_BrowserTitle, x0, UI::Y(26.0F), wFull, UI::S(34.0F));
 	place(m_BrowserStatusLabel, x0, UI::Y(62.0F), wFull, UI::S(28.0F));
-	place(m_LobbyListBox, x0, UI::Y(94.0F), UI::S(560.0F), UI::S(250.0F));
+	place(m_LobbyListBox, x0, UI::Y(94.0F), UI::S(560.0F), UI::S(220.0F));
 	place(m_ButtonRefresh, UI::X(610.0F), UI::Y(94.0F), UI::S(300.0F), UI::S(46.0F));
 	place(m_ButtonHostRoom, UI::X(610.0F), UI::Y(146.0F), UI::S(300.0F), UI::S(46.0F));
-	place(m_AddressTextBox, x0, UI::Y(360.0F), UI::S(340.0F), UI::S(46.0F));
-	place(m_ButtonJoin, UI::X(378.0F), UI::Y(360.0F), UI::S(130.0F), UI::S(46.0F));
-	place(m_ButtonAddFavorite, UI::X(520.0F), UI::Y(360.0F), UI::S(190.0F), UI::S(46.0F));
-	place(m_FavoritesListBox, x0, UI::Y(420.0F), UI::S(560.0F), UI::S(118.0F));
-	place(m_ButtonJoinFavorite, UI::X(610.0F), UI::Y(420.0F), UI::S(300.0F), UI::S(46.0F));
-	place(m_ButtonRemoveFavorite, UI::X(610.0F), UI::Y(472.0F), UI::S(300.0F), UI::S(46.0F));
-	place(m_ButtonBrowserBack, UI::X(610.0F), UI::Y(524.0F), UI::S(300.0F), UI::S(46.0F));
+	place(m_BrowserPasswordLabel, UI::X(280.0F), UI::Y(316.0F), UI::S(240.0F), UI::S(24.0F));
+	place(m_AddressTextBox, x0, UI::Y(342.0F), UI::S(246.0F), UI::S(46.0F));
+	place(m_BrowserPasswordTextBox, UI::X(258.0F), UI::Y(342.0F), UI::S(200.0F), UI::S(46.0F));
+	place(m_ButtonJoin, UI::X(470.0F), UI::Y(342.0F), UI::S(120.0F), UI::S(46.0F));
+	place(m_ButtonAddFavorite, UI::X(600.0F), UI::Y(342.0F), UI::S(142.0F), UI::S(46.0F));
+	place(m_FavoritesListBox, x0, UI::Y(400.0F), UI::S(560.0F), UI::S(118.0F));
+	place(m_ButtonJoinFavorite, UI::X(610.0F), UI::Y(400.0F), UI::S(300.0F), UI::S(46.0F));
+	place(m_ButtonRemoveFavorite, UI::X(610.0F), UI::Y(452.0F), UI::S(300.0F), UI::S(46.0F));
+	place(m_ButtonBrowserBack, UI::X(610.0F), UI::Y(504.0F), UI::S(300.0F), UI::S(46.0F));
 
 	// Host setup layout.
 	place(m_HostSetupTitle, x0, UI::Y(30.0F), wFull, UI::S(38.0F));
-	place(m_HostNameLabel, UI::X(120.0F), UI::Y(110.0F), UI::S(260.0F), UI::S(42.0F));
-	place(m_HostNameTextBox, UI::X(400.0F), UI::Y(110.0F), UI::S(420.0F), UI::S(42.0F));
-	place(m_HostPortLabel, UI::X(120.0F), UI::Y(180.0F), UI::S(260.0F), UI::S(42.0F));
-	place(m_HostPortTextBox, UI::X(400.0F), UI::Y(180.0F), UI::S(200.0F), UI::S(42.0F));
-	place(m_PasswordLabel, UI::X(120.0F), UI::Y(250.0F), UI::S(700.0F), UI::S(42.0F));
-	place(m_MaxPlayersLabel, UI::X(120.0F), UI::Y(320.0F), UI::S(260.0F), UI::S(42.0F));
-	place(m_MaxPlayersTextBox, UI::X(400.0F), UI::Y(320.0F), UI::S(120.0F), UI::S(42.0F));
-	place(m_AllowModSyncLabel, UI::X(120.0F), UI::Y(370.0F), UI::S(700.0F), UI::S(30.0F));
-	place(m_ButtonAllowModSync, UI::X(120.0F), UI::Y(404.0F), UI::S(320.0F), UI::S(48.0F));
+	place(m_HostNameLabel, UI::X(120.0F), UI::Y(82.0F), UI::S(260.0F), UI::S(42.0F));
+	place(m_HostNameTextBox, UI::X(400.0F), UI::Y(82.0F), UI::S(420.0F), UI::S(42.0F));
+	place(m_HostPortLabel, UI::X(120.0F), UI::Y(132.0F), UI::S(260.0F), UI::S(42.0F));
+	place(m_HostPortTextBox, UI::X(400.0F), UI::Y(132.0F), UI::S(200.0F), UI::S(42.0F));
+	place(m_PasswordLabel, UI::X(120.0F), UI::Y(182.0F), UI::S(260.0F), UI::S(42.0F));
+	place(m_HostPasswordTextBox, UI::X(400.0F), UI::Y(182.0F), UI::S(420.0F), UI::S(42.0F));
+	place(m_RequireEncryptionLabel, UI::X(120.0F), UI::Y(230.0F), UI::S(360.0F), UI::S(24.0F));
+	place(m_ButtonRequireEncryption, UI::X(120.0F), UI::Y(256.0F), UI::S(360.0F), UI::S(44.0F));
+	place(m_EnableUPnPLabel, UI::X(520.0F), UI::Y(230.0F), UI::S(360.0F), UI::S(24.0F));
+	place(m_ButtonEnableUPnP, UI::X(520.0F), UI::Y(256.0F), UI::S(360.0F), UI::S(44.0F));
+	place(m_MaxPlayersLabel, UI::X(120.0F), UI::Y(310.0F), UI::S(260.0F), UI::S(42.0F));
+	place(m_MaxPlayersTextBox, UI::X(400.0F), UI::Y(310.0F), UI::S(120.0F), UI::S(42.0F));
+	place(m_AllowModSyncLabel, UI::X(120.0F), UI::Y(360.0F), UI::S(700.0F), UI::S(24.0F));
+	place(m_ButtonAllowModSync, UI::X(120.0F), UI::Y(386.0F), UI::S(360.0F), UI::S(44.0F));
 	place(m_HostSetupStatusLabel, x0, UI::Y(520.0F), wFull, UI::S(28.0F));
-	place(m_ButtonStartHost, UI::X(460.0F), UI::Y(400.0F), UI::S(210.0F), UI::S(56.0F));
-	place(m_ButtonHostSetupBack, UI::X(690.0F), UI::Y(400.0F), UI::S(210.0F), UI::S(56.0F));
+	place(m_ButtonStartHost, UI::X(460.0F), UI::Y(404.0F), UI::S(210.0F), UI::S(56.0F));
+	place(m_ButtonHostSetupBack, UI::X(690.0F), UI::Y(404.0F), UI::S(210.0F), UI::S(56.0F));
 
 	// Room layout.
 	place(m_RoomTitle, x0, UI::Y(22.0F), UI::S(560.0F), UI::S(30.0F));
@@ -719,6 +757,17 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 		SetTransientStatus(m_HostAllowModSync ? "Verified mod sync offers enabled (clients still consent)." : "Verified mod sync offers disabled.");
 		return;
 	}
+	if (control == m_ButtonRequireEncryption) {
+		m_HostRequireEncryption = !m_HostRequireEncryption;
+		SetTransientStatus(m_HostRequireEncryption ? "Host requires encrypted control + UDP authentication." : "Encryption not required (session labeled unencrypted unless a password is set).");
+		return;
+	}
+	if (control == m_ButtonEnableUPnP) {
+		g_SettingsMan.SetEnableUPnP(!g_SettingsMan.GetEnableUPnP());
+		g_SettingsMan.UpdateSettingsFile();
+		SetTransientStatus(g_SettingsMan.GetEnableUPnP() ? "UPnP/NAT-PMP best-effort mapping enabled." : "UPnP/NAT-PMP disabled (forward TCP+UDP 47600 manually).");
+		return;
+	}
 	if (control == m_ButtonStartHost) {
 		StartHostFromSetup();
 		return;
@@ -728,6 +777,7 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 			g_MultiplayerMan.DeclineModSync();
 		}
 		g_MultiplayerMan.LeaveLobby();
+		ClearSecretTextBoxes();
 		g_MultiplayerMan.StartDiscovery(g_SettingsMan.GetMultiplayerPort());
 		m_DiscoveredSignature.clear();
 		m_ModSyncSignature.clear();
@@ -901,8 +951,21 @@ void MultiplayerMenuGUI::StartHostFromSetup() {
 	config.MaxPlayers = static_cast<uint8_t>(maxPlayers);
 	config.HostName = normalizedName;
 	config.AllowModSync = m_HostAllowModSync;
-	// GUI lobbies are always joinable in Phase 6; password protection UI/authentication arrives in Phase 9.
-	config.Password.clear();
+	// Phase 9: optional password (masked, memory-only) enables challenge-response + AEAD secure mode.
+	std::string hostPassword = m_HostPasswordTextBox ? m_HostPasswordTextBox->GetText() : std::string();
+	if (hostPassword.size() > NetCrypto::c_MaxPasswordBytes) {
+		NetCrypto::WipeString(hostPassword);
+		SetTransientStatus("Password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes");
+		return;
+	}
+	if (m_HostAllowModSync && (m_HostRequireEncryption || !hostPassword.empty())) {
+		NetCrypto::WipeString(hostPassword);
+		SetTransientStatus("Mod sync cannot be combined with encryption or a password (secure mode). Disable mod sync or clear the password/require-encryption.");
+		return;
+	}
+	config.Password = hostPassword;
+	NetCrypto::WipeString(hostPassword);
+	config.RequireEncryption = m_HostRequireEncryption;
 	config.ActivityType = "NetGameActivity";
 	config.ActivityName = "Net Test";
 	config.ScenarioName = "Net Test Arena";
@@ -926,6 +989,8 @@ void MultiplayerMenuGUI::StartHostFromSetup() {
 
 	g_MultiplayerMan.StopDiscovery(); // Stop browser discovery before requesting the host lock.
 	const bool started = g_MultiplayerMan.StartHostingLobby(config);
+	NetCrypto::WipeString(config.Password);
+	ClearSecretTextBoxes();
 	if (!started) {
 		const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
 		const std::string failure = DescribeFailure(snapshot);
@@ -950,6 +1015,14 @@ void MultiplayerMenuGUI::StartJoinFromAddress(const std::string& address) {
 	config.Address = trimmed;
 	config.DefaultPort = g_SettingsMan.GetMultiplayerPort();
 	config.PlayerName = g_SettingsMan.GetPlayerNetworkName();
+	std::string joinPassword = m_BrowserPasswordTextBox ? m_BrowserPasswordTextBox->GetText() : std::string();
+	if (joinPassword.size() > NetCrypto::c_MaxPasswordBytes) {
+		NetCrypto::WipeString(joinPassword);
+		SetTransientStatus("Password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes");
+		return;
+	}
+	config.Password = joinPassword;
+	NetCrypto::WipeString(joinPassword);
 	config.ActivityType = "NetGameActivity";
 	config.ActivityName = "Net Test";
 	config.ScenarioName = "Net Test Arena";
@@ -960,7 +1033,10 @@ void MultiplayerMenuGUI::StartJoinFromAddress(const std::string& address) {
 	}
 	config.TimeoutMs = 15000;
 	g_MultiplayerMan.StopDiscovery();
-	if (!g_MultiplayerMan.StartJoiningLobby(config)) {
+	const bool joinStarted = g_MultiplayerMan.StartJoiningLobby(config);
+	NetCrypto::WipeString(config.Password);
+	ClearSecretTextBoxes();
+	if (!joinStarted) {
 		const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
 		const std::string failure = DescribeFailure(snapshot);
 		SetTransientStatus(failure.empty() ? "Failed to join host" : failure);
@@ -968,6 +1044,15 @@ void MultiplayerMenuGUI::StartJoinFromAddress(const std::string& address) {
 	}
 	m_ForceRoomRefresh = true;
 	SetScreen(Screen::Room);
+}
+
+void MultiplayerMenuGUI::ClearSecretTextBoxes() {
+	if (m_BrowserPasswordTextBox) {
+		m_BrowserPasswordTextBox->WipeText();
+	}
+	if (m_HostPasswordTextBox) {
+		m_HostPasswordTextBox->WipeText();
+	}
 }
 
 void MultiplayerMenuGUI::SelectHostEntry(int extraIndex) {
@@ -1079,8 +1164,20 @@ void MultiplayerMenuGUI::RefreshStatus() {
 	if (m_ButtonAllowModSync) {
 		m_ButtonAllowModSync->SetText(m_HostAllowModSync ? "Allow mod sync: ON (tap to disable)" : "Allow mod sync: OFF (tap to enable)");
 	}
+	if (m_ButtonRequireEncryption) {
+		m_ButtonRequireEncryption->SetText(m_HostRequireEncryption ? "Require encryption: ON (tap to disable)" : "Require encryption: OFF (tap to enable)");
+	}
+	if (m_ButtonEnableUPnP) {
+		m_ButtonEnableUPnP->SetText(g_SettingsMan.GetEnableUPnP() ? "UPnP/NAT-PMP: ON (tap to disable)" : "UPnP/NAT-PMP: OFF (tap to enable)");
+	}
 	if (m_HostSetupStatusLabel && m_Screen == Screen::HostSetup) {
-		m_HostSetupStatusLabel->SetText(combine("Host options: activity/scenario are chosen inside the room. Mod sync offers are " + std::string(m_HostAllowModSync ? "ON (verified, client consent required)" : "OFF") + "."));
+		const bool hasPassword = m_HostPasswordTextBox && !m_HostPasswordTextBox->GetText().empty();
+		const bool secureMode = m_HostRequireEncryption || hasPassword;
+		const std::string secureText = !secureMode
+		                                   ? "UNENCRYPTED unless a password is set"
+		                                   : (hasPassword ? "ENCRYPTED + PASSWORD (host authenticated by challenge-response)" : "ENCRYPTED only (no password: host is NOT authenticated)");
+		const std::string modSyncText = (m_HostAllowModSync && secureMode) ? "OFF (mod sync cannot be combined with secure mode)" : (m_HostAllowModSync ? "ON (verified, client consent required)" : "OFF");
+		m_HostSetupStatusLabel->SetText(combine("Host options: activity/scenario are chosen inside the room. Mod sync offers are " + modSyncText + ". Session will be " + secureText + "; port forwarding TCP+UDP 47600 if UPnP is off."));
 	}
 	if (m_RoomInfoLabel) {
 		std::string activity = m_Snapshot.ActivityName;
@@ -1090,7 +1187,21 @@ void MultiplayerMenuGUI::RefreshStatus() {
 		if (activity.empty()) {
 			activity = "No activity";
 		}
-		std::string info = (m_Snapshot.IsHost ? "HOST" : "CLIENT") + std::string(" | ") + activity + " | slots " + std::to_string(m_Snapshot.MaxPlayers) + (m_Snapshot.PasswordRequired ? " | password required (Phase 9 auth)" : "");
+		std::string encryptionStatus;
+		if (m_Snapshot.Encrypted) {
+			if (m_Snapshot.PasswordAuthenticated) {
+				encryptionStatus = " | ENCRYPTED + PASSWORD";
+			} else if (!m_Snapshot.IsHost) {
+				encryptionStatus = " | ENCRYPTED (unauthenticated host)";
+			} else {
+				encryptionStatus = " | ENCRYPTED (no password authentication)";
+			}
+		} else if (m_Snapshot.EncryptionRequired || m_Snapshot.PasswordRequired) {
+			encryptionStatus = " | UNENCRYPTED (secure handshake pending/required)";
+		} else {
+			encryptionStatus = " | UNENCRYPTED";
+		}
+		std::string info = (m_Snapshot.IsHost ? "HOST" : "CLIENT") + std::string(" | ") + activity + " | slots " + std::to_string(m_Snapshot.MaxPlayers) + encryptionStatus + (m_Snapshot.PasswordRequired ? " | password required (configured)" : "") + (m_Snapshot.EncryptionRequired ? " | encryption required (configured)" : "");
 		if (!m_Snapshot.LocalManifestDigest.empty()) {
 			info += " | mods " + m_Snapshot.LocalManifestDigest.substr(0, 12);
 		}
@@ -1421,6 +1532,7 @@ void MultiplayerMenuGUI::OnLeaveScreen() {
 	if (snapshot.State != LobbyState::Idle) {
 		g_MultiplayerMan.LeaveLobby();
 	}
+	ClearSecretTextBoxes();
 	g_MultiplayerMan.StopDiscovery();
 	SetScreen(Screen::Browser);
 }

@@ -4,7 +4,9 @@
 #include "ModManifest.h"
 #include "ModSync.h"
 #include "NetConnection.h"
+#include "NetCrypto.h"
 #include "NetLog.h"
+#include "NetPortMapper.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
 #include "Sha256.h"
@@ -12,8 +14,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -218,7 +223,7 @@ namespace {
 		    1000);
 	}
 
-	bool CreateRawHostPair(std::unique_ptr<NetSocket>& outRawClient, std::unique_ptr<NetConnection>& outHost, const NetProtocol::AdmissionPolicy& policy, uint8_t assignedSlot = 0, uint32_t sessionToken = 0x55667788U, uint16_t udpPort = NetProtocol::c_DefaultPort, uint64_t hostNonce = 0x1111222233334444ULL) {
+	bool CreateRawHostPair(std::unique_ptr<NetSocket>& outRawClient, std::unique_ptr<NetConnection>& outHost, const NetProtocol::AdmissionPolicy& policy, uint8_t assignedSlot = 0, uint32_t sessionToken = 0x55667788U, uint16_t udpPort = NetProtocol::c_DefaultPort, uint64_t hostNonce = 0x1111222233334444ULL, const NetAddress& remoteAddressOverride = NetAddress()) {
 		NetSocket listener;
 		if (!listener.Listen(0, true)) {
 			return false;
@@ -244,7 +249,8 @@ namespace {
 		listener.Close();
 		auto host = std::make_unique<NetConnection>();
 		host->SetHeartbeatIntervalMs(0);
-		host->AttachAcceptedSocket(std::move(accepted));
+		// Optional synthetic peer address for per-IP quota tests (the accepted socket still runs on loopback).
+		host->AttachAcceptedSocket(std::move(accepted), remoteAddressOverride);
 		host->ConfigureHostHandshake(policy, assignedSlot, sessionToken, udpPort, hostNonce);
 		outRawClient = std::move(rawClient);
 		outHost = std::move(host);
@@ -380,8 +386,9 @@ namespace {
 		zeroPort[13] = 0;
 		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(zeroPort), decodedResponse), "HandshakeResponse decode rejects zero UDP port");
 		std::vector<uint8_t> badVersion = responsePayload;
-		badVersion[4] = 2;
-		badVersion[5] = 0;
+		const uint16_t wrongProtocolVersion = static_cast<uint16_t>(NetProtocol::c_ProtocolVersion + 1);
+		badVersion[4] = static_cast<uint8_t>(wrongProtocolVersion & 0xFFU);
+		badVersion[5] = static_cast<uint8_t>((wrongProtocolVersion >> 8) & 0xFFU);
 		Check(!NetProtocol::DecodeHandshakeResponsePayload(Bytes(badVersion), decodedResponse), "HandshakeResponse decode rejects wrong protocol version");
 		std::vector<uint8_t> badResponseMagic = responsePayload;
 		badResponseMagic[0] = 0;
@@ -448,7 +455,7 @@ namespace {
 		};
 		{
 			auto candidate = baseRequest;
-			candidate.ProtocolVersion = 2;
+			candidate.ProtocolVersion = static_cast<uint16_t>(NetProtocol::c_ProtocolVersion + 1);
 			admissionOk = admissionOk && expectReject(candidate, basePolicy, NetProtocol::HandshakeRejectReason::VersionMismatch);
 		}
 		{
@@ -578,8 +585,9 @@ namespace {
 		badUdpMagic[0] = 0;
 		Check(!NetProtocol::DecodeUdpPacket(Bytes(badUdpMagic), udpHeader, decodedUdpPayload, decodedUdpPayloadSize), "UDP decode rejects bad magic");
 		std::vector<uint8_t> badUdpVersion = udpPacket;
-		badUdpVersion[4] = 2;
-		badUdpVersion[5] = 0;
+		const uint16_t wrongUdpVersion = static_cast<uint16_t>(NetProtocol::c_ProtocolVersion + 1);
+		badUdpVersion[4] = static_cast<uint8_t>(wrongUdpVersion & 0xFFU);
+		badUdpVersion[5] = static_cast<uint8_t>((wrongUdpVersion >> 8) & 0xFFU);
 		Check(!NetProtocol::DecodeUdpPacket(Bytes(badUdpVersion), udpHeader, decodedUdpPayload, decodedUdpPayloadSize), "UDP decode rejects wrong protocol version");
 		Check(NetProtocol::IsKnownUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket)) && !NetProtocol::IsKnownUdpMessageType(0x7777), "unknown UDP message types are rejected");
 	}
@@ -760,7 +768,7 @@ namespace {
 		bool allOk = true;
 		{
 			auto request = baseRequest;
-			request.ProtocolVersion = 2;
+			request.ProtocolVersion = static_cast<uint16_t>(NetProtocol::c_ProtocolVersion + 1);
 			allOk = allOk && RunRejectCase(basePolicy, request, NetProtocol::HandshakeRejectReason::VersionMismatch);
 		}
 		{
@@ -2366,6 +2374,7 @@ namespace {
 	void TestNetLogAndAutoPing() {
 		Check(NetLog::SanitizeValue("a\nb\tc\r", 96) == "a_b_c_" && NetLog::SanitizeValue(std::string(200, 'x'), 16).size() == 16, "NetLog SanitizeValue strips controls and truncates to maxBytes");
 		Check(NetLog::RedactValue("password", "hunter2") == "<redacted>" && NetLog::RedactValue("token", "abc") == "<redacted>" && NetLog::RedactValue("chat", "hello") == "<redacted>" && NetLog::RedactValue("detail", "ok value") == "ok_value", "NetLog RedactValue redacts sensitive keys and sanitizes safe values");
+		Check(NetLog::RedactValue("host_auth", "password") == "password" && NetLog::RedactValue("host_auth", "unauthenticated") == "unauthenticated" && NetLog::RedactValue("host_auth", "none") == "none" && NetLog::RedactValue("auth", "auth-secret") == "<redacted>" && NetLog::RedactValue("auth_proof", "proof-secret") == "<redacted>" && NetLog::RedactValue("secret", "s3cr3t") == "<redacted>" && NetLog::RedactValue("key", "key-material") == "<redacted>", "NetLog RedactValue logs the non-secret host_auth status field verbatim and keeps auth/secret/key redacted");
 		const std::string formatted = NetLog::FormatLine(7, "state", "password=secret detail=ok\nline", 1234);
 		std::string manyFields;
 		for (int index = 0; index < 80; ++index) {
@@ -3272,9 +3281,1447 @@ namespace {
 		Check(!fs::exists(fs::path(tempRoot)), "ModSync selftest temp directory cleaned up");
 	}
 
+	std::string HexText(const uint8_t* data, size_t size) {
+		static constexpr char c_HexDigits[] = "0123456789abcdef";
+		std::string text;
+		text.reserve(size * 2);
+		for (size_t index = 0; index < size; ++index) {
+			text.push_back(c_HexDigits[(data[index] >> 4) & 0x0FU]);
+			text.push_back(c_HexDigits[data[index] & 0x0FU]);
+		}
+		return text;
+	}
+
+	bool HexBytes(const std::string& hex, uint8_t* out, size_t outSize) {
+		if (hex.size() != outSize * 2) {
+			return false;
+		}
+		auto nibble = [](char character) -> int {
+			if (character >= '0' && character <= '9') {
+				return character - '0';
+			}
+			if (character >= 'a' && character <= 'f') {
+				return character - 'a' + 10;
+			}
+			if (character >= 'A' && character <= 'F') {
+				return character - 'A' + 10;
+			}
+			return -1;
+		};
+		for (size_t index = 0; index < outSize; ++index) {
+			const int high = nibble(hex[index * 2]);
+			const int low = nibble(hex[index * 2 + 1]);
+			if (high < 0 || low < 0) {
+				return false;
+			}
+			out[index] = static_cast<uint8_t>((high << 4) | low);
+		}
+		return true;
+	}
+
+	bool EstablishSecurePair(std::unique_ptr<NetConnection>& outClient, std::unique_ptr<NetConnection>& outHost, const NetProtocol::AdmissionPolicy& policy, const std::string& clientPassword, const std::string& hostPassword, bool sendCapabilities, uint8_t assignedSlot = 2, uint32_t sessionToken = 0xA1B2C3D4U, uint64_t hostNonce = 0x0102030405060708ULL) {
+		(void)hostPassword;
+		if (!CreateConnectionPair(outClient, outHost)) {
+			return false;
+		}
+		outHost->ConfigureHostHandshake(policy, assignedSlot, sessionToken, NetProtocol::c_DefaultPort, hostNonce);
+		outClient->SetClientPassword(clientPassword);
+		if (sendCapabilities && !outClient->SendHandshakeCapabilities()) {
+			return false;
+		}
+		if (!outClient->SendHandshakeRequest(MakeRequest())) {
+			return false;
+		}
+		return WaitFor(
+		    [&]() {
+			    outHost->Update();
+			    outClient->Update();
+			    return outClient->IsEstablished() && outHost->IsEstablished();
+		    },
+		    3000);
+	}
+
+	void AppendLe16(std::vector<uint8_t>& out, uint16_t value) {
+		out.push_back(static_cast<uint8_t>(value & 0xFFU));
+		out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFU));
+	}
+
+	void AppendLe32(std::vector<uint8_t>& out, uint32_t value) {
+		for (size_t index = 0; index < 4; ++index) {
+			out.push_back(static_cast<uint8_t>((value >> (index * 8)) & 0xFFU));
+		}
+	}
+
+	void AppendLe64(std::vector<uint8_t>& out, uint64_t value) {
+		for (size_t index = 0; index < 8; ++index) {
+			out.push_back(static_cast<uint8_t>((value >> (index * 8)) & 0xFFU));
+		}
+	}
+
+	// N4: offer UDP port + HandshakeRequest identity tail shared by both self-test transcript contexts
+	// (must match NetConnection::BuildSecurityContext/BuildAuthContext byte-for-byte).
+	void AppendSelfTestTranscriptIdentity(std::vector<uint8_t>& context, const NetProtocol::HandshakeRequest& request, uint16_t udpPort) {
+		AppendLe16(context, udpPort);
+		auto appendString = [&context](const std::string& value) {
+			AppendLe16(context, static_cast<uint16_t>(value.size()));
+			for (char character: value) {
+				context.push_back(static_cast<uint8_t>(character));
+			}
+		};
+		appendString(request.PlayerName);
+		appendString(request.ActivityName);
+		appendString(request.ScenarioName);
+	}
+
+	std::vector<uint8_t> BuildSelfTestSecurityContext(const NetProtocol::HandshakeRequest& request, uint16_t udpPort, uint32_t token, uint8_t slot, uint64_t clientNonce, uint64_t hostNonce, const std::array<uint8_t, 32>& challenge, const NetCrypto::PublicKey& clientPublic, const NetCrypto::PublicKey& hostPublic) {
+		std::vector<uint8_t> context;
+		context.reserve(256);
+		static constexpr uint8_t c_Domain[8] = {'C', 'C', 'N', 'P', '9', 'K', 'E', 'Y'};
+		context.insert(context.end(), c_Domain, c_Domain + sizeof(c_Domain));
+		AppendLe32(context, NetProtocol::c_ProtocolMagic);
+		AppendLe16(context, NetProtocol::c_ProtocolVersion);
+		AppendLe16(context, NetProtocol::c_SupportedCryptoSuite);
+		AppendLe32(context, token);
+		context.push_back(slot);
+		context.push_back(0);
+		AppendLe64(context, clientNonce);
+		AppendLe64(context, hostNonce);
+		context.insert(context.end(), challenge.begin(), challenge.end());
+		context.insert(context.end(), clientPublic.begin(), clientPublic.end());
+		context.insert(context.end(), hostPublic.begin(), hostPublic.end());
+		AppendSelfTestTranscriptIdentity(context, request, udpPort);
+		return context;
+	}
+
+	std::vector<uint8_t> BuildSelfTestAuthContext(const NetProtocol::HandshakeRequest& request, uint16_t udpPort, uint64_t clientNonce, uint64_t hostNonce, uint8_t slot, uint32_t token, const std::array<uint8_t, 32>& challenge, uint16_t offerFlags, uint16_t capabilitiesFlags, const NetCrypto::PublicKey& clientPublic, const NetCrypto::PublicKey& hostPublic) {
+		std::vector<uint8_t> context;
+		context.reserve(256);
+		static constexpr uint8_t c_Domain[8] = {'C', 'C', 'N', 'P', '9', 'A', 'U', 'T'};
+		context.insert(context.end(), c_Domain, c_Domain + sizeof(c_Domain));
+		AppendLe32(context, NetProtocol::c_ProtocolMagic);
+		AppendLe16(context, NetProtocol::c_ProtocolVersion);
+		AppendLe16(context, NetProtocol::c_SupportedCryptoSuite);
+		AppendLe64(context, clientNonce);
+		AppendLe64(context, hostNonce);
+		context.push_back(slot);
+		AppendLe32(context, token);
+		context.insert(context.end(), challenge.begin(), challenge.end());
+		AppendLe16(context, offerFlags);
+		AppendLe16(context, capabilitiesFlags);
+		context.insert(context.end(), clientPublic.begin(), clientPublic.end());
+		context.insert(context.end(), hostPublic.begin(), hostPublic.end());
+		AppendSelfTestTranscriptIdentity(context, request, udpPort);
+		return context;
+	}
+
+	bool SendEncodedFrame(NetSocket& rawSocket, uint16_t messageType, const std::vector<uint8_t>& payload) {
+		std::vector<uint8_t> frame;
+		if (!NetProtocol::EncodeFrame(messageType, payload.empty() ? nullptr : payload.data(), payload.size(), frame)) {
+			return false;
+		}
+		return RawSendAll(rawSocket, frame.data(), frame.size());
+	}
+
+	bool TryDecodeBufferedFrame(std::vector<uint8_t>& buffer, uint16_t& outType, std::vector<uint8_t>& outPayload) {
+		if (buffer.size() < NetProtocol::c_FrameHeaderBytes) {
+			return false;
+		}
+		uint16_t type = 0;
+		uint32_t payloadLength = 0;
+		if (!NetProtocol::DecodeFrameHeader(buffer.data(), buffer.size(), type, payloadLength)) {
+			return false;
+		}
+		const size_t frameSize = NetProtocol::c_FrameHeaderBytes + static_cast<size_t>(payloadLength);
+		if (buffer.size() < frameSize) {
+			return false;
+		}
+		outType = type;
+		outPayload.assign(buffer.begin() + static_cast<std::ptrdiff_t>(NetProtocol::c_FrameHeaderBytes), buffer.begin() + static_cast<std::ptrdiff_t>(frameSize));
+		buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(frameSize));
+		return true;
+	}
+
+	bool PumpAndReceiveFrame(NetConnection& appConnection, NetSocket& rawPeer, std::vector<uint8_t>& rawBuffer, uint16_t& outType, std::vector<uint8_t>& outPayload, int timeoutMs = 2000) {
+		const auto startTime = std::chrono::steady_clock::now();
+		for (;;) {
+			appConnection.Update();
+			if (TryDecodeBufferedFrame(rawBuffer, outType, outPayload)) {
+				return true;
+			}
+			uint8_t temp[1024];
+			size_t received = 0;
+			const NetSocket::IoStatus status = rawPeer.Receive(temp, sizeof(temp), received);
+			if (status == NetSocket::IoStatus::Ok) {
+				if (received > 0) {
+					rawBuffer.insert(rawBuffer.end(), temp, temp + received);
+				}
+				continue;
+			}
+			if (status != NetSocket::IoStatus::WouldBlock) {
+				return false;
+			}
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			SleepOneMs();
+		}
+	}
+
+	bool CreateRawServerPair(std::unique_ptr<NetConnection>& outClient, std::unique_ptr<NetSocket>& outRawServer) {
+		NetSocket listener;
+		if (!listener.Listen(0, true)) {
+			return false;
+		}
+		const uint16_t port = listener.GetLocalPort();
+		if (port == 0) {
+			return false;
+		}
+		auto client = std::make_unique<NetConnection>();
+		client->SetHeartbeatIntervalMs(0);
+		if (!client->Connect(NetAddress::FromLoopback(port), 1000)) {
+			return false;
+		}
+		std::unique_ptr<NetSocket> accepted;
+		WaitFor(
+		    [&]() {
+			    accepted = listener.Accept();
+			    return accepted != nullptr;
+		    },
+		    1000);
+		if (!accepted) {
+			return false;
+		}
+		listener.Close();
+		outClient = std::move(client);
+		outRawServer = std::move(accepted);
+		return true;
+	}
+
+	struct RawSecureClientSession {
+		NetCrypto::SecretKey Secret{};
+		NetCrypto::PublicKey Public{};
+		NetCrypto::Key TxKey{};
+		NetCrypto::Key RxKey{};
+		NetCrypto::Key TxUdpMacKey{};
+		NetCrypto::Key RxUdpMacKey{};
+		std::vector<uint8_t> SecurityContext;
+	};
+
+	bool PerformRawSecureClientHandshake(NetConnection& host, NetSocket& rawClient, const NetProtocol::HandshakeRequest& request, const std::string& password, std::vector<uint8_t>& rawBuffer, RawSecureClientSession& outSession, const NetCrypto::PublicKey* proofPublicOverride = nullptr, bool omitPasswordProof = false, bool returnAfterKeyConfirm = false, const NetProtocol::HandshakeRequest* proofRequestOverride = nullptr, uint16_t proofUdpPortOverride = 0) {
+		NetProtocol::HandshakeCapabilities capabilities;
+		capabilities.Flags = NetProtocol::c_SecuritySupportedCapabilities;
+		capabilities.CryptoSuite = NetProtocol::c_SupportedCryptoSuite;
+		std::vector<uint8_t> capabilitiesPayload;
+		if (!NetProtocol::EncodeHandshakeCapabilitiesPayload(capabilities, capabilitiesPayload) || !SendEncodedFrame(rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeCapabilities), capabilitiesPayload)) {
+			return false;
+		}
+		std::vector<uint8_t> requestPayload;
+		if (!NetProtocol::EncodeHandshakeRequestPayload(request, requestPayload) || !SendEncodedFrame(rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), requestPayload)) {
+			return false;
+		}
+		uint16_t frameType = 0;
+		std::vector<uint8_t> framePayload;
+		if (!PumpAndReceiveFrame(host, rawClient, rawBuffer, frameType, framePayload, 3000) || frameType != static_cast<uint16_t>(NetProtocol::MessageType::HandshakeSecurityOffer)) {
+			return false;
+		}
+		NetProtocol::HandshakeSecurityOffer offer;
+		if (!NetProtocol::DecodeHandshakeSecurityOfferPayload(Bytes(framePayload), offer)) {
+			return false;
+		}
+		if (!NetCrypto::GenerateKeyPair(outSession.Public, outSession.Secret)) {
+			return false;
+		}
+		const bool usePassword = !password.empty() && ((offer.Flags & NetProtocol::c_SecurityOfferFlagPasswordRequired) != 0) && !omitPasswordProof;
+		NetCrypto::Key passwordKey{};
+		if (usePassword) {
+			if (!NetCrypto::DerivePasswordKey(password, offer.Challenge.data(), 16, passwordKey)) {
+				return false;
+			}
+		}
+		NetProtocol::HandshakeAuth auth;
+		auth.Flags = NetProtocol::c_SecurityAuthFlagKeyExchange;
+		auth.ClientNonce = request.ClientNonce;
+		auth.ClientEphemeralPublicKey = proofPublicOverride ? *proofPublicOverride : outSession.Public;
+		auth.AuthProof.fill(0);
+		if (usePassword) {
+			auth.Flags = static_cast<uint16_t>(auth.Flags | NetProtocol::c_SecurityAuthFlagPasswordProvided);
+			const NetProtocol::HandshakeRequest& proofRequest = proofRequestOverride != nullptr ? *proofRequestOverride : request;
+			const uint16_t proofUdpPort = proofUdpPortOverride != 0 ? proofUdpPortOverride : offer.UdpPort;
+			std::vector<uint8_t> authContext = BuildSelfTestAuthContext(proofRequest, proofUdpPort, request.ClientNonce, offer.HostNonce, offer.AssignedSlot, offer.SessionToken, offer.Challenge, offer.Flags, NetProtocol::c_SecuritySupportedCapabilities, outSession.Public, offer.HostEphemeralPublicKey);
+			const bool proofOk = NetCrypto::ComputePasswordProofWithKey(passwordKey, authContext.data(), authContext.size(), offer.Challenge.data(), auth.AuthProof);
+			NetCrypto::Wipe(authContext.data(), authContext.size());
+			if (!proofOk) {
+				NetCrypto::WipeKey(passwordKey);
+				return false;
+			}
+		}
+		std::vector<uint8_t> authPayload;
+		if (!NetProtocol::EncodeHandshakeAuthPayload(auth, authPayload) || !SendEncodedFrame(rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeAuth), authPayload)) {
+			NetCrypto::WipeKey(passwordKey);
+			return false;
+		}
+		NetCrypto::WipeDigest(auth.AuthProof);
+		NetCrypto::Wipe(authPayload.data(), authPayload.size());
+		NetCrypto::Key sharedKey{};
+		if (!NetCrypto::ComputeKeyExchange(outSession.Secret, offer.HostEphemeralPublicKey, sharedKey)) {
+			NetCrypto::WipeKey(passwordKey);
+			return false;
+		}
+		NetCrypto::Key boundKey{};
+		const NetCrypto::Key* sessionMaterial = &sharedKey;
+		if (usePassword) {
+			if (!NetCrypto::MixPasswordKey(passwordKey, sharedKey, boundKey)) {
+				NetCrypto::WipeKey(passwordKey);
+				return false;
+			}
+			sessionMaterial = &boundKey;
+		}
+		outSession.SecurityContext = BuildSelfTestSecurityContext(request, offer.UdpPort, offer.SessionToken, offer.AssignedSlot, request.ClientNonce, offer.HostNonce, offer.Challenge, outSession.Public, offer.HostEphemeralPublicKey);
+		NetCrypto::Key clientToHost{};
+		NetCrypto::Key hostToClient{};
+		NetCrypto::Key clientToHostUdp{};
+		NetCrypto::Key hostToClientUdp{};
+		const bool derived = NetCrypto::DeriveSessionKeys(*sessionMaterial, outSession.SecurityContext.data(), outSession.SecurityContext.size(), clientToHost, hostToClient, clientToHostUdp, hostToClientUdp);
+		NetCrypto::WipeKey(passwordKey);
+		NetCrypto::WipeKey(boundKey);
+		NetCrypto::WipeKey(sharedKey);
+		NetCrypto::WipeSecret(outSession.Secret);
+		if (!derived) {
+			return false;
+		}
+		outSession.TxKey = clientToHost;
+		outSession.RxKey = hostToClient;
+		outSession.TxUdpMacKey = clientToHostUdp;
+		outSession.RxUdpMacKey = hostToClientUdp;
+		NetCrypto::WipeKey(clientToHost);
+		NetCrypto::WipeKey(hostToClient);
+		NetCrypto::WipeKey(clientToHostUdp);
+		NetCrypto::WipeKey(hostToClientUdp);
+		std::vector<uint8_t> confirmMessage;
+		confirmMessage.reserve(8 + outSession.SecurityContext.size());
+		static constexpr uint8_t c_ClientConfirmDomain[8] = {'C', 'C', 'N', 'P', '9', 'C', 'C', 'F'};
+		confirmMessage.insert(confirmMessage.end(), c_ClientConfirmDomain, c_ClientConfirmDomain + sizeof(c_ClientConfirmDomain));
+		confirmMessage.insert(confirmMessage.end(), outSession.SecurityContext.begin(), outSession.SecurityContext.end());
+		NetCrypto::Digest clientConfirm{};
+		const bool confirmComputed = NetCrypto::HashKeyed(clientConfirm.data(), clientConfirm.size(), outSession.TxKey.data(), outSession.TxKey.size(), confirmMessage.data(), confirmMessage.size());
+		NetCrypto::Wipe(confirmMessage.data(), confirmMessage.size());
+		if (!confirmComputed) {
+			return false;
+		}
+		NetProtocol::HandshakeKeyConfirm confirm;
+		confirm.ClientConfirm = clientConfirm;
+		NetCrypto::WipeDigest(clientConfirm);
+		std::vector<uint8_t> confirmPayload;
+		if (!NetProtocol::EncodeHandshakeKeyConfirmPayload(confirm, confirmPayload) || !SendEncodedFrame(rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeKeyConfirm), confirmPayload)) {
+			return false;
+		}
+		if (returnAfterKeyConfirm) {
+			return true;
+		}
+		if (!PumpAndReceiveFrame(host, rawClient, rawBuffer, frameType, framePayload, 3000) || frameType != static_cast<uint16_t>(NetProtocol::MessageType::HandshakeSecurityAccept)) {
+			return false;
+		}
+		NetProtocol::HandshakeSecurityAccept accept;
+		if (!NetProtocol::DecodeHandshakeSecurityAcceptPayload(Bytes(framePayload), accept)) {
+			return false;
+		}
+		std::vector<uint8_t> hostMessage;
+		hostMessage.reserve(8 + outSession.SecurityContext.size());
+		static constexpr uint8_t c_HostConfirmDomain[8] = {'C', 'C', 'N', 'P', '9', 'H', 'C', 'F'};
+		hostMessage.insert(hostMessage.end(), c_HostConfirmDomain, c_HostConfirmDomain + sizeof(c_HostConfirmDomain));
+		hostMessage.insert(hostMessage.end(), outSession.SecurityContext.begin(), outSession.SecurityContext.end());
+		NetCrypto::Digest expectedHost{};
+		const bool expectedComputed = NetCrypto::HashKeyed(expectedHost.data(), expectedHost.size(), outSession.RxKey.data(), outSession.RxKey.size(), hostMessage.data(), hostMessage.size());
+		NetCrypto::Wipe(hostMessage.data(), hostMessage.size());
+		const bool hostConfirmOk = expectedComputed && NetCrypto::Verify32(expectedHost.data(), accept.HostConfirm.data());
+		NetCrypto::WipeDigest(expectedHost);
+		return hostConfirmOk;
+	}
+
+	bool SendEncryptedControlFrame(NetSocket& rawClient, const RawSecureClientSession& session, uint16_t innerType, const std::vector<uint8_t>& innerPayload, uint64_t sequence, bool tamperCipher, bool tamperMac) {
+		std::vector<uint8_t> inner;
+		AppendLe16(inner, innerType);
+		inner.insert(inner.end(), innerPayload.begin(), innerPayload.end());
+		NetCrypto::Nonce nonce{};
+		NetCrypto::MakeNonce(sequence, nonce);
+		std::vector<uint8_t> cipher;
+		NetCrypto::Mac mac{};
+		if (!NetCrypto::AeadEncrypt(session.TxKey, nonce, session.SecurityContext.data(), session.SecurityContext.size(), inner.data(), inner.size(), cipher, mac)) {
+			return false;
+		}
+		if (tamperCipher && !cipher.empty()) {
+			cipher[0] ^= 0x80;
+		}
+		if (tamperMac) {
+			mac[0] ^= 0x01;
+		}
+		std::vector<uint8_t> framePayload;
+		AppendLe64(framePayload, sequence);
+		framePayload.insert(framePayload.end(), cipher.begin(), cipher.end());
+		framePayload.insert(framePayload.end(), mac.begin(), mac.end());
+		return SendEncodedFrame(rawClient, static_cast<uint16_t>(NetProtocol::MessageType::EncryptedFrame), framePayload);
+	}
+
+	bool PurgeHostFrames(NetConnection& host, NetSocket& rawClient, std::vector<uint8_t>& rawBuffer) {
+		// Deadline/condition-based pump (was a fixed 10x1 ms loop that could return before the host
+		// processed the frame on a loaded CI machine): stop once the host closes, 50 ms pass without
+		// any state/byte activity, or the 500 ms cap is reached.
+		const auto startTime = std::chrono::steady_clock::now();
+		auto lastActivity = startTime;
+		for (;;) {
+			bool progressed = false;
+			const NetConnection::State stateBefore = host.GetState();
+			host.Update();
+			if (host.GetState() != stateBefore) {
+				progressed = true;
+			}
+			uint8_t temp[1024];
+			size_t received = 0;
+			while (rawClient.Receive(temp, sizeof(temp), received) == NetSocket::IoStatus::Ok && received > 0) {
+				rawBuffer.insert(rawBuffer.end(), temp, temp + received);
+				progressed = true;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (progressed) {
+				lastActivity = now;
+			}
+			if (host.IsClosed()) {
+				return true;
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastActivity).count() >= 50) {
+				return true;
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count() >= 500) {
+				return true;
+			}
+			SleepOneMs();
+		}
+	}
+
+	void TestPhase9Security() {
+		// NetCrypto known vectors (RFC 7748 X25519, BLAKE2b-512 empty, XChaCha20-Poly1305 RFC vector).
+		NetCrypto::SecretKey aliceSecret{};
+		NetCrypto::PublicKey aliceExpectedPublic{};
+		NetCrypto::SecretKey bobSecret{};
+		NetCrypto::PublicKey bobExpectedPublic{};
+		NetCrypto::Digest rawShared{};
+		const bool vectorHexOk = HexBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", aliceSecret.data(), aliceSecret.size()) && HexBytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", aliceExpectedPublic.data(), aliceExpectedPublic.size()) && HexBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", bobSecret.data(), bobSecret.size()) && HexBytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", bobExpectedPublic.data(), bobExpectedPublic.size()) && HexBytes("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", rawShared.data(), rawShared.size());
+		NetCrypto::PublicKey alicePublic{};
+		NetCrypto::PublicKey bobPublic{};
+		const bool publicOk = vectorHexOk && NetCrypto::DerivePublicKey(aliceSecret, alicePublic) && NetCrypto::DerivePublicKey(bobSecret, bobPublic) && alicePublic == aliceExpectedPublic && bobPublic == bobExpectedPublic;
+		Check(publicOk, "NetCrypto X25519 public keys match RFC 7748 vector");
+		NetCrypto::Key derivedSharedA{};
+		NetCrypto::Key derivedSharedB{};
+		NetCrypto::Digest expectedShared{};
+		NetCrypto::Hash(expectedShared.data(), expectedShared.size(), rawShared.data(), rawShared.size());
+		const bool sharedOk = NetCrypto::ComputeKeyExchange(aliceSecret, bobExpectedPublic, derivedSharedA) && NetCrypto::ComputeKeyExchange(bobSecret, aliceExpectedPublic, derivedSharedB) && derivedSharedA == derivedSharedB && derivedSharedA.data()[0] == expectedShared.data()[0] && std::memcmp(derivedSharedA.data(), expectedShared.data(), derivedSharedA.size()) == 0;
+		Check(sharedOk, "NetCrypto X25519 key exchange derives the same hashed shared key on both sides (RFC 7748 shared secret)");
+		{
+			NetCrypto::PublicKey allZeroPublic{};
+			NetCrypto::Key allZeroShared{};
+			const bool zeroRejected = !NetCrypto::ComputeKeyExchange(aliceSecret, allZeroPublic, allZeroShared) && NetCrypto::IsAllZero(allZeroShared.data(), allZeroShared.size());
+			Check(zeroRejected, "NetCrypto rejects all-zero X25519 shared secrets (low-order peer public key)");
+			NetCrypto::Key macKey{};
+			for (size_t index = 0; index < macKey.size(); ++index) {
+				macKey[index] = static_cast<uint8_t>(index * 5U + 1U);
+			}
+			const uint8_t macPayload[4] = {9, 8, 7, 6};
+			NetCrypto::Digest macDirection{};
+			NetCrypto::Digest macSlot{};
+			NetCrypto::Digest macTick{};
+			NetCrypto::Digest macRepeat{};
+			const bool macBuilt = NetCrypto::ComputeUdpMac(macKey, NetProtocol::c_ProtocolMagic, NetProtocol::c_ProtocolVersion, NetProtocol::c_SupportedCryptoSuite, 0x12345678U, NetProtocol::c_UdpDirectionClientToHost, 2, 5, macPayload, sizeof(macPayload), macDirection) && NetCrypto::ComputeUdpMac(macKey, NetProtocol::c_ProtocolMagic, NetProtocol::c_ProtocolVersion, NetProtocol::c_SupportedCryptoSuite, 0x12345678U, NetProtocol::c_UdpDirectionHostToClient, 2, 5, macPayload, sizeof(macPayload), macSlot) && NetCrypto::ComputeUdpMac(macKey, NetProtocol::c_ProtocolMagic, NetProtocol::c_ProtocolVersion, NetProtocol::c_SupportedCryptoSuite, 0x12345678U, NetProtocol::c_UdpDirectionClientToHost, 3, 5, macPayload, sizeof(macPayload), macTick) && NetCrypto::ComputeUdpMac(macKey, NetProtocol::c_ProtocolMagic, NetProtocol::c_ProtocolVersion, NetProtocol::c_SupportedCryptoSuite, 0x12345678U, NetProtocol::c_UdpDirectionClientToHost, 2, 5, macPayload, sizeof(macPayload), macRepeat);
+			const bool macBindingOk = macBuilt && NetCrypto::Verify32(macDirection.data(), macRepeat.data()) && !NetCrypto::Verify32(macDirection.data(), macSlot.data()) && !NetCrypto::Verify32(macDirection.data(), macTick.data());
+			uint8_t badDirectionPayload[26] = {};
+			std::vector<uint8_t> securePayload;
+			const bool codecRejects = !NetProtocol::EncodeSecureInputPayload(2, 0, 1, macDirection.data(), macPayload, sizeof(macPayload), securePayload) && !NetProtocol::EncodeSecureInputPayload(0, NetProtocol::c_MaxPlayers, 1, macDirection.data(), macPayload, sizeof(macPayload), securePayload) && NetProtocol::EncodeSecureInputPayload(0, 2, 1, macDirection.data(), macPayload, sizeof(macPayload), securePayload);
+			(void)badDirectionPayload;
+			Check(macBindingOk && codecRejects, "UDP token MAC binds direction/slot/tick (different MACs); secure payload rejects out-of-range direction/slot");
+		}
+
+		uint8_t blakeEmpty[64] = {};
+		const uint8_t emptyMessage = 0;
+		const bool blakeOk = NetCrypto::Hash(blakeEmpty, sizeof(blakeEmpty), &emptyMessage, 0) && HexText(blakeEmpty, sizeof(blakeEmpty)) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce";
+		Check(blakeOk, "NetCrypto BLAKE2b-512 empty string matches known vector");
+
+		// XChaCha20-Poly1305 draft-irtf-cfrg-xchacha Section A.3.1 vector (key/nonce 24 bytes/AAD/plaintext).
+		const std::string aeadKeyHex = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f";
+		const std::string aeadNonceHex = "404142434445464748494a4b4c4d4e4f5051525354555657";
+		const std::string aeadAdHex = "50515253c0c1c2c3c4c5c6c7";
+		const std::string aeadCipherHex = "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e";
+		const std::string aeadTagHex = "c0875924c1c7987947deafd8780acf49";
+		const std::string aeadPlain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+		NetCrypto::Key aeadKey{};
+		NetCrypto::Nonce aeadNonce{};
+		NetCrypto::Mac aeadTag{};
+		uint8_t aeadAd[12] = {};
+		const bool aeadHexOk = HexBytes(aeadKeyHex, aeadKey.data(), aeadKey.size()) && HexBytes(aeadNonceHex, aeadNonce.data(), aeadNonce.size()) && HexBytes(aeadAdHex, aeadAd, sizeof(aeadAd)) && HexBytes(aeadTagHex, aeadTag.data(), aeadTag.size());
+		std::vector<uint8_t> aeadCipher;
+		NetCrypto::Mac aeadComputedTag{};
+		const bool aeadEncOk = aeadHexOk && NetCrypto::AeadEncrypt(aeadKey, aeadNonce, aeadAd, sizeof(aeadAd), reinterpret_cast<const uint8_t*>(aeadPlain.data()), aeadPlain.size(), aeadCipher, aeadComputedTag);
+		const bool aeadVectorOk = aeadEncOk && HexText(aeadCipher.data(), aeadCipher.size()) == aeadCipherHex && HexText(aeadComputedTag.data(), aeadComputedTag.size()) == aeadTagHex;
+		std::vector<uint8_t> aeadRecovered;
+		const bool aeadDecOk = aeadEncOk && NetCrypto::AeadDecrypt(aeadKey, aeadNonce, aeadAd, sizeof(aeadAd), aeadCipher.data(), aeadCipher.size(), aeadComputedTag, aeadRecovered) && std::string(aeadRecovered.begin(), aeadRecovered.end()) == aeadPlain;
+		Check(aeadVectorOk && aeadDecOk, "NetCrypto XChaCha20-Poly1305 matches draft-irtf-cfrg-xchacha A.3.1 ciphertext/tag vector and decrypts it");
+
+		// Negative AEAD checks are independent of the published-vector boolean so malformed-ciphertext rejection
+		// always runs even if a future vector mismatch occurs.
+		NetCrypto::Mac badTag = aeadComputedTag;
+		badTag[0] ^= 0x01;
+		std::vector<uint8_t> unusedPlaintext;
+		const bool tamperRejected = aeadEncOk && !NetCrypto::AeadDecrypt(aeadKey, aeadNonce, aeadAd, sizeof(aeadAd), aeadCipher.data(), aeadCipher.size(), badTag, unusedPlaintext);
+		std::vector<uint8_t> tamperedCipher = aeadCipher;
+		if (!tamperedCipher.empty()) {
+			tamperedCipher[0] ^= 0x80;
+		}
+		const bool cipherTamperRejected = aeadEncOk && !NetCrypto::AeadDecrypt(aeadKey, aeadNonce, aeadAd, sizeof(aeadAd), tamperedCipher.data(), tamperedCipher.size(), aeadComputedTag, unusedPlaintext);
+		uint8_t wrongAd[12] = {};
+		wrongAd[0] = 1;
+		const bool adRejected = aeadEncOk && !NetCrypto::AeadDecrypt(aeadKey, aeadNonce, wrongAd, sizeof(wrongAd), aeadCipher.data(), aeadCipher.size(), aeadComputedTag, unusedPlaintext);
+		NetCrypto::Nonce replayNonce{};
+		NetCrypto::MakeNonce(2, replayNonce);
+		const bool wrongNonceRejected = aeadEncOk && !NetCrypto::AeadDecrypt(aeadKey, replayNonce, aeadAd, sizeof(aeadAd), aeadCipher.data(), aeadCipher.size(), aeadComputedTag, unusedPlaintext);
+		Check(tamperRejected && cipherTamperRejected && adRejected && wrongNonceRejected, "NetCrypto AEAD rejects tampered tag/ciphertext, wrong AD and wrong (replayed) nonce");
+		// Wrong-key negative: ciphertext authenticated under key A must never decrypt under key B.
+		NetCrypto::Key wrongAeadKey = aeadKey;
+		wrongAeadKey[0] = static_cast<uint8_t>(wrongAeadKey[0] ^ 0x01U);
+		const bool wrongKeyRejected = aeadEncOk && !NetCrypto::AeadDecrypt(wrongAeadKey, aeadNonce, aeadAd, sizeof(aeadAd), aeadCipher.data(), aeadCipher.size(), aeadComputedTag, unusedPlaintext);
+		Check(wrongKeyRejected, "NetCrypto AEAD rejects decryption under a different key (wrong-key negative)");
+
+		// Password challenge-response proof (Argon2id + keyed BLAKE2b), wrong password rejected.
+		uint8_t passwordChallenge[32] = {};
+		for (size_t index = 0; index < sizeof(passwordChallenge); ++index) {
+			passwordChallenge[index] = static_cast<uint8_t>(index * 7U + 3U);
+		}
+		static constexpr char c_AuthContext[] = "NetSelfTestAuthContext";
+		NetCrypto::Digest proof{};
+		const bool proofOk = NetCrypto::ComputePasswordProof("correct horse", reinterpret_cast<const uint8_t*>(c_AuthContext), sizeof(c_AuthContext) - 1, passwordChallenge, proof) && NetCrypto::VerifyPasswordProof("correct horse", reinterpret_cast<const uint8_t*>(c_AuthContext), sizeof(c_AuthContext) - 1, passwordChallenge, proof);
+		const bool wrongRejected = !NetCrypto::VerifyPasswordProof("wrong horse", reinterpret_cast<const uint8_t*>(c_AuthContext), sizeof(c_AuthContext) - 1, passwordChallenge, proof);
+		NetCrypto::Digest otherChallengeProof{};
+		uint8_t otherChallenge[32] = {};
+		otherChallenge[0] = 1;
+		const bool otherChallengeOk = NetCrypto::ComputePasswordProof("correct horse", reinterpret_cast<const uint8_t*>(c_AuthContext), sizeof(c_AuthContext) - 1, otherChallenge, otherChallengeProof) && !NetCrypto::VerifyPasswordProof("correct horse", reinterpret_cast<const uint8_t*>(c_AuthContext), sizeof(c_AuthContext) - 1, passwordChallenge, otherChallengeProof);
+		Check(proofOk && wrongRejected && otherChallengeOk, "NetCrypto challenge-response proof verifies correct password and rejects wrong password/challenge");
+
+		// HandshakeSecurityAccept decoder validates magic/version/suite like the other handshake decoders.
+		{
+			NetProtocol::HandshakeSecurityAccept accept;
+			accept.HostConfirm.fill(0x5A);
+			std::vector<uint8_t> acceptPayload;
+			NetProtocol::HandshakeSecurityAccept decoded;
+			const bool roundTripOk = NetProtocol::EncodeHandshakeSecurityAcceptPayload(accept, acceptPayload) && NetProtocol::DecodeHandshakeSecurityAcceptPayload(Bytes(acceptPayload), decoded) && decoded.CryptoSuite == NetProtocol::c_SupportedCryptoSuite && decoded.HostConfirm == accept.HostConfirm;
+			std::vector<uint8_t> badMagic = acceptPayload;
+			if (badMagic.size() >= 4) {
+				badMagic[0] = static_cast<uint8_t>(badMagic[0] ^ 0xFFU);
+			}
+			std::vector<uint8_t> badSuite = acceptPayload;
+			if (badSuite.size() >= 8) {
+				badSuite[6] = static_cast<uint8_t>(badSuite[6] ^ 0x01U);
+			}
+			std::vector<uint8_t> truncated = acceptPayload;
+			if (!truncated.empty()) {
+				truncated.pop_back();
+			}
+			const bool rejects = !NetProtocol::DecodeHandshakeSecurityAcceptPayload(Bytes(badMagic), decoded) && !NetProtocol::DecodeHandshakeSecurityAcceptPayload(Bytes(badSuite), decoded) && !NetProtocol::DecodeHandshakeSecurityAcceptPayload(Bytes(truncated), decoded);
+			Check(roundTripOk && rejects, "HandshakeSecurityAccept decoder round-trips and rejects mutated magic/suite and truncated payloads");
+		}
+
+		// N2: pure pending-handshake quota helper (per-IP pending cap + optional global pending cap).
+		{
+			std::vector<NetProtocol::PendingHandshakePeer> peers;
+			peers.push_back({NetAddress::FromIPv4Bytes(127, 0, 0, 1, 40001).IPv4NetworkOrder, false});
+			peers.push_back({NetAddress::FromIPv4Bytes(127, 0, 0, 1, 40002).IPv4NetworkOrder, false});
+			peers.push_back({NetAddress::FromIPv4Bytes(127, 0, 0, 1, 40003).IPv4NetworkOrder, false});
+			peers.push_back({NetAddress::FromIPv4Bytes(127, 0, 0, 1, 40004).IPv4NetworkOrder, true}); // established: not pending
+			const uint32_t addressA = peers[0].AddressNetworkOrder;
+			const uint32_t addressB = NetAddress::FromIPv4Bytes(127, 0, 0, 2, 40001).IPv4NetworkOrder;
+			const NetProtocol::PendingHandshakeQuota aAtQuota = NetProtocol::EvaluatePendingHandshakeQuota(peers, addressA, 3, 16);
+			const NetProtocol::PendingHandshakeQuota aUnderQuota = NetProtocol::EvaluatePendingHandshakeQuota(peers, addressA, NetProtocol::c_MaxPendingHandshakesPerIp, 16);
+			const NetProtocol::PendingHandshakeQuota bFresh = NetProtocol::EvaluatePendingHandshakeQuota(peers, addressB, 3, 16);
+			const NetProtocol::PendingHandshakeQuota bGlobalFull = NetProtocol::EvaluatePendingHandshakeQuota(peers, addressB, 3, 3);
+			Check(aAtQuota.PendingFromAddress == 3 && aAtQuota.PendingTotal == 3 && !aAtQuota.Allowed && aUnderQuota.Allowed && bFresh.Allowed && bFresh.PendingFromAddress == 0 && bFresh.PendingTotal == 3 && !bGlobalFull.Allowed, "N2 pending handshake quota rejects a saturated IP, allows another IP, ignores established peers and enforces the global pending cap");
+		}
+
+		// Secure handshake: RequireEncryption rejects plaintext clients with typed EncryptionRequired.
+		{
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.RequireEncryption = true;
+			auto expectReject = [&](const NetProtocol::AdmissionPolicy& rejectPolicy, bool sendCapabilities, NetProtocol::HandshakeRejectReason expected, const std::string& description) {
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetConnection> host;
+				if (!CreateConnectionPair(client, host)) {
+					Check(false, description);
+					return;
+				}
+				host->ConfigureHostHandshake(rejectPolicy, 2, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+				if (sendCapabilities && !client->SendHandshakeCapabilities()) {
+					Check(false, description);
+					return;
+				}
+				if (!client->SendHandshakeRequest(MakeRequest())) {
+					Check(false, description);
+					return;
+				}
+				const bool rejected = WaitFor(
+				    [&]() {
+					    host->Update();
+					    client->Update();
+					    return client->GetState() == NetConnection::State::Rejected && host->GetState() == NetConnection::State::Rejected;
+				    },
+				    3000);
+				Check(rejected && client->HasReject() && client->GetRejectReason() == expected && host->HasReject() && host->GetRejectReason() == expected, description);
+			};
+			expectReject(policy, false, NetProtocol::HandshakeRejectReason::EncryptionRequired, "RequireEncryption host rejects plaintext client with typed EncryptionRequired");
+			NetProtocol::AdmissionPolicy passwordPolicy = MakePolicy();
+			passwordPolicy.PasswordRequired = true;
+			passwordPolicy.Password = "host-secret";
+			expectReject(passwordPolicy, false, NetProtocol::HandshakeRejectReason::PasswordRequired, "password host rejects client without security capabilities as PasswordRequired");
+		}
+
+		// Wrong/missing password over the challenge-response flow.
+		{
+			NetProtocol::AdmissionPolicy passwordPolicy = MakePolicy();
+			passwordPolicy.PasswordRequired = true;
+			passwordPolicy.Password = "host-secret";
+			auto expectPasswordFailure = [&](const std::string& clientPassword, NetProtocol::HandshakeRejectReason expected, const std::string& description) {
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetConnection> host;
+				if (!CreateConnectionPair(client, host)) {
+					Check(false, description);
+					return;
+				}
+				host->ConfigureHostHandshake(passwordPolicy, 2, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+				client->SetClientPassword(clientPassword);
+				if (!client->SendHandshakeCapabilities() || !client->SendHandshakeRequest(MakeRequest())) {
+					Check(false, description);
+					return;
+				}
+				const bool rejected = WaitFor(
+				    [&]() {
+					    host->Update();
+					    client->Update();
+					    return client->GetState() == NetConnection::State::Rejected && host->GetState() == NetConnection::State::Rejected;
+				    },
+				    4000);
+				Check(rejected && client->HasReject() && client->GetRejectReason() == expected && host->HasReject() && host->GetRejectReason() == expected, description);
+			};
+			expectPasswordFailure("", NetProtocol::HandshakeRejectReason::PasswordRequired, "challenge-response rejects missing password with typed PasswordRequired");
+			expectPasswordFailure("wrong-secret", NetProtocol::HandshakeRejectReason::AuthFailed, "challenge-response rejects wrong password with typed AuthFailed");
+		}
+
+		// Secure established session: AEAD control (Ping/Pong), UDP MAC/anti-replay, password auth flag.
+		{
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.PasswordRequired = true;
+			policy.Password = "correct-secret";
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			const bool established = EstablishSecurePair(client, host, policy, "correct-secret", "correct-secret", true);
+			Check(established && client->IsSecureControlActive() && host->IsSecureControlActive() && client->IsSecureSession() && host->IsSecureSession() && client->WasPasswordAuthenticated() && host->WasPasswordAuthenticated() && client->GetAssignedSlot() == host->GetAssignedSlot() && client->GetSessionToken() == host->GetSessionToken(), "password challenge-response establishes encrypted secure session with matching slot/token");
+			bool pingOk = false;
+			bool udpMacOk = false;
+			bool udpReplayOk = false;
+			bool udpTamperOk = false;
+			bool udpWindowOk = false;
+			bool udpHostToClientOk = false;
+			bool udpWrongKeyOk = false;
+			if (established) {
+				client->SendPing(7);
+				pingOk = WaitFor(
+				    [&]() {
+					    host->Update();
+					    client->Update();
+					    return client->HasRttSample() && !client->HasOutstandingPing();
+				    },
+				    1500);
+				const uint8_t udpPayload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+				uint8_t clientMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				const bool macBuilt = client->ComputeOutboundUdpMac(5, udpPayload, sizeof(udpPayload), clientMac);
+				udpMacOk = macBuilt && host->VerifyInboundUdp(5, udpPayload, sizeof(udpPayload), clientMac) == NetConnection::UdpSecurityStatus::Ok;
+				udpReplayOk = macBuilt && host->VerifyInboundUdp(5, udpPayload, sizeof(udpPayload), clientMac) == NetConnection::UdpSecurityStatus::ReplayOrTooOld;
+				uint8_t tamperedPayload[8] = {1, 2, 3, 4, 5, 6, 7, 9};
+				udpTamperOk = macBuilt && host->VerifyInboundUdp(6, tamperedPayload, sizeof(tamperedPayload), clientMac) == NetConnection::UdpSecurityStatus::BadMac;
+				uint8_t futureMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				uint8_t inWindowMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				uint8_t oldMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				const bool windowMacs = client->ComputeOutboundUdpMac(300, udpPayload, sizeof(udpPayload), futureMac) && client->ComputeOutboundUdpMac(299, udpPayload, sizeof(udpPayload), inWindowMac) && client->ComputeOutboundUdpMac(10, udpPayload, sizeof(udpPayload), oldMac);
+				udpWindowOk = windowMacs && host->VerifyInboundUdp(300, udpPayload, sizeof(udpPayload), futureMac) == NetConnection::UdpSecurityStatus::Ok && host->VerifyInboundUdp(299, udpPayload, sizeof(udpPayload), inWindowMac) == NetConnection::UdpSecurityStatus::Ok && host->VerifyInboundUdp(299, udpPayload, sizeof(udpPayload), inWindowMac) == NetConnection::UdpSecurityStatus::ReplayOrTooOld && host->VerifyInboundUdp(10, udpPayload, sizeof(udpPayload), oldMac) == NetConnection::UdpSecurityStatus::ReplayOrTooOld;
+				uint8_t hostMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				udpHostToClientOk = host->ComputeOutboundUdpMac(7, udpPayload, sizeof(udpPayload), hostMac) && client->VerifyInboundUdp(7, udpPayload, sizeof(udpPayload), hostMac) == NetConnection::UdpSecurityStatus::Ok && client->VerifyInboundUdp(7, udpPayload, sizeof(udpPayload), hostMac) == NetConnection::UdpSecurityStatus::ReplayOrTooOld;
+				uint8_t clientOutboundMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				uint8_t hostOutboundMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				uint8_t zeroMac[NetProtocol::c_SecureUdpMacBytes] = {};
+				const bool wrongMacsBuilt = client->ComputeOutboundUdpMac(320, udpPayload, sizeof(udpPayload), clientOutboundMac) && host->ComputeOutboundUdpMac(321, udpPayload, sizeof(udpPayload), hostOutboundMac);
+				udpWrongKeyOk = wrongMacsBuilt && client->VerifyInboundUdp(320, udpPayload, sizeof(udpPayload), clientOutboundMac) == NetConnection::UdpSecurityStatus::BadMac && host->VerifyInboundUdp(321, udpPayload, sizeof(udpPayload), hostOutboundMac) == NetConnection::UdpSecurityStatus::BadMac && host->VerifyInboundUdp(322, udpPayload, sizeof(udpPayload), zeroMac) == NetConnection::UdpSecurityStatus::BadMac;
+			}
+			Check(pingOk, "secure session Ping/Pong control round-trip works over AEAD frames");
+			Check(udpMacOk && udpReplayOk && udpTamperOk && udpWindowOk && udpHostToClientOk && udpWrongKeyOk, "secure UDP token MAC verifies directions, accepts in-window out-of-order ticks, rejects tampered/duplicated/out-of-window/wrong-direction/unknown MACs");
+		}
+
+		// Secure RequireEncryption established without password.
+		{
+			NetProtocol::AdmissionPolicy policy = MakePolicy();
+			policy.RequireEncryption = true;
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			const bool established = EstablishSecurePair(client, host, policy, "", "", true);
+			Check(established && client->IsSecureControlActive() && host->IsSecureControlActive() && !client->WasPasswordAuthenticated() && !host->WasPasswordAuthenticated(), "RequireEncryption without password establishes AEAD session with no password auth");
+		}
+
+		// Log redaction: password values never appear verbatim in structured log lines.
+		{
+			const std::string line = NetLog::FormatLine(0, "security", "password=SuperSecretValue login=challenge", 1234);
+			Check(line.find("SuperSecretValue") == std::string::npos && line.find("password=<redacted>") != std::string::npos, "structured NetLog redacts password values and logs only non-secret login state");
+			const std::string securityLine = NetLog::FormatLine(0, "security", "encrypted=1 login=challenge host_auth=password suite=1", 1234);
+			Check(securityLine.find("host_auth=password") != std::string::npos && securityLine.find("<redacted>") == std::string::npos, "structured NetLog keeps host_auth=password visible for password-authenticated sessions");
+		}
+
+		// NetPortMapper pure parsers.
+		{
+			std::string host;
+			uint16_t port = 0;
+			std::string path;
+			const bool urlOk = NetPortMapper::ParseHttpUrl("http://127.0.0.1:8080/desc.xml", host, port, path) && host == "127.0.0.1" && port == 8080 && path == "/desc.xml" && !NetPortMapper::ParseHttpUrl("https://127.0.0.1/desc.xml", host, port, path) && !NetPortMapper::ParseHttpUrl("http://127.0.0.1:99999/desc.xml", host, port, path);
+			const std::string httpResponse = "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:1234/desc.xml\r\nST: upnp:rootdevice\r\n\r\n";
+			std::string location;
+			const bool headerOk = NetPortMapper::ExtractHeaderValue(httpResponse, "location", location) && location == "http://127.0.0.1:1234/desc.xml" && !NetPortMapper::ExtractHeaderValue(httpResponse, "missing", location);
+			const std::string description = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>";
+			const std::string badServiceType = "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/control&quot;</controlURL></service></root>";
+			const std::string badServiceUrl = "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/control http://evil</controlURL></service></root>";
+			std::string serviceType;
+			std::string controlUrl;
+			const bool serviceOk = NetPortMapper::ExtractWanServiceControlUrl(description, serviceType, controlUrl) && serviceType == "urn:schemas-upnp-org:service:WANIPConnection:1" && controlUrl == "/control" && !NetPortMapper::ExtractWanServiceControlUrl("<root></root>", serviceType, controlUrl) && !NetPortMapper::ExtractWanServiceControlUrl(badServiceType, serviceType, controlUrl) && !NetPortMapper::ExtractWanServiceControlUrl(badServiceUrl, serviceType, controlUrl) && !NetPortMapper::ParseHttpUrl("http://127.0.0.1:8080/desc.xml\r\nInjected: 1", host, port, path) && !NetPortMapper::ParseHttpUrl("http://127.0.0.1:8080/desc<x>", host, port, path);
+			uint8_t natResponse[16] = {0, 0x81, 0, 0, 0, 0, 0, 1, 0x12, 0x34, 0x12, 0x34, 0, 0, 0x0E, 0x10};
+			uint16_t resultCode = 99;
+			uint16_t responseInternal = 0;
+			uint16_t responseExternal = 0;
+			uint32_t lifetime = 0;
+			NetPortMapper::NatPmpStatus status = NetPortMapper::NatPmpStatus::Malformed;
+			const bool natParseOk = NetPortMapper::ParseNatPmpResponse(natResponse, sizeof(natResponse), 1, resultCode, responseInternal, responseExternal, lifetime, status) && status == NetPortMapper::NatPmpStatus::Ok && resultCode == 0 && responseInternal == 0x1234 && responseExternal == 0x1234 && lifetime == 3600;
+			uint8_t malformedNat[4] = {0, 0x81, 0, 0};
+			const bool natMalformedRejected = !NetPortMapper::ParseNatPmpResponse(malformedNat, sizeof(malformedNat), 1, resultCode, responseInternal, responseExternal, lifetime, status);
+			Check(urlOk && headerOk && serviceOk && natParseOk && natMalformedRejected, "NetPortMapper bounded URL/header/tag/NAT-PMP parsers accept valid data and reject malformed input");
+		}
+
+		// Mock NAT-PMP loopback server: success + unmap, failure, malformed, timeout.
+		{
+			auto runNatPmpMock = [&](int mode, bool expectMapped, const std::string& description, bool expectUnmap, int minUnmaps = 2) {
+				NetSocket mockSocket;
+				if (!mockSocket.BindUdp(0, true, false)) {
+					Check(false, description);
+					return;
+				}
+				const uint16_t mockPort = mockSocket.GetLocalPort();
+				std::atomic<bool> stop{false};
+				std::atomic<int> unmapCount{0};
+				std::thread responder([&]() {
+					uint8_t buffer[64];
+					for (;;) {
+						if (stop.load()) {
+							break;
+						}
+						NetAddress source;
+						size_t received = 0;
+						const NetSocket::IoStatus status = mockSocket.ReceiveFrom(buffer, sizeof(buffer), source, received);
+						if (status == NetSocket::IoStatus::Ok && received == 12 && buffer[0] == 0 && (buffer[1] == 1 || buffer[1] == 2)) {
+							const uint32_t lifetime = (static_cast<uint32_t>(buffer[8]) << 24) | (static_cast<uint32_t>(buffer[9]) << 16) | (static_cast<uint32_t>(buffer[10]) << 8) | static_cast<uint32_t>(buffer[11]);
+							if (lifetime == 0) {
+								++unmapCount;
+							}
+							if (mode == 2) {
+								uint8_t malformed[4] = {0, 0x81, 0, 0};
+								size_t sent = 0;
+								mockSocket.SendTo(malformed, sizeof(malformed), source, sent);
+								continue;
+							}
+							uint8_t response[16] = {};
+							response[0] = 0;
+							response[1] = static_cast<uint8_t>(0x80U | buffer[1]);
+							response[2] = 0;
+							const bool protocolFail = mode == 1 || (mode == 3 && buffer[1] == 2);
+							response[3] = protocolFail ? 2 : 0;
+							response[4] = 0;
+							response[5] = 0;
+							response[6] = 0;
+							response[7] = 1;
+							response[8] = buffer[4];
+							response[9] = buffer[5];
+							response[10] = buffer[6];
+							response[11] = buffer[7];
+							response[12] = 0;
+							response[13] = 0;
+							response[14] = 0x0E;
+							response[15] = 0x10;
+							size_t sent = 0;
+							mockSocket.SendTo(response, sizeof(response), source, sent);
+						}
+						SleepOneMs();
+					}
+				});
+				NetPortMapper mapper;
+				NetPortMapper::Config config;
+				config.InternalPort = 47600;
+				config.TimeoutMs = 600;
+				config.EnableUpnp = false;
+				config.GatewayIPv4 = "127.0.0.1";
+				config.NatPmpPort = mockPort;
+				config.AllowLoopbackTestEndpoints = true;
+				const NetPortMapper::Result result = mapper.Start(config);
+				const bool mappedOk = result.Mapped == expectMapped && result.Attempted && mapper.IsMapped() == expectMapped && result.Method == (expectMapped ? "natpmp" : (result.Method.empty() ? "none" : result.Method));
+				mapper.Stop();
+				stop.store(true);
+				responder.join();
+				const bool unmapOk = !expectUnmap || unmapCount.load() >= minUnmaps;
+				Check(mappedOk && unmapOk, description);
+			};
+			runNatPmpMock(0, true, "mock NAT-PMP maps TCP+UDP over loopback UDP 5351 mock and unmaps on Stop", true);
+			runNatPmpMock(1, false, "mock NAT-PMP result error fails best-effort without crashing", false);
+			runNatPmpMock(2, false, "mock NAT-PMP malformed response fails closed", false);
+			runNatPmpMock(3, false, "partial NAT-PMP mapping is not reported mapped and its successful protocol is unmapped on Stop", true, 1);
+			NetSocket closedSocket;
+			closedSocket.BindUdp(0, true, false);
+			const uint16_t deadPort = closedSocket.GetLocalPort();
+			closedSocket.Close();
+			NetPortMapper timeoutMapper;
+			NetPortMapper::Config timeoutConfig;
+			timeoutConfig.InternalPort = 47600;
+			timeoutConfig.TimeoutMs = 120;
+			timeoutConfig.EnableUpnp = false;
+			timeoutConfig.GatewayIPv4 = "127.0.0.1";
+			timeoutConfig.NatPmpPort = deadPort;
+			timeoutConfig.AllowLoopbackTestEndpoints = true;
+			const NetPortMapper::Result timeoutResult = timeoutMapper.Start(timeoutConfig);
+			Check(!timeoutResult.Mapped && timeoutResult.NatPmpAttempted, "NAT-PMP timeout is bounded and fails best-effort");
+			NetPortMapper disabledMapper;
+			NetPortMapper::Config disabledConfig;
+			disabledConfig.EnableNatPmp = false;
+			disabledConfig.EnableUpnp = false;
+			const NetPortMapper::Result disabledResult = disabledMapper.Start(disabledConfig);
+			Check(!disabledResult.Attempted && !disabledResult.Mapped && disabledResult.Method == "disabled", "disabled UPnP/NAT-PMP setting performs no mapping activity");
+		}
+
+		// Mock UPnP loopback SSDP + HTTP description + SOAP Add/Delete server.
+		{
+			auto runUpnpMock = [&](bool validDescription, bool expectMapped, const std::string& description, bool failUdp = false, bool expectPartialDelete = false, bool mismatchLocationHost = false) {
+				NetSocket listener;
+				if (!listener.Listen(0, true)) {
+					Check(false, description);
+					return;
+				}
+				const uint16_t httpPort = listener.GetLocalPort();
+				NetSocket ssdpSocket;
+				if (!ssdpSocket.BindUdp(0, true, false)) {
+					listener.Close();
+					Check(false, description);
+					return;
+				}
+				const uint16_t ssdpPort = ssdpSocket.GetLocalPort();
+				std::atomic<bool> stop{false};
+				std::atomic<int> addCount{0};
+				std::atomic<int> deleteCount{0};
+				std::thread httpThread([&]() {
+					for (;;) {
+						if (stop.load()) {
+							break;
+						}
+						std::unique_ptr<NetSocket> connection = listener.Accept();
+						if (!connection) {
+							SleepOneMs();
+							continue;
+						}
+						std::string request;
+						const uint64_t deadline = NetProtocol::GetMonotonicTimeMicroseconds() / 1000ULL + 1000ULL;
+						while (request.size() < 16384 && NetProtocol::GetMonotonicTimeMicroseconds() / 1000ULL < deadline) {
+							uint8_t temp[1024];
+							size_t received = 0;
+							const NetSocket::IoStatus status = connection->Receive(temp, sizeof(temp), received);
+							if (status == NetSocket::IoStatus::Ok && received > 0) {
+								request.append(reinterpret_cast<const char*>(temp), received);
+								if (request.find("\r\n\r\n") != std::string::npos) {
+									const size_t headerEnd = request.find("\r\n\r\n");
+									const std::string headers = request.substr(0, headerEnd);
+									size_t contentLength = 0;
+									const size_t clPos = headers.find("CONTENT-LENGTH:");
+									if (clPos != std::string::npos) {
+										contentLength = std::strtoul(headers.c_str() + clPos + 15, nullptr, 10);
+									}
+									if (request.size() >= headerEnd + 4 + contentLength) {
+										break;
+									}
+								}
+							} else if (status == NetSocket::IoStatus::WouldBlock) {
+								SleepOneMs();
+							} else {
+								break;
+							}
+						}
+						if (request.compare(0, 4, "GET ") == 0) {
+							const std::string body = validDescription ? "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>" : "<root>not-a-gateway</root>";
+							const std::string response = "HTTP/1.1 200 OK\r\nCONTENT-TYPE: text/xml\r\nCONTENT-LENGTH: " + std::to_string(body.size()) + "\r\nCONNECTION: close\r\n\r\n" + body;
+							size_t sent = 0;
+							connection->Send(reinterpret_cast<const uint8_t*>(response.data()), response.size(), sent);
+						} else if (request.compare(0, 5, "POST ") == 0) {
+							const bool addRequest = request.find("AddPortMapping") != std::string::npos;
+							const bool failThis = failUdp && addRequest && request.find("<NewProtocol>UDP") != std::string::npos;
+							if (addRequest && !failThis) {
+								++addCount;
+							}
+							if (request.find("DeletePortMapping") != std::string::npos) {
+								++deleteCount;
+							}
+							const std::string body = failThis
+							                             ? std::string("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+							                             : std::string("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:AddPortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:Body></s:Envelope>");
+							const std::string response = "HTTP/1.1 200 OK\r\nCONTENT-TYPE: text/xml\r\nCONTENT-LENGTH: " + std::to_string(body.size()) + "\r\nCONNECTION: close\r\n\r\n" + body;
+							size_t sent = 0;
+							connection->Send(reinterpret_cast<const uint8_t*>(response.data()), response.size(), sent);
+						}
+						connection->Close();
+					}
+				});
+				std::thread ssdpThread([&]() {
+					for (;;) {
+						if (stop.load()) {
+							break;
+						}
+						uint8_t buffer[1024];
+						NetAddress source;
+						size_t received = 0;
+						const NetSocket::IoStatus status = ssdpSocket.ReceiveFrom(buffer, sizeof(buffer), source, received);
+						if (status == NetSocket::IoStatus::Ok) {
+							const std::string request(reinterpret_cast<const char*>(buffer), received);
+							if (request.find("M-SEARCH") != std::string::npos) {
+								const std::string locationHost = mismatchLocationHost ? "10.0.0.1" : "127.0.0.1";
+								const std::string response = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://" + locationHost + ":" + std::to_string(httpPort) + "/desc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+								size_t sent = 0;
+								ssdpSocket.SendTo(reinterpret_cast<const uint8_t*>(response.data()), response.size(), source, sent);
+							}
+						} else {
+							SleepOneMs();
+						}
+					}
+				});
+				NetPortMapper mapper;
+				NetPortMapper::Config config;
+				config.InternalPort = 47600;
+				config.TimeoutMs = 800;
+				config.EnableNatPmp = false;
+				config.EnableUpnp = true;
+				config.SsdpAddress = "127.0.0.1";
+				config.SsdpPort = ssdpPort;
+				config.LocalIPv4 = "127.0.0.1";
+				config.AllowLoopbackTestEndpoints = true;
+				const NetPortMapper::Result result = mapper.Start(config);
+				const bool mappedOk = result.Mapped == expectMapped && result.Attempted && result.UpnpAttempted && mapper.IsMapped() == expectMapped;
+				if (expectMapped || expectPartialDelete) {
+					mapper.Stop();
+				}
+				stop.store(true);
+				httpThread.join();
+				ssdpThread.join();
+				listener.Close();
+				ssdpSocket.Close();
+				bool countsOk = true;
+				if (expectMapped) {
+					countsOk = addCount.load() >= 2 && deleteCount.load() >= 2;
+				} else if (expectPartialDelete) {
+					countsOk = addCount.load() >= 1 && deleteCount.load() >= 1;
+				} else if (mismatchLocationHost) {
+					countsOk = addCount.load() == 0 && deleteCount.load() == 0;
+				}
+				Check(mappedOk && countsOk, description);
+			};
+			runUpnpMock(true, true, "mock UPnP SSDP + description + SOAP maps TCP+UDP over loopback and deletes on Stop");
+			runUpnpMock(false, false, "mock UPnP malformed description fails best-effort");
+			runUpnpMock(true, false, "partial UPnP mapping is not reported mapped and its successful TCP mapping is deleted on Stop", true, true);
+			runUpnpMock(true, false, "UPnP LOCATION host differing from the SSDP responder IP is rejected (no SSRF)", false, false, true);
+			// SSDP timeout: no responder.
+			NetSocket deadSsdpSocket;
+			deadSsdpSocket.BindUdp(0, true, false);
+			const uint16_t deadSsdpPort = deadSsdpSocket.GetLocalPort();
+			deadSsdpSocket.Close();
+			NetPortMapper timeoutMapper;
+			NetPortMapper::Config timeoutConfig;
+			timeoutConfig.EnableNatPmp = false;
+			timeoutConfig.EnableUpnp = true;
+			timeoutConfig.SsdpAddress = "127.0.0.1";
+			timeoutConfig.SsdpPort = deadSsdpPort;
+			timeoutConfig.TimeoutMs = 120;
+			timeoutConfig.AllowLoopbackTestEndpoints = true;
+			const NetPortMapper::Result timeoutResult = timeoutMapper.Start(timeoutConfig);
+			Check(!timeoutResult.Mapped && timeoutResult.UpnpAttempted, "mock UPnP SSDP timeout is bounded and fails best-effort");
+		}
+
+		// Phase 9 security review regression coverage (H1/H2/H3/M1/M2/M4).
+		{
+			NetConnection::ResetAuthAttemptRateLimiter();
+			const std::string testPassword = "selftest-only-password";
+			NetProtocol::AdmissionPolicy securePasswordPolicy = MakePolicy();
+			securePasswordPolicy.RequireEncryption = true;
+			securePasswordPolicy.PasswordRequired = true;
+			securePasswordPolicy.Password = testPassword;
+			NetProtocol::PingMessage probePing;
+			probePing.Sequence = 1;
+			probePing.SentTimestampUs = 123;
+			std::vector<uint8_t> pingPayload;
+			NetProtocol::EncodePingPayload(probePing, pingPayload);
+
+			auto sendCapsAndRequest = [](NetSocket& rawSocket) -> bool {
+				NetProtocol::HandshakeCapabilities capabilities;
+				capabilities.Flags = NetProtocol::c_SecuritySupportedCapabilities;
+				capabilities.CryptoSuite = NetProtocol::c_SupportedCryptoSuite;
+				std::vector<uint8_t> capsPayload;
+				if (!NetProtocol::EncodeHandshakeCapabilitiesPayload(capabilities, capsPayload) || !SendEncodedFrame(rawSocket, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeCapabilities), capsPayload)) {
+					return false;
+				}
+				std::vector<uint8_t> requestPayload;
+				if (!NetProtocol::EncodeHandshakeRequestPayload(MakeRequest(), requestPayload)) {
+					return false;
+				}
+				return SendEncodedFrame(rawSocket, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), requestPayload);
+			};
+
+			// H1/H3 positive raw client handshake + encrypted frame replay rejection.
+			{
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				bool positive = false;
+				std::vector<uint8_t> rawBuffer;
+				if (CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x22334455U, NetProtocol::c_DefaultPort, 0x0102030405060708ULL)) {
+					positive = PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session);
+				}
+				Check(positive && host && host->IsEstablished() && host->IsSecureControlActive() && host->WasPasswordAuthenticated(), "raw client password+encryption handshake succeeds against host (proof binds keys; host confirm verified)");
+				if (positive && rawClient && host) {
+					const bool sent = SendEncryptedControlFrame(*rawClient, session, static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingPayload, 1, false, false);
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					const bool accepted = sent && host->IsEstablished() && host->IsSecureControlActive();
+					SendEncryptedControlFrame(*rawClient, session, static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingPayload, 1, false, false);
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(accepted && host->GetState() == NetConnection::State::ProtocolError, "AEAD control frame accepted at expected sequence; replayed sequence rejected as ProtocolError");
+				} else {
+					Check(false, "AEAD control frame accepted at expected sequence; replayed sequence rejected as ProtocolError");
+				}
+			}
+
+			// M4: tampered encrypted frame rejected.
+			{
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				std::vector<uint8_t> rawBuffer;
+				const bool positive = CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x22334455U, NetProtocol::c_DefaultPort, 0x0102030405060708ULL) && PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session);
+				if (positive) {
+					SendEncryptedControlFrame(*rawClient, session, static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingPayload, 1, true, false);
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(host->GetState() == NetConnection::State::ProtocolError && host->GetRejectDetail().find("authentication failed") != std::string::npos, "tampered AEAD control ciphertext fails authentication and closes with ProtocolError");
+				} else {
+					Check(false, "tampered AEAD control ciphertext fails authentication and closes with ProtocolError");
+				}
+			}
+
+			// M4: plaintext control frame after key exchange rejected.
+			{
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				std::vector<uint8_t> rawBuffer;
+				const bool positive = CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x22334455U, NetProtocol::c_DefaultPort, 0x0102030405060708ULL) && PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session);
+				if (positive) {
+					const bool sentPlaintext = SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::Ping), pingPayload);
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(sentPlaintext && host->GetState() == NetConnection::State::ProtocolError && host->GetRejectDetail().find("plaintext control frame rejected") != std::string::npos, "plaintext control frame after key exchange is rejected as ProtocolError");
+				} else {
+					Check(false, "plaintext control frame after key exchange is rejected as ProtocolError");
+				}
+			}
+
+			// H1: proof bound to ephemeral keys - substitute the client ephemeral public key while forwarding proof.
+			{
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				std::vector<uint8_t> rawBuffer;
+				NetCrypto::PublicKey substitutedPublic{};
+				NetCrypto::SecretKey substitutedSecret{};
+				NetCrypto::GenerateKeyPair(substitutedPublic, substitutedSecret);
+				const bool ran = CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x22334455U, NetProtocol::c_DefaultPort, 0x0102030405060708ULL) && PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session, &substitutedPublic, false, true);
+				if (ran) {
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(host->GetState() == NetConnection::State::Rejected && host->HasReject() && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::AuthFailed, "H1 ClientEphemeralPublicKey substitution invalidates the password proof (AuthFailed)");
+				} else {
+					Check(false, "H1 ClientEphemeralPublicKey substitution invalidates the password proof (AuthFailed)");
+				}
+			}
+
+			// N4: transcript binding includes the offer UDP port and the HandshakeRequest identity
+			// (player/activity/scenario). A proof computed with a tampered port or name is rejected.
+			{
+				const uint16_t tamperedPort = static_cast<uint16_t>(NetProtocol::c_DefaultPort + 1);
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				std::vector<uint8_t> rawBuffer;
+				const bool ran = CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x66778899U, NetProtocol::c_DefaultPort, 0x0102030405060708ULL) && PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session, nullptr, false, true, nullptr, tamperedPort);
+				if (ran) {
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(host->GetState() == NetConnection::State::Rejected && host->HasReject() && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::AuthFailed, "N4 tampered HandshakeSecurityOffer udpPort invalidates the password proof (AuthFailed)");
+				} else {
+					Check(false, "N4 tampered HandshakeSecurityOffer udpPort invalidates the password proof (AuthFailed)");
+				}
+			}
+			{
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				RawSecureClientSession session;
+				std::vector<uint8_t> rawBuffer;
+				NetProtocol::HandshakeRequest tamperedRequest = MakeRequest();
+				tamperedRequest.PlayerName = "Tampered";
+				const bool ran = CreateRawHostPair(rawClient, host, securePasswordPolicy, 2, 0x6677889AU, NetProtocol::c_DefaultPort, 0x0102030405060708ULL) && PerformRawSecureClientHandshake(*host, *rawClient, MakeRequest(), testPassword, rawBuffer, session, nullptr, false, true, &tamperedRequest, 0);
+				if (ran) {
+					PurgeHostFrames(*host, *rawClient, rawBuffer);
+					Check(host->GetState() == NetConnection::State::Rejected && host->HasReject() && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::AuthFailed, "N4 tampered HandshakeRequest PlayerName invalidates the password proof (AuthFailed)");
+				} else {
+					Check(false, "N4 tampered HandshakeRequest PlayerName invalidates the password proof (AuthFailed)");
+				}
+			}
+
+			// N4 residual: request identity fields are normalized (control characters stripped, wire byte
+			// caps enforced) before encoding and storing, so local control-character input matches the
+			// host's decoded copy and both transcripts stay byte-identical (previously AuthFailed).
+			{
+				NetProtocol::HandshakeRequest controlRequest = MakeRequest();
+				controlRequest.ActivityName = "Net\x01"
+				                              "Test";
+				controlRequest.ScenarioName = "Net\x7f"
+				                              "TestArena";
+				controlRequest.PlayerName = "Loop\x01"
+				                            "back";
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetConnection> host;
+				if (CreateConnectionPair(client, host)) {
+					host->ConfigureHostHandshake(securePasswordPolicy, 2, 0x12345678U, NetProtocol::c_DefaultPort, 0x9999000011112222ULL);
+					client->SetClientPassword(testPassword);
+					bool established = client->SendHandshakeCapabilities() && client->SendHandshakeRequest(controlRequest);
+					const uint64_t deadline = NetProtocol::GetMonotonicTimeMicroseconds() + 4000000ULL;
+					while (established && !(client->IsEstablished() && host->IsEstablished()) && !client->IsClosed() && !host->IsClosed() && NetProtocol::GetMonotonicTimeMicroseconds() < deadline) {
+						host->Update();
+						client->Update();
+						SleepOneMs();
+					}
+					established = established && client->IsEstablished() && host->IsEstablished();
+					Check(established && client->IsSecureControlActive() && host->IsSecureControlActive() && client->WasPasswordAuthenticated() && host->WasPasswordAuthenticated() && host->GetRemotePlayerName() == "Loopback", "N4 control-character request identity is normalized before encode/store: secure password handshake succeeds (previously AuthFailed)");
+				} else {
+					Check(false, "N4 control-character request identity is normalized before encode/store: secure password handshake succeeds (previously AuthFailed)");
+				}
+			}
+
+			// H3: client rejects fake host (no password) / corrupted host proof.
+			auto runHostProofRejection = [&](bool fakeHostWithoutPassword, bool corruptHostConfirm, const std::string& description) {
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetSocket> rawServer;
+				if (!CreateRawServerPair(client, rawServer)) {
+					Check(false, description);
+					return;
+				}
+				client->SetClientPassword(testPassword);
+				NetProtocol::HandshakeRequest request = MakeRequest();
+				if (!client->SendHandshakeCapabilities() || !client->SendHandshakeRequest(request)) {
+					Check(false, description);
+					return;
+				}
+				NetProtocol::HandshakeSecurityOffer offer;
+				offer.Flags = static_cast<uint16_t>(NetProtocol::c_SecurityOfferFlagEncryptionRequired | NetProtocol::c_SecurityOfferFlagPasswordRequired);
+				offer.AssignedSlot = 2;
+				offer.SessionToken = 0x22334455U;
+				offer.UdpPort = NetProtocol::c_DefaultPort;
+				offer.HostNonce = 0x1111222233334444ULL;
+				for (size_t index = 0; index < offer.Challenge.size(); ++index) {
+					offer.Challenge[index] = static_cast<uint8_t>(index * 3U + 1U);
+				}
+				NetCrypto::SecretKey hostSecret{};
+				NetCrypto::GenerateKeyPair(offer.HostEphemeralPublicKey, hostSecret);
+				std::vector<uint8_t> offerPayload;
+				if (!NetProtocol::EncodeHandshakeSecurityOfferPayload(offer, offerPayload) || !SendEncodedFrame(*rawServer, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeSecurityOffer), offerPayload)) {
+					Check(false, description);
+					return;
+				}
+				std::vector<uint8_t> rawBuffer;
+				uint16_t frameType = 0;
+				std::vector<uint8_t> framePayload;
+				NetProtocol::HandshakeAuth auth;
+				bool gotAuth = false;
+				for (int frameIndex = 0; frameIndex < 6 && !gotAuth; ++frameIndex) {
+					if (!PumpAndReceiveFrame(*client, *rawServer, rawBuffer, frameType, framePayload, 2000)) {
+						break;
+					}
+					if (frameType == static_cast<uint16_t>(NetProtocol::MessageType::HandshakeAuth)) {
+						gotAuth = NetProtocol::DecodeHandshakeAuthPayload(Bytes(framePayload), auth);
+					}
+				}
+				if (!gotAuth) {
+					Check(false, description);
+					return;
+				}
+				NetCrypto::Key sharedKey{};
+				if (!NetCrypto::ComputeKeyExchange(hostSecret, auth.ClientEphemeralPublicKey, sharedKey)) {
+					Check(false, description);
+					return;
+				}
+				NetCrypto::Key materialKey = sharedKey;
+				NetCrypto::Key passwordKey{};
+				if (!fakeHostWithoutPassword) {
+					NetCrypto::DerivePasswordKey(testPassword, offer.Challenge.data(), 16, passwordKey);
+					NetCrypto::Key boundKey{};
+					NetCrypto::MixPasswordKey(passwordKey, sharedKey, boundKey);
+					materialKey = boundKey;
+				}
+				const std::vector<uint8_t> keyContext = BuildSelfTestSecurityContext(MakeRequest(), offer.UdpPort, offer.SessionToken, offer.AssignedSlot, auth.ClientNonce, offer.HostNonce, offer.Challenge, auth.ClientEphemeralPublicKey, offer.HostEphemeralPublicKey);
+				NetCrypto::Key c2h{};
+				NetCrypto::Key h2c{};
+				NetCrypto::Key c2hUdp{};
+				NetCrypto::Key h2cUdp{};
+				if (!NetCrypto::DeriveSessionKeys(materialKey, keyContext.data(), keyContext.size(), c2h, h2c, c2hUdp, h2cUdp)) {
+					Check(false, description);
+					return;
+				}
+				std::vector<uint8_t> hostMessage;
+				static constexpr uint8_t c_HostConfirmDomain[8] = {'C', 'C', 'N', 'P', '9', 'H', 'C', 'F'};
+				hostMessage.insert(hostMessage.end(), c_HostConfirmDomain, c_HostConfirmDomain + sizeof(c_HostConfirmDomain));
+				hostMessage.insert(hostMessage.end(), keyContext.begin(), keyContext.end());
+				NetCrypto::Digest hostConfirm{};
+				NetCrypto::HashKeyed(hostConfirm.data(), hostConfirm.size(), h2c.data(), h2c.size(), hostMessage.data(), hostMessage.size());
+				if (corruptHostConfirm) {
+					hostConfirm[0] ^= 0x01;
+				}
+				NetProtocol::HandshakeSecurityAccept accept;
+				accept.CryptoSuite = NetProtocol::c_SupportedCryptoSuite;
+				accept.HostConfirm = hostConfirm;
+				std::vector<uint8_t> acceptPayload;
+				if (!NetProtocol::EncodeHandshakeSecurityAcceptPayload(accept, acceptPayload) || !SendEncodedFrame(*rawServer, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeSecurityAccept), acceptPayload)) {
+					Check(false, description);
+					return;
+				}
+				const bool rejected = WaitFor(
+				    [&]() {
+					    client->Update();
+					    return client->GetState() == NetConnection::State::Rejected || client->GetState() == NetConnection::State::ProtocolError;
+				    },
+				    2000);
+				Check(rejected && client->HasReject() && client->GetRejectReason() == NetProtocol::HandshakeRejectReason::AuthFailed && !client->IsEstablished() && !client->IsSecureControlActive() && !client->WasPasswordAuthenticated(), description);
+			};
+			runHostProofRejection(true, false, "H3 fake host without the password cannot produce a valid HostConfirm; client rejects AuthFailed");
+			runHostProofRejection(false, true, "H3 corrupted host proof (bit flip) is rejected AuthFailed");
+
+			// M1: post-offer plaintext HandshakeResponse downgrade rejected.
+			{
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetSocket> rawServer;
+				if (CreateRawServerPair(client, rawServer) && client->SendHandshakeCapabilities() && client->SendHandshakeRequest(MakeRequest())) {
+					NetProtocol::HandshakeSecurityOffer offer;
+					offer.Flags = NetProtocol::c_SecurityOfferFlagEncryptionRequired;
+					offer.AssignedSlot = 2;
+					offer.SessionToken = 0x22334455U;
+					offer.UdpPort = NetProtocol::c_DefaultPort;
+					offer.HostNonce = 0x1111222233334444ULL;
+					NetCrypto::SecretKey hostSecret{};
+					NetCrypto::GenerateKeyPair(offer.HostEphemeralPublicKey, hostSecret);
+					std::vector<uint8_t> offerPayload;
+					std::vector<uint8_t> responsePayload;
+					NetProtocol::HandshakeResponse response;
+					response.AssignedSlot = 2;
+					response.SessionToken = 0x22334455U;
+					response.UdpPort = NetProtocol::c_DefaultPort;
+					response.HostNonce = 0x1111222233334444ULL;
+					const bool sent = NetProtocol::EncodeHandshakeSecurityOfferPayload(offer, offerPayload) && SendEncodedFrame(*rawServer, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeSecurityOffer), offerPayload) && NetProtocol::EncodeHandshakeResponsePayload(response, responsePayload) && SendEncodedFrame(*rawServer, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeResponse), responsePayload);
+					const bool rejected = sent && WaitFor(
+					                                  [&]() {
+						                                  client->Update();
+						                                  return client->GetState() == NetConnection::State::Rejected || client->GetState() == NetConnection::State::ProtocolError;
+					                                  },
+					                                  2000);
+					Check(rejected && client->HasReject() && (client->GetRejectReason() == NetProtocol::HandshakeRejectReason::EncryptionRequired || client->GetRejectReason() == NetProtocol::HandshakeRejectReason::ProtocolError) && !client->IsEstablished() && !client->IsSecureControlActive(), "M1 plaintext HandshakeResponse after SecurityOffer is rejected (no downgrade, not Established)");
+				} else {
+					Check(false, "M1 plaintext HandshakeResponse after SecurityOffer is rejected (no downgrade, not Established)");
+				}
+			}
+
+			// H2: secure host does not enter plaintext mod-sync pending on ModMismatch.
+			{
+				NetProtocol::AdmissionPolicy modSyncPolicy = MakePolicy();
+				modSyncPolicy.RequireEncryption = true;
+				modSyncPolicy.AllowModSync = true;
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				if (CreateRawHostPair(rawClient, host, modSyncPolicy, 2, 0x33445566U, NetProtocol::c_DefaultPort, 0xAAAABBBBCCCCDDDDULL)) {
+					NetProtocol::HandshakeCapabilities capabilities;
+					capabilities.Flags = NetProtocol::c_SecuritySupportedCapabilities;
+					capabilities.CryptoSuite = NetProtocol::c_SupportedCryptoSuite;
+					std::vector<uint8_t> capsPayload;
+					NetProtocol::HandshakeRequest mismatchRequest = MakeRequest();
+					mismatchRequest.ModManifestDigest[0] = 1;
+					std::vector<uint8_t> requestPayload;
+					const bool sent = NetProtocol::EncodeHandshakeCapabilitiesPayload(capabilities, capsPayload) && SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeCapabilities), capsPayload) && NetProtocol::EncodeHandshakeRequestPayload(mismatchRequest, requestPayload) && SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeRequest), requestPayload);
+					WaitFor(
+					    [&]() {
+						    host->Update();
+						    return host->IsClosed();
+					    },
+					    1000);
+					uint16_t rejectType = 0;
+					std::vector<uint8_t> rejectPayload;
+					std::vector<uint8_t> rawBuffer;
+					const bool gotReject = RawReceiveFrame(*rawClient, rawBuffer, rejectType, rejectPayload, 500);
+					Check(sent && gotReject && rejectType == static_cast<uint16_t>(NetProtocol::MessageType::HandshakeReject) && host->GetState() == NetConnection::State::Rejected && host->HasReject() && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::ModMismatch && !host->IsModSyncPending(), "H2 secure host with AllowModSync rejects ModMismatch with HandshakeReject only (no manifest/sync data, no pending reservation)");
+				} else {
+					Check(false, "H2 secure host with AllowModSync rejects ModMismatch without holding a plaintext pending mod-sync reservation");
+				}
+			}
+
+			// H2: secure host rejects plaintext mod-sync frames during handshake.
+			{
+				NetProtocol::AdmissionPolicy securePolicy = MakePolicy();
+				securePolicy.RequireEncryption = true;
+				std::unique_ptr<NetSocket> rawClient;
+				std::unique_ptr<NetConnection> host;
+				if (CreateRawHostPair(rawClient, host, securePolicy, 2, 0x33445566U, NetProtocol::c_DefaultPort, 0xAAAABBBBCCCCDDDDULL)) {
+					NetProtocol::ModManifestRequestMessage manifestRequest;
+					manifestRequest.RequestId = 1;
+					std::vector<uint8_t> payload;
+					const bool sent = NetProtocol::EncodeModManifestRequestPayload(manifestRequest, payload) && SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::ModManifestRequest), payload);
+					WaitFor(
+					    [&]() {
+						    host->Update();
+						    return host->IsClosed();
+					    },
+					    1000);
+					Check(sent && host->GetState() == NetConnection::State::ProtocolError && !host->IsModSyncPending(), "H2 secure host rejects plaintext mod-sync frames during handshaking");
+				} else {
+					Check(false, "H2 secure host rejects plaintext mod-sync frames during handshaking");
+				}
+			}
+
+			// H2 client side: client configured with a password rejects plaintext mod-sync frames before security.
+			{
+				std::unique_ptr<NetConnection> client;
+				std::unique_ptr<NetSocket> rawServer;
+				if (CreateRawServerPair(client, rawServer) && client->SendHandshakeCapabilities() && client->SendHandshakeRequest(MakeRequest())) {
+					client->SetClientPassword(testPassword);
+					NetProtocol::ModManifestRequestMessage manifestRequest;
+					manifestRequest.RequestId = 1;
+					std::vector<uint8_t> payload;
+					const bool sent = NetProtocol::EncodeModManifestRequestPayload(manifestRequest, payload) && SendEncodedFrame(*rawServer, static_cast<uint16_t>(NetProtocol::MessageType::ModManifestRequest), payload);
+					const bool rejected = sent && WaitFor(
+					                                  [&]() {
+						                                  client->Update();
+						                                  return client->IsClosed();
+					                                  },
+					                                  2000);
+					Check(rejected && client->GetState() == NetConnection::State::ProtocolError, "H2 client expecting password security rejects plaintext mod-sync frames before the security handshake");
+				} else {
+					Check(false, "H2 client expecting password security rejects plaintext mod-sync frames before the security handshake");
+				}
+			}
+
+			// M2: password/handshake authentication attempts are rate limited per IP / globally.
+			{
+				NetConnection::ResetAuthAttemptRateLimiter();
+				NetProtocol::AdmissionPolicy ratePolicy = MakePolicy();
+				ratePolicy.RequireEncryption = true;
+				bool sawRateLimited = false;
+				const std::vector<uint8_t> malformedAuth = {1, 2, 3};
+				for (int attempt = 0; attempt < 32 && !sawRateLimited; ++attempt) {
+					std::unique_ptr<NetSocket> rawClient;
+					std::unique_ptr<NetConnection> host;
+					if (!CreateRawHostPair(rawClient, host, ratePolicy, 2, 0x44556677U + static_cast<uint32_t>(attempt), NetProtocol::c_DefaultPort, 0xBBBBCCCCDDDDEEEEULL)) {
+						break;
+					}
+					sendCapsAndRequest(*rawClient);
+					SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeAuth), malformedAuth);
+					WaitFor(
+					    [&]() {
+						    host->Update();
+						    return host->IsClosed();
+					    },
+					    500);
+					if (host->GetState() == NetConnection::State::RateLimited) {
+						sawRateLimited = host->HasReject() && host->GetRejectReason() == NetProtocol::HandshakeRejectReason::AuthFailed;
+					}
+				}
+				Check(sawRateLimited, "M2 HandshakeAuth attempts hit the per-IP/global token bucket and are rejected as rate limited");
+				NetConnection::ResetAuthAttemptRateLimiter();
+			}
+
+			// N1: per-IP bucket is evaluated before the global bucket: a single flooding IP must not
+			// spend the shared global tokens, so another IP can still authenticate during the flood.
+			{
+				NetConnection::ResetAuthAttemptRateLimiter();
+				NetProtocol::AdmissionPolicy ratePolicy = MakePolicy();
+				ratePolicy.RequireEncryption = true;
+				const NetAddress addressA = NetAddress::FromIPv4Bytes(127, 0, 0, 1, 40001);
+				const NetAddress addressB = NetAddress::FromIPv4Bytes(127, 0, 0, 2, 40002);
+				const std::vector<uint8_t> malformedAuth = {1, 2, 3};
+				int rateLimitedAttempts = 0;
+				// Flood well past the 64-token global burst: with the old global-first order every
+				// attempt (including per-IP-rejected ones, once per-IP burst is spent) charged the global
+				// bucket, so a fast flood drained it and IP B was rejected as rate limited. With per-IP
+				// evaluated first only the first 16 (burst) attempts charge global, leaving IP B budget.
+				for (int attempt = 0; attempt < 80; ++attempt) {
+					std::unique_ptr<NetSocket> rawClient;
+					std::unique_ptr<NetConnection> host;
+					if (!CreateRawHostPair(rawClient, host, ratePolicy, 2, 0x60000000U + static_cast<uint32_t>(attempt), NetProtocol::c_DefaultPort, 0xCCCCDDDDEEEEFFFFULL, addressA)) {
+						break;
+					}
+					sendCapsAndRequest(*rawClient);
+					SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeAuth), malformedAuth);
+					WaitFor(
+					    [&]() {
+						    host->Update();
+						    return host->IsClosed();
+					    },
+					    500);
+					if (host->GetState() == NetConnection::State::RateLimited) {
+						++rateLimitedAttempts;
+					}
+				}
+				bool otherIpAllowed = false;
+				{
+					std::unique_ptr<NetSocket> rawClient;
+					std::unique_ptr<NetConnection> host;
+					if (CreateRawHostPair(rawClient, host, ratePolicy, 2, 0x0B0B0B0BU, NetProtocol::c_DefaultPort, 0xDDDDEEEEFFFF0000ULL, addressB)) {
+						sendCapsAndRequest(*rawClient);
+						NetCrypto::PublicKey clientPublic{};
+						NetCrypto::SecretKey clientSecret{};
+						if (NetCrypto::GenerateKeyPair(clientPublic, clientSecret)) {
+							NetProtocol::HandshakeAuth auth;
+							auth.Magic = NetProtocol::c_ProtocolMagic;
+							auth.ProtocolVersion = NetProtocol::c_ProtocolVersion;
+							auth.Flags = NetProtocol::c_SecurityAuthFlagKeyExchange;
+							auth.ClientNonce = MakeRequest().ClientNonce;
+							auth.ClientEphemeralPublicKey = clientPublic;
+							auth.AuthProof.fill(0);
+							std::vector<uint8_t> authPayload;
+							if (NetProtocol::EncodeHandshakeAuthPayload(auth, authPayload) && SendEncodedFrame(*rawClient, static_cast<uint16_t>(NetProtocol::MessageType::HandshakeAuth), authPayload)) {
+								for (int poll = 0; poll < 100 && host->GetState() == NetConnection::State::Handshaking; ++poll) {
+									host->Update();
+									SleepOneMs();
+								}
+								otherIpAllowed = host->GetState() == NetConnection::State::Handshaking && !host->HasReject();
+							}
+							NetCrypto::WipeSecret(clientSecret);
+						}
+					}
+				}
+				Check(rateLimitedAttempts >= 20 && otherIpAllowed, "N1 auth rate limit: one IP's flood exhausts only its per-IP bucket; another IP still authenticates and per-IP failures do not drain the global bucket");
+				NetConnection::ResetAuthAttemptRateLimiter();
+			}
+		}
+	}
+
 } // namespace
 
-bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSync) {
+bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSync, bool includeSecurity) {
 	s_AllPassed = true;
 	s_CheckCount = 0;
 	s_CheckFailedCount = 0;
@@ -3306,6 +4753,9 @@ bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSyn
 	}
 	if (includeModSync) {
 		TestPhase8ModSyncFilesystem();
+	}
+	if (includeSecurity) {
+		TestPhase9Security();
 	}
 	if (includeFuzz) {
 		TestPhase7FuzzVectors();

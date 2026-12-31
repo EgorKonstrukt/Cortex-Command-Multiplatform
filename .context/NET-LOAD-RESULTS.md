@@ -92,8 +92,9 @@ and non-empty host `net_metrics` with nonzero UDP tx/rx.
   exit.
 - Lockstep/lobby: 2-peer direct lockstep (120 and 600 ticks), dedicated-host lockstep, drop-client, lobby
   4/4 including clean End, and dedicated+record/replay smokes PASS with identical traces where compared.
-- `-require-encryption`: fails closed with the visible "not supported until Phase 9" error and nonzero
-  exit, alone and combined with host/join flags.
+- `-require-encryption`: Phase 7 evidence recorded the earlier fail-closed "not supported until Phase 9"
+  error; Phase 9 now implements it (requires host mode, AEAD control + UDP MAC, rejects plaintext with
+  typed `EncryptionRequired`; see `.context/NET-PROTOCOL.md` Section 16).
 
 ## Known limits / notes
 

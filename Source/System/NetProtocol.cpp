@@ -408,6 +408,8 @@ namespace RTE {
 					return "Timeout";
 				case HandshakeRejectReason::ShuttingDown:
 					return "ShuttingDown";
+				case HandshakeRejectReason::EncryptionRequired:
+					return "EncryptionRequired";
 				default:
 					return "Unknown";
 			}
@@ -489,12 +491,31 @@ namespace RTE {
 				return true;
 			}
 			switch (type) {
+				case static_cast<uint16_t>(MessageType::EncryptedFrame):
 				case static_cast<uint16_t>(MessageType::HandshakeRequest):
 				case static_cast<uint16_t>(MessageType::HandshakeResponse):
 				case static_cast<uint16_t>(MessageType::HandshakeReject):
+				case static_cast<uint16_t>(MessageType::HandshakeCapabilities):
+				case static_cast<uint16_t>(MessageType::HandshakeSecurityOffer):
+				case static_cast<uint16_t>(MessageType::HandshakeAuth):
+				case static_cast<uint16_t>(MessageType::HandshakeKeyConfirm):
+				case static_cast<uint16_t>(MessageType::HandshakeSecurityAccept):
 				case static_cast<uint16_t>(MessageType::Ping):
 				case static_cast<uint16_t>(MessageType::Pong):
 				case static_cast<uint16_t>(MessageType::Disconnect):
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		bool IsHandshakeSecurityMessageType(uint16_t type) {
+			switch (static_cast<MessageType>(type)) {
+				case MessageType::HandshakeCapabilities:
+				case MessageType::HandshakeSecurityOffer:
+				case MessageType::HandshakeAuth:
+				case MessageType::HandshakeKeyConfirm:
+				case MessageType::HandshakeSecurityAccept:
 					return true;
 				default:
 					return false;
@@ -656,6 +677,116 @@ namespace RTE {
 			return true;
 		}
 
+		bool EncodeHandshakeCapabilitiesPayload(const HandshakeCapabilities& capabilities, std::vector<uint8_t>& outPayload) {
+			if (capabilities.Magic != c_ProtocolMagic || capabilities.ProtocolVersion != c_ProtocolVersion || (capabilities.Flags & static_cast<uint16_t>(~c_SecuritySupportedCapabilities)) != 0 || capabilities.CryptoSuite != c_SupportedCryptoSuite || capabilities.Reserved != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(capabilities.Magic) || !writer.WriteU16(capabilities.ProtocolVersion) || !writer.WriteU16(capabilities.Flags) || !writer.WriteU16(capabilities.CryptoSuite) || !writer.WriteU16(capabilities.Reserved)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeHandshakeCapabilitiesPayload(std::span<const uint8_t> payload, HandshakeCapabilities& outCapabilities) {
+			NetReader reader(payload);
+			HandshakeCapabilities parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU16(parsed.Flags) || (parsed.Flags & static_cast<uint16_t>(~c_SecuritySupportedCapabilities)) != 0 || !reader.ReadU16(parsed.CryptoSuite) || parsed.CryptoSuite != c_SupportedCryptoSuite || !reader.ReadU16(parsed.Reserved) || parsed.Reserved != 0 || !reader.ExpectEnd()) {
+				return false;
+			}
+			outCapabilities = parsed;
+			return true;
+		}
+
+		bool EncodeHandshakeSecurityOfferPayload(const HandshakeSecurityOffer& offer, std::vector<uint8_t>& outPayload) {
+			if (offer.Magic != c_ProtocolMagic || offer.ProtocolVersion != c_ProtocolVersion || (offer.Flags & static_cast<uint16_t>(~(c_SecurityOfferFlagEncryptionRequired | c_SecurityOfferFlagPasswordRequired))) != 0 || offer.CryptoSuite != c_SupportedCryptoSuite || offer.Reserved != 0 || offer.AssignedSlot >= c_MaxPlayers || offer.Reserved2 != 0 || offer.SessionToken == 0 || offer.UdpPort == 0 || offer.Reserved3 != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(offer.Magic) || !writer.WriteU16(offer.ProtocolVersion) || !writer.WriteU16(offer.Flags) || !writer.WriteU16(offer.CryptoSuite) || !writer.WriteU16(offer.Reserved) || !writer.WriteU8(offer.AssignedSlot) || !writer.WriteU8(offer.Reserved2) || !writer.WriteU32(offer.SessionToken) || !writer.WriteU16(offer.UdpPort) || !writer.WriteU16(offer.Reserved3) || !writer.WriteU64(offer.HostNonce) || !writer.WriteBytes(offer.Challenge.data(), offer.Challenge.size()) || !writer.WriteBytes(offer.HostEphemeralPublicKey.data(), offer.HostEphemeralPublicKey.size())) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeHandshakeSecurityOfferPayload(std::span<const uint8_t> payload, HandshakeSecurityOffer& outOffer) {
+			NetReader reader(payload);
+			HandshakeSecurityOffer parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU16(parsed.Flags) || (parsed.Flags & static_cast<uint16_t>(~(c_SecurityOfferFlagEncryptionRequired | c_SecurityOfferFlagPasswordRequired))) != 0 || !reader.ReadU16(parsed.CryptoSuite) || parsed.CryptoSuite != c_SupportedCryptoSuite || !reader.ReadU16(parsed.Reserved) || parsed.Reserved != 0 || !reader.ReadU8(parsed.AssignedSlot) || parsed.AssignedSlot >= c_MaxPlayers || !reader.ReadU8(parsed.Reserved2) || parsed.Reserved2 != 0 || !reader.ReadU32(parsed.SessionToken) || parsed.SessionToken == 0 || !reader.ReadU16(parsed.UdpPort) || parsed.UdpPort == 0 || !reader.ReadU16(parsed.Reserved3) || parsed.Reserved3 != 0 || !reader.ReadU64(parsed.HostNonce) || !reader.ReadBytes(parsed.Challenge.data(), parsed.Challenge.size()) || !reader.ReadBytes(parsed.HostEphemeralPublicKey.data(), parsed.HostEphemeralPublicKey.size()) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outOffer = parsed;
+			return true;
+		}
+
+		bool EncodeHandshakeAuthPayload(const HandshakeAuth& auth, std::vector<uint8_t>& outPayload) {
+			if (auth.Magic != c_ProtocolMagic || auth.ProtocolVersion != c_ProtocolVersion || (auth.Flags & static_cast<uint16_t>(~(c_SecurityAuthFlagPasswordProvided | c_SecurityAuthFlagKeyExchange))) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(auth.Magic) || !writer.WriteU16(auth.ProtocolVersion) || !writer.WriteU16(auth.Flags) || !writer.WriteU64(auth.ClientNonce) || !writer.WriteBytes(auth.ClientEphemeralPublicKey.data(), auth.ClientEphemeralPublicKey.size()) || !writer.WriteBytes(auth.AuthProof.data(), auth.AuthProof.size())) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeHandshakeAuthPayload(std::span<const uint8_t> payload, HandshakeAuth& outAuth) {
+			NetReader reader(payload);
+			HandshakeAuth parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU16(parsed.Flags) || (parsed.Flags & static_cast<uint16_t>(~(c_SecurityAuthFlagPasswordProvided | c_SecurityAuthFlagKeyExchange))) != 0 || !reader.ReadU64(parsed.ClientNonce) || !reader.ReadBytes(parsed.ClientEphemeralPublicKey.data(), parsed.ClientEphemeralPublicKey.size()) || !reader.ReadBytes(parsed.AuthProof.data(), parsed.AuthProof.size()) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outAuth = parsed;
+			return true;
+		}
+
+		bool EncodeHandshakeKeyConfirmPayload(const HandshakeKeyConfirm& confirm, std::vector<uint8_t>& outPayload) {
+			if (confirm.Magic != c_ProtocolMagic || confirm.ProtocolVersion != c_ProtocolVersion || confirm.Reserved != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(confirm.Magic) || !writer.WriteU16(confirm.ProtocolVersion) || !writer.WriteBytes(confirm.ClientConfirm.data(), confirm.ClientConfirm.size()) || !writer.WriteU32(confirm.Reserved)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeHandshakeKeyConfirmPayload(std::span<const uint8_t> payload, HandshakeKeyConfirm& outConfirm) {
+			NetReader reader(payload);
+			HandshakeKeyConfirm parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadBytes(parsed.ClientConfirm.data(), parsed.ClientConfirm.size()) || !reader.ReadU32(parsed.Reserved) || parsed.Reserved != 0 || !reader.ExpectEnd()) {
+				return false;
+			}
+			outConfirm = parsed;
+			return true;
+		}
+
+		bool EncodeHandshakeSecurityAcceptPayload(const HandshakeSecurityAccept& accept, std::vector<uint8_t>& outPayload) {
+			if (accept.Magic != c_ProtocolMagic || accept.ProtocolVersion != c_ProtocolVersion || accept.CryptoSuite != c_SupportedCryptoSuite) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(accept.Magic) || !writer.WriteU16(accept.ProtocolVersion) || !writer.WriteU16(accept.CryptoSuite) || !writer.WriteBytes(accept.HostConfirm.data(), accept.HostConfirm.size())) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeHandshakeSecurityAcceptPayload(std::span<const uint8_t> payload, HandshakeSecurityAccept& outAccept) {
+			NetReader reader(payload);
+			HandshakeSecurityAccept parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU16(parsed.CryptoSuite) || parsed.CryptoSuite != c_SupportedCryptoSuite || !reader.ReadBytes(parsed.HostConfirm.data(), parsed.HostConfirm.size()) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outAccept = parsed;
+			return true;
+		}
+
 		bool EncodePingPayload(const PingMessage& ping, std::vector<uint8_t>& outPayload) {
 			NetWriter writer;
 			if (!writer.WriteU32(ping.Sequence) || !writer.WriteU64(ping.SentTimestampUs)) {
@@ -742,11 +873,30 @@ namespace RTE {
 				outReason = HandshakeRejectReason::Full;
 				return false;
 			}
-			if (policy.PasswordRequired) {
+			// Phase 9: a password-protected host answers HandshakeRequest with the challenge-response offer
+			// when it has a password verifier source. A misconfigured policy with no password fails closed.
+			if (policy.PasswordRequired && policy.Password.empty()) {
 				outReason = HandshakeRejectReason::PasswordRequired;
 				return false;
 			}
 			return true;
+		}
+
+		PendingHandshakeQuota EvaluatePendingHandshakeQuota(std::span<const PendingHandshakePeer> peers, uint32_t candidateAddressNetworkOrder, size_t perIpQuota, size_t globalPendingQuota) {
+			PendingHandshakeQuota result;
+			for (const PendingHandshakePeer& peer: peers) {
+				if (peer.Established) {
+					continue;
+				}
+				++result.PendingTotal;
+				if (peer.AddressNetworkOrder == candidateAddressNetworkOrder) {
+					++result.PendingFromAddress;
+				}
+			}
+			const bool perIpOk = perIpQuota == 0 || result.PendingFromAddress < perIpQuota;
+			const bool globalOk = globalPendingQuota == 0 || result.PendingTotal < globalPendingQuota;
+			result.Allowed = perIpOk && globalOk;
+			return result;
 		}
 
 		bool EncodeUdpPacket(uint16_t type, uint32_t sessionToken, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outPacket) {
@@ -785,7 +935,7 @@ namespace RTE {
 		}
 
 		bool IsKnownUdpMessageType(uint16_t type) {
-			return type == static_cast<uint16_t>(UdpMessageType::InputPacket) || IsDiscoveryUdpMessageType(type);
+			return type == static_cast<uint16_t>(UdpMessageType::InputPacket) || type == static_cast<uint16_t>(UdpMessageType::InputPacketSecure) || IsDiscoveryUdpMessageType(type);
 		}
 
 		uint8_t GetInputBundleFrameCount(const InputBundle& bundle) {
@@ -864,6 +1014,56 @@ namespace RTE {
 				return false;
 			}
 			outBundle = parsed;
+			return true;
+		}
+
+		bool EncodeSecureInputPayload(uint8_t direction, uint8_t slot, uint32_t tick, const uint8_t mac[c_SecureUdpMacBytes], const uint8_t* innerPayload, size_t innerSize, std::vector<uint8_t>& outPayload) {
+			if (direction > c_UdpDirectionHostToClient || slot >= c_MaxPlayers || mac == nullptr || (innerSize > 0 && innerPayload == nullptr)) {
+				return false;
+			}
+			if (innerSize > c_MaxUdpPayloadBytes - c_SecureUdpOverheadBytes) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU8(direction) || !writer.WriteU8(slot) || !writer.WriteU32(tick) || !writer.WriteBytes(mac, c_SecureUdpMacBytes) || !writer.WriteBytes(innerPayload, innerSize)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeSecureInputPayload(std::span<const uint8_t> payload, uint8_t& outDirection, uint8_t& outSlot, uint32_t& outTick, const uint8_t*& outMac, const uint8_t*& outInnerPayload, size_t& outInnerSize) {
+			outDirection = 0;
+			outSlot = 0;
+			outTick = 0;
+			outMac = nullptr;
+			outInnerPayload = nullptr;
+			outInnerSize = 0;
+			if (payload.size() < c_SecureUdpOverheadBytes || payload.size() > c_MaxUdpPayloadBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			uint8_t direction = 0;
+			uint8_t slot = 0;
+			uint32_t tick = 0;
+			if (!reader.ReadU8(direction) || direction > c_UdpDirectionHostToClient || !reader.ReadU8(slot) || slot >= c_MaxPlayers || !reader.ReadU32(tick)) {
+				return false;
+			}
+			uint8_t macCopy[c_SecureUdpMacBytes] = {};
+			if (!reader.ReadBytes(macCopy, sizeof(macCopy))) {
+				return false;
+			}
+			const size_t remaining = reader.Remaining();
+			if (remaining == 0 || remaining > c_MaxUdpPayloadBytes - c_SecureUdpOverheadBytes) {
+				return false;
+			}
+			// Store the MAC in a stable location owned by the caller-provided span (payload pointer offset).
+			outDirection = direction;
+			outSlot = slot;
+			outTick = tick;
+			outMac = payload.data() + c_SecureUdpMacOffset;
+			outInnerPayload = payload.data() + c_SecureUdpOverheadBytes;
+			outInnerSize = remaining;
 			return true;
 		}
 

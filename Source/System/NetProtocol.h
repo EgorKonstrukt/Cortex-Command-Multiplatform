@@ -19,7 +19,7 @@ namespace RTE {
 	namespace NetProtocol {
 
 		inline constexpr uint32_t c_ProtocolMagic = 0x504E4343U; //!< ASCII "CCNP" bytes 43 43 4E 50 in little-endian order.
-		inline constexpr uint16_t c_ProtocolVersion = 1; //!< Protocol version.
+		inline constexpr uint16_t c_ProtocolVersion = 2; //!< Protocol version (2: Phase 9 security handshake; same-build required).
 		inline constexpr uint16_t c_DefaultPort = 47600; //!< Default shared numeric TCP/UDP port.
 
 		inline constexpr size_t c_FrameHeaderBytes = 6; //!< [u32 payloadLength][u16 type].
@@ -40,6 +40,31 @@ namespace RTE {
 		inline constexpr size_t c_UdpHeaderBytes = 12;
 		inline constexpr size_t c_MaxUdpPayloadBytes = 1200;
 		inline constexpr size_t c_MaxUdpPacketBytes = c_UdpHeaderBytes + c_MaxUdpPayloadBytes;
+
+		// Phase 9 tournament transport security constants (see NET-PROTOCOL.md Section 16).
+		inline constexpr uint16_t c_SupportedCryptoSuite = 1; //!< Suite 1: X25519 + BLAKE2b + XChaCha20-Poly1305 + Argon2id.
+		inline constexpr size_t c_SecureControlSequenceBytes = 8; //!< Outer encrypted frame sequence prefix.
+		inline constexpr size_t c_SecureControlTagBytes = 16; //!< Poly1305 AEAD tag.
+		inline constexpr size_t c_SecureControlInnerTypeBytes = 2; //!< Encrypted inner u16 message type.
+		inline constexpr size_t c_SecureControlOverheadBytes = c_SecureControlSequenceBytes + c_SecureControlInnerTypeBytes + c_SecureControlTagBytes; //!< 26 bytes.
+		inline constexpr size_t c_SecureUdpMacBytes = 32; //!< Keyed BLAKE2b-256 UDP token MAC.
+		inline constexpr size_t c_SecureUdpDirectionOffset = 0; //!< Secure UDP payload byte offsets tied to the layout below.
+		inline constexpr size_t c_SecureUdpSlotOffset = 1;
+		inline constexpr size_t c_SecureUdpTickOffset = 2;
+		inline constexpr size_t c_SecureUdpMacOffset = 6; //!< 1 direction + 1 slot + 4 tick bytes precede the MAC.
+		static_assert(c_SecureUdpMacOffset == c_SecureUdpDirectionOffset + 1 + 1 + 4, "Secure UDP MAC offset must match the payload layout");
+		inline constexpr size_t c_SecureUdpOverheadBytes = 1 + 1 + 4 + c_SecureUdpMacBytes; //!< [u8 direction][u8 slot][u32 tick][32 mac].
+		inline constexpr uint32_t c_UdpTickReplayWindowTicks = 64; //!< Anti-replay tick window bitmap size.
+		inline constexpr uint16_t c_SecurityCapabilityAeadControl = 0x0001;
+		inline constexpr uint16_t c_SecurityCapabilityPasswordChallenge = 0x0002;
+		inline constexpr uint16_t c_SecurityCapabilityUdpMac = 0x0004;
+		inline constexpr uint16_t c_SecuritySupportedCapabilities = c_SecurityCapabilityAeadControl | c_SecurityCapabilityPasswordChallenge | c_SecurityCapabilityUdpMac;
+		inline constexpr uint16_t c_SecurityOfferFlagEncryptionRequired = 0x0001;
+		inline constexpr uint16_t c_SecurityOfferFlagPasswordRequired = 0x0002;
+		inline constexpr uint16_t c_SecurityAuthFlagPasswordProvided = 0x0001;
+		inline constexpr uint16_t c_SecurityAuthFlagKeyExchange = 0x0002;
+		inline constexpr uint8_t c_UdpDirectionClientToHost = 0;
+		inline constexpr uint8_t c_UdpDirectionHostToClient = 1;
 
 		inline constexpr size_t c_InputBundleHeaderBytes = 8; //!< [u32 tick][u16 slotMask][u8 frameCount][u8 reserved].
 		inline constexpr size_t c_MaxInputBundleFrames = c_MaxPlayers; //!< At most one 48-byte frame per player slot.
@@ -84,6 +109,20 @@ namespace RTE {
 		inline constexpr uint64_t c_InputLogMaxFileBytes = 64ULL * 1024ULL * 1024ULL;
 		inline constexpr size_t c_MaxInputLogRecordBytes = 2048;
 		inline constexpr uint32_t c_MaxInputLogRecords = 2000000; //!< Hard cap on records per input log (record and replay sides).
+
+		// Phase 9 host admission / authentication abuse limits (per-IP + global token buckets, pending caps).
+		inline constexpr uint32_t c_AuthAttemptRateBurst = 16; //!< Per-IP HandshakeAuth attempt bucket burst.
+		inline constexpr uint32_t c_AuthAttemptRatePerSecond = 4; //!< Per-IP HandshakeAuth attempt refill.
+		inline constexpr uint32_t c_GlobalAuthAttemptRateBurst = 64; //!< Global HandshakeAuth attempt bucket burst.
+		inline constexpr uint32_t c_GlobalAuthAttemptRatePerSecond = 16; //!< Global HandshakeAuth attempt refill.
+		inline constexpr size_t c_MaxPendingSecureHandshakes = 16; //!< Concurrent unauthenticated secure handshakes cap.
+		// N2 per-source-IP pending (unestablished) handshake cap. Pending handshakes are short-lived (the
+		// plaintext handshake completes in one host poll; a secure handshake in a few round trips), so a
+		// single IP may hold 8 concurrent pending handshakes: enough for the 8-peer loopback load smoke
+		// (all loopback clients share 127.0.0.1) while reserving half of the 16 global pending secure
+		// budget and 12 of the 20 tracked host peer slots for other addresses.
+		inline constexpr size_t c_MaxPendingHandshakesPerIp = 8;
+		inline constexpr size_t c_MaxPendingModSyncReservations = 4; //!< Concurrent pending mod-sync reservation cap (plaintext hosts only).
 
 		inline constexpr uint32_t c_DefaultRateLimitBurst = 128;
 		inline constexpr uint32_t c_DefaultRateLimitPerSecond = 240;
@@ -139,9 +178,15 @@ namespace RTE {
 		/// Control-lane message type IDs (u16 LE). See .context/NET-PROTOCOL.md Section 3.
 		enum class MessageType : uint16_t {
 			Invalid = 0x0000,
+			EncryptedFrame = 0x0001, //!< Phase 9 outer AEAD-encrypted control frame (not a plaintext application message).
 			HandshakeRequest = 0x0101,
 			HandshakeResponse = 0x0102,
 			HandshakeReject = 0x0103,
+			HandshakeCapabilities = 0x0104,
+			HandshakeSecurityOffer = 0x0105,
+			HandshakeAuth = 0x0106,
+			HandshakeKeyConfirm = 0x0107,
+			HandshakeSecurityAccept = 0x0108,
 			Ping = 0x0201,
 			Pong = 0x0202,
 			Disconnect = 0x0203,
@@ -183,7 +228,8 @@ namespace RTE {
 			Invalid = 0x0000,
 			InputPacket = 0x0001,
 			DiscoveryQuery = 0x0002,
-			DiscoveryResponse = 0x0003
+			DiscoveryResponse = 0x0003,
+			InputPacketSecure = 0x0004 //!< Phase 9 token-bound MAC + anti-replay UDP input packet.
 		};
 
 		/// Typed lobby error reasons carried by LobbyError (0x0303).
@@ -221,7 +267,8 @@ namespace RTE {
 			ProtocolError = 8,
 			Timeout = 9,
 			ShuttingDown = 10,
-			Count = 11
+			EncryptionRequired = 11,
+			Count = 12
 		};
 
 		/// Lobby/session state machine states. See NET-PROTOCOL.md Section 6.2.
@@ -263,6 +310,60 @@ namespace RTE {
 			uint16_t ProtocolVersion = c_ProtocolVersion;
 			HandshakeRejectReason Reason = HandshakeRejectReason::ProtocolError;
 			std::string Detail;
+		};
+
+		/// Phase 9 client -> host capability advertisement sent before HandshakeRequest (0x0104).
+		struct HandshakeCapabilities {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint16_t Flags = 0; //!< c_SecurityCapability* bits.
+			uint16_t CryptoSuite = c_SupportedCryptoSuite;
+			uint16_t Reserved = 0;
+		};
+
+		/// Phase 9 host -> client security offer/challenge (0x0105), sent instead of HandshakeResponse when
+		/// the host requires encryption or password authentication. Contains the host ephemeral X25519 public
+		/// key and the per-connection challenge; the password itself is never sent on the wire.
+		struct HandshakeSecurityOffer {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint16_t Flags = 0; //!< c_SecurityOfferFlag* bits.
+			uint16_t CryptoSuite = c_SupportedCryptoSuite;
+			uint16_t Reserved = 0;
+			uint8_t AssignedSlot = 0;
+			uint8_t Reserved2 = 0;
+			uint32_t SessionToken = 0;
+			uint16_t UdpPort = c_DefaultPort;
+			uint16_t Reserved3 = 0;
+			uint64_t HostNonce = 0;
+			std::array<uint8_t, 32> Challenge{};
+			std::array<uint8_t, 32> HostEphemeralPublicKey{};
+		};
+
+		/// Phase 9 client -> host authentication/key-exchange response (0x0106).
+		struct HandshakeAuth {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint16_t Flags = 0; //!< c_SecurityAuthFlag* bits.
+			uint64_t ClientNonce = 0;
+			std::array<uint8_t, 32> ClientEphemeralPublicKey{};
+			std::array<uint8_t, 32> AuthProof{}; //!< Zero when no password was provided.
+		};
+
+		/// Phase 9 client -> host key confirmation tag (0x0107).
+		struct HandshakeKeyConfirm {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			std::array<uint8_t, 32> ClientConfirm{};
+			uint32_t Reserved = 0;
+		};
+
+		/// Phase 9 host -> client key confirmation/accept (0x0108).
+		struct HandshakeSecurityAccept {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint16_t CryptoSuite = c_SupportedCryptoSuite;
+			std::array<uint8_t, 32> HostConfirm{};
 		};
 
 		struct PingMessage {
@@ -782,6 +883,8 @@ namespace RTE {
 			uint8_t CurrentPlayerCount = 0;
 			uint8_t MaxPlayers = c_MaxPlayers;
 			bool PasswordRequired = false;
+			bool RequireEncryption = false; //!< Phase 9: require AEAD control + UDP MAC; reject plaintext clients with EncryptionRequired.
+			std::string Password; //!< Phase 9 host password (in memory only; never logged/persisted; zeroized by NetConnection reset).
 			bool DeferActivitySelection = false; //!< Phase 6 lobby mode: activity/scenario chosen in lobby, not at handshake.
 			bool AllowModSync = false; //!< Phase 8: keep ModMismatch handshakes pending so the host can offer verified mod sync.
 			std::optional<HandshakeRejectReason> ForcedReject;
@@ -888,6 +991,17 @@ namespace RTE {
 		bool DecodeHandshakeResponsePayload(std::span<const uint8_t> payload, HandshakeResponse& outResponse);
 		bool EncodeHandshakeRejectPayload(const HandshakeReject& reject, std::vector<uint8_t>& outPayload);
 		bool DecodeHandshakeRejectPayload(std::span<const uint8_t> payload, HandshakeReject& outReject);
+		bool EncodeHandshakeCapabilitiesPayload(const HandshakeCapabilities& capabilities, std::vector<uint8_t>& outPayload);
+		bool DecodeHandshakeCapabilitiesPayload(std::span<const uint8_t> payload, HandshakeCapabilities& outCapabilities);
+		bool EncodeHandshakeSecurityOfferPayload(const HandshakeSecurityOffer& offer, std::vector<uint8_t>& outPayload);
+		bool DecodeHandshakeSecurityOfferPayload(std::span<const uint8_t> payload, HandshakeSecurityOffer& outOffer);
+		bool EncodeHandshakeAuthPayload(const HandshakeAuth& auth, std::vector<uint8_t>& outPayload);
+		bool DecodeHandshakeAuthPayload(std::span<const uint8_t> payload, HandshakeAuth& outAuth);
+		bool EncodeHandshakeKeyConfirmPayload(const HandshakeKeyConfirm& confirm, std::vector<uint8_t>& outPayload);
+		bool DecodeHandshakeKeyConfirmPayload(std::span<const uint8_t> payload, HandshakeKeyConfirm& outConfirm);
+		bool EncodeHandshakeSecurityAcceptPayload(const HandshakeSecurityAccept& accept, std::vector<uint8_t>& outPayload);
+		bool DecodeHandshakeSecurityAcceptPayload(std::span<const uint8_t> payload, HandshakeSecurityAccept& outAccept);
+		bool IsHandshakeSecurityMessageType(uint16_t type);
 		bool EncodePingPayload(const PingMessage& ping, std::vector<uint8_t>& outPayload);
 		bool DecodePingPayload(std::span<const uint8_t> payload, PingMessage& outPing);
 		bool EncodePongPayload(const PongMessage& pong, std::vector<uint8_t>& outPayload);
@@ -898,6 +1012,25 @@ namespace RTE {
 		/// Admission validation; returns true on accept, false with a typed reason on reject.
 		bool ValidateHandshakeRequest(const HandshakeRequest& request, const AdmissionPolicy& policy, HandshakeRejectReason& outReason);
 
+		/// Host-side bounded peer view used by the pending-handshake quota (N2).
+		struct PendingHandshakePeer {
+			uint32_t AddressNetworkOrder = 0; //!< Peer IPv4 in network byte order.
+			bool Established = false; //!< True once the handshake completed (no longer pending).
+		};
+
+		/// Result of EvaluatePendingHandshakeQuota.
+		struct PendingHandshakeQuota {
+			size_t PendingFromAddress = 0; //!< Non-established peers from the candidate address.
+			size_t PendingTotal = 0; //!< Non-established peers across all addresses.
+			bool Allowed = false; //!< True when accepting one more pending handshake stays within both quotas.
+		};
+
+		/// Pure quota evaluation for accepting one more host peer (N2): rejects when the candidate IP
+		/// already holds perIpQuota pending (unestablished) peers or the host reaches globalPendingQuota
+		/// pending peers. A zero quota disables that limit. Established peers never count as pending, so
+		/// already-admitted loopback players do not consume the pending per-IP quota.
+		PendingHandshakeQuota EvaluatePendingHandshakeQuota(std::span<const PendingHandshakePeer> peers, uint32_t candidateAddressNetworkOrder, size_t perIpQuota, size_t globalPendingQuota = 0);
+
 		/// UDP packet encoding/decoding. Payload max 1200 bytes; total packet max 1212 bytes.
 		bool EncodeUdpPacket(uint16_t type, uint32_t sessionToken, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outPacket);
 		bool DecodeUdpPacket(std::span<const uint8_t> packet, UdpHeader& outHeader, const uint8_t*& outPayload, size_t& outPayloadSize);
@@ -906,6 +1039,10 @@ namespace RTE {
 		/// UDP input bundle encode/decode. Layout: [u32 tick][u16 slotMask][u8 frameCount][u8 reserved][48*N frames].
 		bool EncodeInputBundlePayload(const InputBundle& bundle, std::vector<uint8_t>& outPayload);
 		bool DecodeInputBundlePayload(std::span<const uint8_t> payload, InputBundle& outBundle);
+
+		/// Phase 9 secure UDP input payload layout: [u8 direction][u8 slot][u32 tick][32 mac][inner bundle payload].
+		bool EncodeSecureInputPayload(uint8_t direction, uint8_t slot, uint32_t tick, const uint8_t mac[c_SecureUdpMacBytes], const uint8_t* innerPayload, size_t innerSize, std::vector<uint8_t>& outPayload);
+		bool DecodeSecureInputPayload(std::span<const uint8_t> payload, uint8_t& outDirection, uint8_t& outSlot, uint32_t& outTick, const uint8_t*& outMac, const uint8_t*& outInnerPayload, size_t& outInnerSize);
 
 		/// Pure bundle validation helpers (no transport dependencies).
 		uint8_t GetInputBundleFrameCount(const InputBundle& bundle);

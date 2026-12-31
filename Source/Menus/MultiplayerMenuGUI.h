@@ -66,6 +66,8 @@ namespace RTE {
 		GUILabel* m_BrowserStatusLabel = nullptr;
 		GUIListBox* m_LobbyListBox = nullptr;
 		GUITextBox* m_AddressTextBox = nullptr;
+		GUILabel* m_BrowserPasswordLabel = nullptr;
+		GUITextBox* m_BrowserPasswordTextBox = nullptr; //!< Phase 9 join password (masked, memory-only).
 		GUIButton* m_ButtonJoin = nullptr;
 		GUIButton* m_ButtonRefresh = nullptr;
 		GUIButton* m_ButtonAddFavorite = nullptr;
@@ -82,7 +84,12 @@ namespace RTE {
 		GUITextBox* m_HostNameTextBox = nullptr;
 		GUILabel* m_HostPortLabel = nullptr;
 		GUITextBox* m_HostPortTextBox = nullptr;
-		GUILabel* m_PasswordLabel = nullptr; //!< Phase 6 note label: password protection arrives in Phase 9 (no password input).
+		GUILabel* m_PasswordLabel = nullptr;
+		GUITextBox* m_HostPasswordTextBox = nullptr; //!< Phase 9 host password (masked, memory-only).
+		GUILabel* m_RequireEncryptionLabel = nullptr;
+		GUIButton* m_ButtonRequireEncryption = nullptr;
+		GUILabel* m_EnableUPnPLabel = nullptr;
+		GUIButton* m_ButtonEnableUPnP = nullptr;
 		GUILabel* m_MaxPlayersLabel = nullptr;
 		GUITextBox* m_MaxPlayersTextBox = nullptr;
 		GUILabel* m_AllowModSyncLabel = nullptr;
@@ -149,6 +156,7 @@ namespace RTE {
 		bool m_ModSyncControlsVisible = false;
 		bool m_WasOfferPending = false;
 		bool m_HostAllowModSync = false;
+		bool m_HostRequireEncryption = false; //!< Phase 9 host setup toggle (memory-only; default off = labeled unencrypted).
 		uint32_t m_LastModSyncSession = 0;
 		std::string m_ModSyncSignature;
 
@@ -170,6 +178,7 @@ namespace RTE {
 		void SubmitChat();
 		void StartHostFromSetup();
 		void StartJoinFromAddress(const std::string& address);
+		void ClearSecretTextBoxes();
 		void SelectHostEntry(int extraIndex);
 		void HandleEvent(GUIEvent& guiEvent);
 		const LobbySlotInfo* GetSelectedSlotInfo() const;

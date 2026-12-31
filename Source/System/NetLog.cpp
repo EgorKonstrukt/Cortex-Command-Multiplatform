@@ -17,6 +17,12 @@ namespace RTE {
 			for (char character: key) {
 				lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
 			}
+			// Non-secret status labels that would otherwise match a sensitive substring: `host_auth` is a
+			// fixed enum label (none|password|unauthenticated), never a credential. Every other key that
+			// contains `auth` (e.g. `auth`, `auth_proof`, `authorization`) stays redacted.
+			if (lower == "host_auth") {
+				return false;
+			}
 			return lower.find("password") != std::string::npos || lower.find("secret") != std::string::npos || lower.find("token") != std::string::npos || lower.find("key") != std::string::npos || lower.find("chat") != std::string::npos || lower.find("auth") != std::string::npos;
 		}
 

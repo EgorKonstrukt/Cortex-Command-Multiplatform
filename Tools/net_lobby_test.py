@@ -7,8 +7,11 @@ settings (CCCP_SETTINGSPATH). Covers:
   - happy path host + client: host-authoritative roster controls, color collision lowest-free
     resolution, client update request, chat validation/UTF-8/240-byte/rate limit, start handoff
     (StartConfig/StartReady/StartAck) and a few lockstep ticks on both peers
-  - password-required typed reject (challenge-response deferred to Phase 9)
-  - full lobby typed reject
+  - password-required typed reject (Phase 9 challenge-response/capability security handshake)
+  - full lobby typed reject (holder is admitted before the late client is launched and keeps the only
+    remote slot until the host closes after rejecting the late client; host holds the connection 3 s
+    so the typed Full reject is flushed/read without a close race; the holder's own guard is 150 s so a
+    slow late-client cold start can never free the slot before the reject)
   - connect timeout typed failure
 
 The test is loopback-only, non-destructive, bounded and uses only the Python standard library.
@@ -21,6 +24,7 @@ import argparse
 import concurrent.futures
 import os
 import random
+import secrets
 import socket
 import struct
 import subprocess
@@ -30,7 +34,7 @@ import time
 from pathlib import Path
 
 PROTOCOL_MAGIC = 0x504E4343
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 UDP_DISCOVERY_QUERY = 0x0002
 UDP_DISCOVERY_RESPONSE = 0x0003
 
@@ -225,6 +229,20 @@ class ProcessHandle:
         except OSError:
             return ""
 
+    def wait_for_output(self, marker, timeout=None):
+        """Waits until marker appears in the process log (without waiting for process exit)."""
+        if timeout is None:
+            timeout = PROCESS_TIMEOUT
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if marker in self.output():
+                return
+            if self.process.poll() is not None:
+                raise AssertionError(f"{self.label} exited before emitting {marker!r} (exit {self.process.returncode}):\n{self.output()[-2500:]}")
+            time.sleep(0.05)
+        self.stop()
+        raise AssertionError(f"{self.label} timed out waiting for {marker!r} after {timeout}s:\n{self.output()[-2500:]}")
+
 
 def launch(exe, args, env, temp_dir, label):
     log_path = temp_dir / f"{label}.log"
@@ -293,7 +311,12 @@ def run_scenario_discovery_and_full(exe, env, temp_dir, port):
         "full_holder",
     )
     try:
-        time.sleep(0.6)
+        # Wait until the holder is actually admitted to the only remote slot before launching the late
+        # client; launching both concurrently allowed either process to win the slot, and the host exits
+        # after rejecting one, which could close the other before its handshake completed (P3 flake).
+        # The holder now holds the slot until the host closes (150 s guard in the game's client-hold role,
+        # well above the 17-24 s late-client cold data load), so full_late is deterministic (P2).
+        holder.wait_for_output("LOBBY_TEST_READY client-hold joined", timeout=PROCESS_TIMEOUT)
         rejected = launch(
             exe,
             ["-headless", "-seed", "0", "-net-lobby-test", "client-expect-full", "-net-join", f"127.0.0.1:{port}", "-net-port", str(port), "-net-name", "Late"],
@@ -317,7 +340,8 @@ def run_scenario_discovery_and_full(exe, env, temp_dir, port):
 
 def run_scenario_password(exe, env, temp_dir, port):
     host_env = dict(env)
-    host_env["CCCP_LOBBY_TEST_PASSWORD"] = "LobbyTestSecret"
+    test_password = secrets.token_hex(16)  # Per-run test-only value; never a fixed literal.
+    host_env["CCCP_LOBBY_TEST_PASSWORD"] = test_password
     host = launch(
         exe,
         ["-headless", "-seed", "0", "-net-lobby-test", "host-password", "-net-port", str(port), "-net-name", "LockedHost"],
@@ -336,14 +360,14 @@ def run_scenario_password(exe, env, temp_dir, port):
     try:
         client_output = assert_pass(client)
         host_output = assert_pass(host)
-        secret = host_env["CCCP_LOBBY_TEST_PASSWORD"]
+        secret = test_password
         for label, output in (("password_client", client_output), ("password_host", host_output)):
             if secret in output or "CCCP_LOBBY_TEST_PASSWORD" in output:
                 raise AssertionError(f"{label} log leaked the lobby test password value or env name")
     finally:
         client.stop()
         host.stop()
-    print("PASS password-required typed reject (challenge-response deferred to Phase 9)")
+    print("PASS password-required typed reject (Phase 9 challenge-response security handshake)")
 
 
 def run_scenario_timeout(exe, env, temp_dir):

@@ -14,9 +14,11 @@ SHA256SUMS.txt for the produced artifacts.
   Optional CCCP_VERSION_NAME and CCCP_VERSION_CODE environment variables override
   the Android version.
 - Linux/macOS: configures and compiles the Meson build in build-linux/build-macos.
-- -RunTests runs the headless network self-test (-headless -netselftest), a short loopback
-  lockstep smoke (Tools/net_lockstep_test.py), and the baseline determinism check
-  (Tools/determinism_test.py) against the built Windows executable.
+- -RunTests runs the headless network self-test (-headless -netselftest --fuzz --manifest
+  --modsync --security), a short loopback lockstep smoke (Tools/net_lockstep_test.py), a
+  secure (password + encryption) loopback lockstep smoke (Tools/net_lockstep_test.py --secure),
+  the lobby/mod-sync smokes and the baseline determinism check (Tools/determinism_test.py)
+  against the built Windows executable.
 
 .EXAMPLE
 pwsh scripts/build.ps1 -Target All -Configuration Final -Task assembleRelease
@@ -315,8 +317,8 @@ function Invoke-NetSelfTest {
     $stdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stdout.txt")
     $stderrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stderr.txt")
     try {
-        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz', '--manifest', '--modsync') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-        if (-not $process.WaitForExit(300000)) {
+        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz', '--manifest', '--modsync', '--security') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if (-not $process.WaitForExit(600000)) {
             try {
                 $process.Kill($true)
             } catch {
@@ -325,7 +327,7 @@ function Invoke-NetSelfTest {
                 } catch {
                 }
             }
-            throw "Network self-test timed out after 300 seconds."
+            throw "Network self-test timed out after 600 seconds."
         }
         if (Test-Path -LiteralPath $stdoutPath) {
             Get-Content -LiteralPath $stdoutPath | Write-Host
@@ -412,6 +414,17 @@ function Invoke-BaselineTests {
         & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '120'
         if ($LASTEXITCODE -ne 0) {
             throw "Network lockstep smoke test failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        Pop-Location
+    }
+
+    Write-Host "=== Running secure loopback lockstep smoke (password + encryption) ==="
+    Push-Location $repoRoot
+    try {
+        & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '120' '--secure'
+        if ($LASTEXITCODE -ne 0) {
+            throw "Secure network lockstep smoke test failed with exit code $LASTEXITCODE."
         }
     } finally {
         Pop-Location

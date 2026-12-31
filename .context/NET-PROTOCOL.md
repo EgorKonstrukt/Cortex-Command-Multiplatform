@@ -16,7 +16,11 @@
 
 ## 1. Scope and transport lanes
 
-- Protocol version: **1** (`NetProtocol::c_ProtocolVersion`).
+- Protocol version: **2** (`NetProtocol::c_ProtocolVersion`). Version 2 adds the Phase 9 security
+  handshake and the always-sent client `HandshakeCapabilities`; same-build peers are required. A v1
+  client connecting to a v2 host is rejected with `VersionMismatch`; a v1 host receiving the v2
+  client's leading `HandshakeCapabilities` (0x0104, unknown to v1) fails fast as an unknown message
+  type (`ProtocolError`) instead of silently downgrading. Either way no incompatible session starts.
 - Protocol magic: ASCII `CCNP` = bytes `0x43 0x43 0x4E 0x50`; little-endian `u32` value `0x504E4343`
   (`NetProtocol::c_ProtocolMagic`).
 - Default transport port: **47600** (shared numeric port for TCP and UDP; TCP listen + UDP bind are
@@ -68,8 +72,8 @@ are never reused.
 
 | Range | Purpose | Status |
 |---|---|---|
-| `0x0000-0x00FF` | Reserved / invalid | Rejected |
-| `0x0100-0x01FF` | Handshake and admission | Implemented (`0x0101-0x0103`) |
+| `0x0000-0x00FF` | Reserved / invalid | `0x0001` = `EncryptedFrame` (Phase 9 outer AEAD frame); all others rejected |
+| `0x0100-0x01FF` | Handshake and admission | Implemented (`0x0101-0x0108`; `0x0104-0x0108` Phase 9 security handshake) |
 | `0x0200-0x02FF` | Control / heartbeat | Implemented (`0x0201-0x0203`) |
 | `0x0300-0x03FF` | Lobby / session | Implemented Phase 6 (`0x0301-0x0303`); `0x0300` remains rejected |
 | `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`) and Phase 7 (`0x0410-0x0414`); `0x0400`, `0x0408-0x040F`, others remain rejected |
@@ -85,6 +89,12 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x0101` | `HandshakeRequest` | Client admission request (Section 4.1) |
 | `0x0102` | `HandshakeResponse` | Host admission accept (Section 4.2) |
 | `0x0103` | `HandshakeReject` | Typed fail-fast reject (Section 4.3) |
+| `0x0104` | `HandshakeCapabilities` | Client security capabilities + crypto suite (Section 16.2) |
+| `0x0105` | `HandshakeSecurityOffer` | Host challenge + ephemeral X25519 public key (Section 16.2) |
+| `0x0106` | `HandshakeAuth` | Client auth proof + ephemeral X25519 public key (Section 16.2) |
+| `0x0107` | `HandshakeKeyConfirm` | Client key-confirmation tag (Section 16.2) |
+| `0x0108` | `HandshakeSecurityAccept` | Host key-confirmation tag + session accept (Section 16.2) |
+| `0x0001` | `EncryptedFrame` | Outer AEAD-encrypted control frame (Section 16.3) |
 | `0x0201` | `Ping` | `[u32 sequence][u64 sentTimestampUs]` (12 bytes) |
 | `0x0202` | `Pong` | `[u32 sequence][u64 echoedTimestampUs]` (12 bytes) |
 | `0x0203` | `Disconnect` | `[u8 reason][str16 detail]` |
@@ -121,9 +131,11 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x050E` | `ModSyncProgress` | Host -> client bounded progress counters (Section 14.4) |
 
 Phase 8 mod-sync frames (`0x0501-0x050E`) are also accepted on a pending `Handshaking` connection
-when the host admitted the connection for opt-in sync negotiation after a `ModMismatch` handshake
-(AdmissionPolicy.AllowModSync). A `ModMismatch` with sync disabled still fails fast with the typed
-`HandshakeReject(ModMismatch)` whose detail includes `hostDigest=<64 hex>`.
+when a **plaintext** host admitted the connection for opt-in sync negotiation after a `ModMismatch`
+handshake (AdmissionPolicy.AllowModSync with no security configured). Phase 9 secure hosts never enter
+pending mod sync and reject mod-sync frames in `Handshaking` (fail-closed H2; see Section 16.2).
+A `ModMismatch` with sync disabled fails fast with the typed `HandshakeReject(ModMismatch)`; the
+reject detail does not include the host manifest digest (no pre-auth admission oracle).
 Phase 5 match-control frames (`0x0401-0x0407`) and Phase 6 lobby/chat frames (`0x0301-0x0303`,
 `0x0701-0x0702`) are only accepted after the connection is `Established`;
 an early control frame is a `ProtocolError`. `NetConnection` validates framing/message IDs and queues
@@ -197,7 +209,7 @@ version are checked by admission validation (Section 5) so mismatches produce ty
 ```
 offset  size  field
 0       4     magic              u32   (0x504E4343)
-4       2     protocolVersion    u16   (1)
+4       2     protocolVersion    u16   (2)
 6       1     assignedSlot       u8    (0..15)
 7       1     flags              u8    (0 reserved)
 8       4     sessionToken       u32   (non-zero)
@@ -220,7 +232,7 @@ offset  size  field
 7       ...   detail             str16 (<= 128, UTF-8, control-stripped)
 ```
 
-Typed reject reasons (`NetProtocol::HandshakeRejectReason`, 0..10):
+Typed reject reasons (`NetProtocol::HandshakeRejectReason`, 0..11):
 
 | Value | Name | Meaning |
 |---|---|---|
@@ -235,6 +247,7 @@ Typed reject reasons (`NetProtocol::HandshakeRejectReason`, 0..10):
 | 8 | `ProtocolError` | Malformed/duplicate/oversize/unknown/rate-limited protocol data |
 | 9 | `Timeout` | Handshake/admission timeout |
 | 10 | `ShuttingDown` | Host is shutting down |
+| 11 | `EncryptionRequired` | Host requires AEAD control + UDP MAC; plaintext/incapable client rejected |
 
 Unknown reason values are rejected on decode.
 
@@ -341,7 +354,7 @@ Only forward transitions in this chain are valid; invalid transitions are reject
 ```
 offset  size  field
 0       4     magic          u32 (0x504E4343)
-4       2     protocolVersion u16 (1)
+4       2     protocolVersion u16 (2)
 6       2     type           u16 (0x0001 = InputPacket)
 8       4     sessionToken   u32 (from HandshakeResponse)
 12      ...   payload        bytes (<= 1200; total packet <= 1212)
@@ -386,7 +399,7 @@ No floats are used anywhere in the lockstep path.
 ```
 offset  size  field
 0       4     magic              u32 (0x504E4343)
-4       2     protocolVersion    u16 (1)
+4       2     protocolVersion    u16 (2)
 6       1     delayTicks         u8  (2..12; fixed D policy Section 8.8)
 7       1     totalSlots         u8  (2..16)
 8       4     seed               u32 (must equal SimConfig.SeedOffset)
@@ -711,7 +724,7 @@ and seed in `StartConfig`.
 ```
 offset  size  field
 0       4     magic              u32 (0x504E4343)
-4       2     protocolVersion    u16 (1)
+4       2     protocolVersion    u16 (2)
 6       4     revision           u32 (host increments on every roster/selection change)
 10      1     flags              u8 (bit0 started (start barrier begun), bit1 passwordRequired, bit2 matchRunning; >0x07 rejected)
 11      1     maxPlayers         u8 (2..16; max human players)
@@ -757,7 +770,7 @@ roster/selection change and on lobby state transitions (join/leave/start flags/m
 ```
 offset  size  field
 0       4     magic              u32 (0x504E4343)
-4       2     protocolVersion    u16 (1)
+4       2     protocolVersion    u16 (2)
 6       1     requestedFlags     u8 (bit0 ready, bit1 team, bit2 color, bit3 spectator, bit4 name; >0x1F rejected)
 7       1     ready              u8 (0 or 1)
 8       1     team               u8 (0..15)
@@ -785,7 +798,7 @@ disconnect.
 ```
 offset  size  field
 0       4     magic              u32 (0x504E4343)
-4       2     protocolVersion    u16 (1)
+4       2     protocolVersion    u16 (2)
 6       1     reason             u8 (LobbyErrorReason; 0..10, unknown rejected)
 7       ...   detail             str16 (<=128 UTF-8 bytes, control-stripped)
 ```
@@ -826,20 +839,21 @@ logged to files or persisted.
 ### 10.5 Password, rejects and start handoff
 
 - Password is stored in host memory only (never logged, persisted, or put in argv). Phase 6 advertises
-  `passwordRequired` (discovery flag and lobby roster flag) and admission policy rejects clients with
-  the typed `HandshakeRejectReason::PasswordRequired` when a password is set by the API or headless
-  test role. The GUI Host Setup screen has no active password input in Phase 6: it shows the note
-  `"Password protection arrives in Phase 9"` and starts joinable lobbies with an empty password; the
-  typed PasswordRequired path is exercised via the headless `host-password` role/API. Challenge-response
-  authentication is deferred to Phase 9; no plaintext password and no custom cryptography exist on the
-  wire. The UI shows `"Password required (authentication arrives in Phase 9)"`.
+  `passwordRequired` (discovery flag and lobby roster flag). Phase 9 replaces the Phase 6 reject-all
+  placeholder with the challenge-response flow of Section 16: clients without security capabilities get
+  typed `PasswordRequired`; clients that advertise a password but send a wrong proof get typed
+  `AuthFailed`; hosts requiring encryption reject plaintext clients with typed `EncryptionRequired`.
+  The GUI Host Setup and Browser screens have masked, memory-only password fields (Phase 9) and the
+  Host Setup `Require encryption` toggle; the password is never sent on the wire.
 - Join/connect failure reasons are mapped to `MultiplayerMan::LobbyFailureReason` (typed: Timeout,
   VersionMismatch, GameVersionMismatch, ActivityMismatch, ScenarioMismatch, ModMismatch, Full,
-  PasswordRequired, AuthFailed, Refused, ProtocolError, ShuttingDown, HostLost, StartFailed) and shown
-  visibly in the lobby UI. Rejects: no free slot or `maxPlayers` reached -> `Full`; start barrier begun
-  or match started -> `ShuttingDown`; wrong game version -> `GameVersionMismatch`; wrong protocol/magic
-  -> `VersionMismatch`; mod digest mismatch -> `ModMismatch`; password set -> `PasswordRequired`;
-  connect timeout -> `Timeout`; unexpected close -> `Refused`/`HostLost`.
+  PasswordRequired, AuthFailed, Refused, ProtocolError, ShuttingDown, HostLost, StartFailed,
+  EncryptionRequired) and shown visibly in the lobby UI. Rejects: no free slot or `maxPlayers` reached
+  -> `Full`; start barrier begun or match started -> `ShuttingDown`; wrong game version ->
+  `GameVersionMismatch`; wrong protocol/magic -> `VersionMismatch`; mod digest mismatch -> `ModMismatch`;
+  password required -> `PasswordRequired`; wrong password proof -> `AuthFailed`; plaintext client to an
+  encryption-required host -> `EncryptionRequired`; connect timeout -> `Timeout`; unexpected close ->
+  `Refused`/`HostLost`.
 - Start handoff reuses Phase 5 `StartConfig`/`StartReady`/`StartAck` (`0x0401-0x0403`): host
   `StartMatchFromLobby()` builds `StartConfig` from the lobby roster (spectators disallowed; human
   slots from lobby, remaining slots AI), the host SimConfig, fixed D and seed; sends `StartConfig`
@@ -874,12 +888,12 @@ messages remain as in Section 8.9.
 
 ### 10.7 Phase 6 known limits
 
-- No resync/rejoin mid-match and no hot-join; no live spectator semantics (Phase 10); password
-  challenge-response (Phase 9; GUI password field inactive until then, typed PasswordRequired tested
-  via headless role); no UPnP/NAT-PMP (Phase 9; `EnableUPnP` setting
-  reserved/persisted default false); only `NetworkCompatible` activity presets whose scene matches and
-  `GAScripted` excluded until audited; Phase 5 restrictions (buy/inventory modal disabled, same `-seed`
-  required, crossplay deferred until determinism gate PASS) still apply.
+- No resync/rejoin mid-match and no hot-join; no live spectator semantics (Phase 10); Phase 9 adds
+  optional password challenge-response, AEAD control/UDP MAC secure mode, masked host/browser password
+  fields and optional best-effort UPnP/NAT-PMP (`EnableUPnP` default false) - see Section 16; only
+  `NetworkCompatible` activity presets whose scene matches and `GAScripted` excluded until audited;
+  Phase 5 restrictions (buy/inventory modal disabled, same `-seed` required, crossplay deferred until
+  determinism gate PASS) still apply.
 - `-net-lobby-test <role>` headless scripted lobby harness (used by `Tools/net_lobby_test.py`) drives
   `MultiplayerMan` public lobby API on loopback with temp settings and no GUI; it runs after data
   modules are loaded (full startup path) and is a test-only CLI mode that never changes normal launch
@@ -947,8 +961,10 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   validation/rate, team chat filtering, AI conversion failure visibility, start handoff and few lockstep
   ticks), LAN discovery query/response responder, Full and PasswordRequired typed rejects (asserting
   rejected-join state, password value not logged), connect timeout typed failure, and `client-hold`
-  observing the host close after the Full reject. Scenarios are isolated by port/settings directory and
-  run concurrently with generous startup budgets.
+  observing the host close after the Full reject. The holder keeps the only remote slot until the host
+  closes (90 s guard, well above the 17-24 s late-client cold data load), so the late client always
+  arrives while the slot is occupied and the Full reject is deterministic. Scenarios are isolated by
+  port/settings directory and run concurrently with generous startup budgets.
 - Phase 8 checks (`-netselftest --manifest --modsync`, included by default): SHA-256 FIPS 180-4
   vectors (empty/"abc"/two-block/1,000,000 'a'/55-56-57-64 zero boundaries, hex conversion), manifest
   canonical ordering/digest stability/order independence/one-byte change/volatile exclusions/diff
@@ -964,8 +980,9 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   filled only by updating this document and the Phase cards; unknown IDs remain rejected until assigned.
 - Phase 8 replaces only the placeholder digest contents (SHA-256 manifest digest); the 32-byte field
   layout stays stable.
-- Phase 7 additions (`0x0410-0x0414`, input log format, structured log) are additive within protocol
-  version 1; existing Phase 4-6 payload layouts are unchanged.
+- Phase 7 additions (`0x0410-0x0414`, input log format, structured log) are additive; existing
+  Phase 4-6 payload layouts are unchanged. Phase 9 bumps the protocol version to **2** because clients
+  always send `HandshakeCapabilities` (0x0104) and secure handshakes bind the new transcript.
 
 ## 13. Phase 7 hardening (internet/tournament + dedicated host)
 
@@ -1137,7 +1154,7 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   exits nonzero on any mismatch/missing bundle/empty log. No networking sockets are opened in replay
   mode.
 
-### 13.7 Dedicated headless host CLI and `-require-encryption`
+### 13.7 Dedicated headless host CLI and `-require-encryption` (Phase 9 now implemented; see Section 16)
 
 - `-host` implies `-headless` and starts the Phase 6 lobby in dedicated mode without menus/`RunMenuLoop`.
   Flags: `-port <1..65535>`, `-maxplayers <2..16>` (human peer cap only; never changes slots),
@@ -1157,13 +1174,14 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
 - `-activity` is never pre-armed into `ActivityMan` for net sessions/dedicated host/replay: those modes
   launch only through the network/replay start barrier (no local `RestartActivity()` before network
   match). Non-net `-activity` behavior is unchanged.
-- Password: read ONLY from environment `CCCP_NET_PASSWORD` when dedicated hosting; the temporary string
-  is zeroized after `StartHostingLobby` copies it into in-memory lobby state, never placed in argv/logs
-  or files. Phase 9 authentication is deferred: a set password advertises `passwordRequired=true` and
-  admission rejects with typed `PasswordRequired` (fail closed). `-require-encryption` fails closed
-  whenever the flag is present (even without other net flags) with a visible "not supported until Phase
-  9" error and nonzero exit; `RequireEncryption`/`InputLogPath` are preserved through
-  `LobbyHostConfig`/`StartHostingLobby`.
+- Password: read ONLY from environment `CCCP_NET_PASSWORD` when hosting (dedicated host reads it in
+  `Main`, non-dedicated `-net-host` and headless `-net-join` read it during early argument handling;
+  clients may use `CCCP_NET_CLIENT_PASSWORD`, falling back to `CCCP_NET_PASSWORD`); the temporary string
+  is zeroized after `Configure`/`StartHostingLobby` copies it into in-memory session state, never placed
+  in argv/logs/files. Phase 9 implements challenge-response authentication and AEAD secure mode
+  (Section 16). `-require-encryption` is implemented: it requires host mode (`-host` or `-net-host`) and
+  makes the host reject plaintext clients with typed `EncryptionRequired`; `RequireEncryption`/`Password`
+  are preserved through `LobbyHostConfig`/`LobbyJoinConfig`/`NetLaunchConfig`.
 - `-autostart` in lobby mode starts `StartMatchFromLobby` once the configured remote human count
   (`-maxplayers - 1`, at least 1) has joined; clients using ordinary `-net-join` are accepted by a
   dedicated lobby host because non-lobby clients ignore `LobbyRoster`/`ChatMessage` and continue with
@@ -1198,9 +1216,11 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   Results are recorded in `.context/NET-LOAD-RESULTS.md`.
 - `Tools/net_lockstep_test.py --dedicated-host` launches the dedicated host and ordinary `-net-join`
   clients (`--record-replay <path>` records the host input log and verifies `-headless -net-replay`);
-  `scripts/build.ps1 -RunTests` runs `-netselftest --fuzz --manifest --modsync`, a short `net_fuzz.py`
-  smoke, a direct lockstep smoke, a dedicated-host + record/replay smoke, lobby smoke (`--timeout 240`)
-  and the Phase 8 `Tools/net_modsync_test.py` smoke (`--timeout 300`).
+  `scripts/build.ps1 -RunTests` runs `-netselftest --fuzz --manifest --modsync --security`, a short
+  `net_fuzz.py` smoke, a direct lockstep smoke, a secure (`--secure`) lockstep smoke, a
+  dedicated-host + record/replay smoke, lobby smoke (`--timeout 240`) and the Phase 8
+  `Tools/net_modsync_test.py` smoke (`--timeout 300`). Linux CI and the release smoke run
+  `-netselftest --fuzz --manifest --modsync --security`.
 
 ## 14. Phase 8 mod/script manifest & verified sync
 
@@ -1259,15 +1279,15 @@ strings/paths/bounds are untrusted input and fail closed (DR-SEC-1).
   require a live manifest.
 - **Mismatch status/diff**: host admission compares digests at handshake. Without sync
   (`AllowModSync=false`) the host sends `HandshakeReject(ModMismatch)` with detail
-  `handshake rejected: ModMismatch hostDigest=<64 hex>` (<=128 bytes); the client maps this to
-  `LobbyFailureReason::ModMismatch` and records a bounded mismatch summary (`LobbySnapshot.ModMismatchDetail`,
+  `handshake rejected: ModMismatch` (no host digest detail before authentication); the client maps this to
+  `LobbyFailureReason::ModMismatch` and records a bounded mismatch summary from its local digest (`LobbySnapshot.ModMismatchDetail`,
   `ModMismatchCount`, `LocalManifestDigest`; host records per-peer mismatch lines on its lobby snapshot).
   Module/file-level `Diff(local, remote)` produces added/removed/changed/resized summaries for UI
   (`Format()` bounded; never includes file contents).
 
 ### 14.2 Manifest summary messages (`0x0501`, `0x0502`)
 
-All Phase 8 payloads start with `[u32 magic][u16 protocolVersion]` (`CCNP`, version 1), use fixed-width
+All Phase 8 payloads start with `[u32 magic][u16 protocolVersion]` (`CCNP`, version 2), use fixed-width
 LE fields, validate exact payload consumption, and reject invalid module names/relative paths using
 `ModSync` validation rules (single-component `.rte` module names <=64 bytes; relative paths <=240
 bytes/16 components; no absolute/drive/UNC/`..`/control/Windows-invalid/reserved components).
@@ -1525,4 +1545,259 @@ still time out at the 30 s idle window.
 - The 32-byte mod manifest digest field widened in meaning only (zero placeholder -> SHA-256 active
   manifest digest); layout/position unchanged, existing handshake/StartConfig/discovery codecs keep
   working for arbitrary 32-byte digests. Phase 4-7 payload layouts are unchanged; Phase 8 additions are
-  additive within protocol version 1.
+  additive. Phase 9 bumps the protocol version to 2.
+
+## 16. Phase 9 tournament transport security and NAT convenience
+
+Phase 9 bumps the protocol to version **2**: all Phase 4-8 plaintext handshakes, control payloads,
+lobby/chat/mod-sync layouts and UDP input bundles are unchanged when the host does not require
+encryption/password, but version 2 clients always send `HandshakeCapabilities` before
+`HandshakeRequest` and secure handshakes bind the new transcript. Same-build peers are required: a v1
+client (protocol version 1 in `HandshakeRequest`) is rejected by a v2 host with `VersionMismatch`,
+while a v1 host fails fast on the unknown v2 `HandshakeCapabilities` message (`ProtocolError`) —
+neither path silently downgrades. Secure mode is a host policy
+(`RequireEncryption` and/or a non-empty password); no plaintext password and no custom crypto are on the
+wire. Vendored library: Monocypher 4.0.2 (`external/sources/monocypher/`, BSD-2-Clause OR CC0-1.0; thin
+wrapper `Source/System/NetCrypto.*`; single-TU `monocypher_impl.cpp`). Suite 1 = X25519 + BLAKE2b
+(KDF/keyed MAC) + XChaCha20-Poly1305 AEAD + Argon2id password derivation.
+
+### 16.1 Modes, labels and capability negotiation
+
+- Host secure mode is active when `RequireEncryption` is set or the host password is non-empty. In
+  secure mode both TCP control (AEAD) and UDP input (token-bound MAC) are protected. Plaintext sessions
+  remain the default when neither is set and are visibly labeled `UNENCRYPTED` in the room UI, overlay
+  and structured logs (`event=security encrypted=0|1 login=none|challenge host_auth=none|password|unauthenticated`).
+- Configured policy vs active session facts are distinct: `PasswordRequired`/`EncryptionRequired` are
+  host/offer configuration; `Encrypted`/`PasswordAuthenticated` only become true after a peer/self
+  completes the secure handshake. Before any client authenticates the host lobby shows the secure
+  handshake as pending/configured, not as an active encrypted session.
+- Host authentication model: in **password mode** the host authenticates to the client because
+  `PasswordKey` is mixed into session keys/HostConfirm (see 16.2); clients show `ENCRYPTED + PASSWORD`.
+  In **encryption-only mode** (`RequireEncryption` without a password) there is no shared secret, so
+  the host is **not authenticated** (a MITM with its own ephemeral keys can complete the exchange);
+  clients show `ENCRYPTED (unauthenticated host)` and the log carries `host_auth=unauthenticated`.
+  Confidentiality/integrity against passive observers and tampering remains, but not host authenticity.
+- Client -> host `HandshakeCapabilities` (`0x0104`, 12 bytes): `[u32 magic][u16 version][u16 flags]
+  [u16 cryptoSuite][u16 reserved]`. Flags: bit0 `AEAD control`, bit1 `password challenge`, bit2 `UDP
+  MAC`. `MultiplayerMan` clients always send it before `HandshakeRequest`. `cryptoSuite` must be 1 and
+  reserved must be 0; unknown bits/suite reject as malformed.
+- If the host requires security and the peer sent no capabilities (a plaintext/legacy client):
+  `RequireEncryption` -> `HandshakeReject(EncryptionRequired)`; password-only host ->
+  `HandshakeReject(PasswordRequired)`. If capabilities were received but lack AEAD+UDP-MAC
+  capability or suite 1, the host returns `HandshakeReject(EncryptionRequired)` ("required crypto
+  capability missing") for both `RequireEncryption` and password-only hosts.
+- `HandshakeSecurityOffer` (`0x0105`, host -> client, 94 bytes): `[u32 magic][u16 version][u16 flags]
+  [u16 cryptoSuite][u16 reserved][u8 assignedSlot][u8 reserved2][u32 sessionToken][u16 udpPort]
+  [u16 reserved3][u64 hostNonce][32 challenge][32 hostEphemeralPublicKey]`. Offer flags: bit0
+  `EncryptionRequired`, bit1 `PasswordProtected`. Challenge is 32 CSPRNG bytes per connection; the
+  server ephemeral key pair is generated per connection.
+- `HandshakeAuth` (`0x0106`, client -> host, 80 bytes): `[u32 magic][u16 version][u16 flags][u64
+  clientNonce][32 clientEphemeralPublicKey][32 authProof]`. Flags: bit0 password provided, bit1 key
+  exchange (must be set). `clientNonce` must equal the `HandshakeRequest` nonce. The client sends a
+  password proof only when the host offer requests password authentication (a configured password alone
+  does not cause an unsolicited proof).
+- `HandshakeKeyConfirm` (`0x0107`, client -> host, 42 bytes): `[u32 magic][u16 version][32
+  clientConfirm][u32 reserved=0]`.
+- `HandshakeSecurityAccept` (`0x0108`, host -> client, 40 bytes): `[u32 magic][u16 version][u16
+  cryptoSuite][32 hostConfirm]`.
+- Secure handshake remains in `Handshaking` until keys are confirmed; `HandshakeResponse` is not sent in
+  secure mode (slot/token/udpPort/hostNonce come from the offer). Plaintext mode keeps the Phase 4
+  `HandshakeResponse` flow unchanged.
+- Downgrade protection: once a client has processed a `HandshakeSecurityOffer`, derived keys or sent a
+  password proof, or when it was configured with a join password (expecting security), a plaintext
+  `HandshakeResponse` is rejected (`HandshakeReject(EncryptionRequired)` / local reject); only clients
+  with no security expectation may accept a plaintext response. A client configured with a join
+  password also rejects a security offer that does not request password authentication (no flag
+  stripping to unauthenticated encryption-only mode). `m_SecureSession`/negotiated suite are set only
+  after the confirmed `HandshakeSecurityAccept`/`HandshakeKeyConfirm`.
+- Nonces/tokens are CSPRNG-derived non-zero values (`NetCrypto::RandomBytes`): host/client nonces,
+  session tokens, host challenge, ephemeral keys and mod-sync session/offer ids (no monotonic counter
+  nonces).
+
+### 16.2 Challenge-response and key exchange (no password on the wire)
+
+1. Client sends `HandshakeCapabilities` then `HandshakeRequest` (unchanged layout).
+2. Host validates admission (Phase 4/5/6/8 rules) and, in secure mode, sends `HandshakeSecurityOffer`
+   with a 32-byte CSPRNG challenge and ephemeral X25519 public key. The password is never transmitted.
+3. Client generates an ephemeral X25519 key pair and computes the auth proof only when the offer
+   requests a password and a local password is present:
+   - `PasswordKey = Argon2id(password, salt = challenge[0..15], nb_blocks=4096 (4 MiB), passes=3,
+     lanes=1, out=32)` (Argon2id; password 1..64 bytes unified with UI/env cap; empty password sends no
+     proof).
+   - `AuthProof = BLAKE2b_keyed(out=32, key=PasswordKey, msg = "CCNP9PW1" || AuthContext || challenge)`
+     where `AuthContext = "CCNP9AUT" || magic(u32) || version(u16) || suite(u16) || clientNonce(u64) ||
+     hostNonce(u64) || slot(u8) || sessionToken(u32) || challenge(32) || offerFlags(u16) ||
+     capabilitiesFlags(u16) || clientEphemeralPublicKey(32) || hostEphemeralPublicKey(32) ||
+     udpPort(u16) || str16(playerName) || str16(activityName) || str16(scenarioName)` (N4: `udpPort`
+     is the offer's UDP port; the three strings are the `HandshakeRequest` identity fields; the host
+     uses the request it received and the offer it sent, the client uses the request it sent and the
+     offer it received). Binding both ephemeral public keys, the offer/capability flags, the offer
+     UDP port and the request identity means substituting a key, port or player/activity/scenario
+     name while forwarding the proof invalidates it (H1/N4); host verifies the proof against the key
+     it received. The client normalizes the request identity fields (control-character stripping and
+     byte caps identical to `NetWriter::WriteString`) before encoding and storing them, so both sides
+     build identical transcript bytes even when local input contains control characters (N4 residual).
+   - Intermediate password keys/work buffers are zeroized.
+4. Host rate-limits `HandshakeAuth` attempts with a per-IP token bucket (burst 16, refill 4/s) and a
+   global bucket (burst 64, refill 16/s). The per-IP bucket is evaluated first and a per-IP failure
+   returns without charging the global bucket (N1), so one flooding address cannot starve other
+   peers; the global bucket is charged only when the per-IP attempt succeeds. Excess attempts fail
+   closed with `AuthFailed` ("authentication rate limited") and `State::RateLimited`. Concurrent
+   pending handshakes are capped per source IP (8 pending/unestablished peers for every host,
+   plaintext or secure; established peers never count) and globally for secure hosts (16 pending);
+   over-quota connections are closed at accept without a slot assignment (N2). The per-IP pending
+   quota of 8 leaves headroom for all loopback clients in the 8-peer load smoke (127.0.0.1).
+   The per-IP cap blocks single-IP pending exhaustion; a distributed multi-IP flood of unauthenticated
+   TCP connections remains an inherent residual bounded by the global caps (16 secure pending, 20
+   tracked host peers, 4 plaintext pending mod-sync reservations) and the 5 s handshake timeout;
+   clients retry closed connections until the connect deadline. Over-quota rejections are logged as
+   `event=handshake_quota` coalesced to at most one line per source address per 5 s window.
+   Host verifies the proof in constant time (`crypto_verify32`) against its in-memory password and the
+   received client ephemeral key: missing proof flag -> `HandshakeReject(PasswordRequired)`; mismatch ->
+   `HandshakeReject(AuthFailed)`. Only the outcome (challenge/none) is logged; no secret values are
+   logged/persisted/put in argv.
+5. Both sides compute `Shared = BLAKE2b-256(X25519(mySecret, peerPublic))` (all-zero low-order shared
+   secrets rejected with `AuthFailed`), then in password mode mix the password key:
+   `Bound = BLAKE2b_keyed(32, key=PasswordKey, msg = "CCNP9PSK" || Shared)`, otherwise `Bound = Shared`.
+   Directional keys are derived with BLAKE2b keyed by `Bound`:
+   - `KeyContext = "CCNP9KEY" || magic(u32) || version(u16) || suite(u16) || sessionToken(u32) ||
+     slot(u8) || 0(u8) || clientNonce(u64) || hostNonce(u64) || challenge(32) ||
+     clientEphemeralPublic(32) || hostEphemeralPublic(32) || udpPort(u16) || str16(playerName) ||
+     str16(activityName) || str16(scenarioName)` (same N4 offer-port + request-identity tail as
+     `AuthContext`; both sides build the identical byte string in the same field order).
+   - control keys: `BLAKE2b_keyed(out=64, key=Bound, "CCNP9CTL" || KeyContext)` -> c2h key (32) +
+     h2c key (32).
+   - UDP MAC keys: `BLAKE2b_keyed(out=64, key=Bound, "CCNP9UDP" || KeyContext)` -> c2h MAC key +
+     h2c MAC key.
+   - Ephemeral X25519 secret keys are zeroized immediately after key derivation.
+6. Confirmation: client sends `HandshakeKeyConfirm` with `BLAKE2b_keyed(32, key=c2hControlKey,
+   "CCNP9CCF" || KeyContext)`; host verifies constant-time and answers `HandshakeSecurityAccept` with
+   `BLAKE2b_keyed(32, key=h2cControlKey, "CCNP9HCF" || KeyContext)`. Client verifies constant-time.
+   Host enters `Established` and enables AEAD immediately after queueing the plaintext accept frame;
+   client enables AEAD after verifying the accept. Wrong confirmation tag -> `AuthFailed`.
+   In password mode the host confirm key is derived from the PasswordKey-mixed session key, so a valid
+   `HostConfirm` proves the host knows the password (host authentication / fake host fails `AuthFailed`).
+   In encryption-only mode `HostConfirm` only proves possession of the X25519 shared secret (no host
+   authentication; see 16.1).
+7. Mod-sync fail-closed (H2): `AllowModSync` cannot be combined with secure host mode
+   (`RequireEncryption` or a password). CLI, GUI and `MultiplayerMan` reject that configuration with a
+   typed visible error; a secure host never enters a plaintext pending mod-sync reservation or emits
+   manifest/offer/preview/file-list frames before key confirmation, and a security-configured client
+   rejects plaintext mod-sync frames before the security handshake. Plaintext hosts keep Phase 8 mod
+   sync behavior unchanged. Pre-auth `ModMismatch` rejects from secure hosts omit the host manifest
+   digest detail (no admission oracle before authentication).
+
+### 16.3 AEAD control framing
+
+After keys are active, every TCP control frame (Ping/Pong/Disconnect, lobby/chat, match control, mod
+sync, etc.) uses the existing 6-byte frame header with outer type `EncryptedFrame = 0x0001`:
+`[u32 payloadLength][u16 type=0x0001]` where payload is `[u64 sequence LE][ciphertext][16-byte
+Poly1305 tag]`. The plaintext encrypted by XChaCha20-Poly1305 is `[u16 innerType LE][inner payload]`
+and the AEAD additional data is `KeyContext`. Nonce is 24 bytes = 16 zero bytes + 8-byte big-endian
+sequence; each direction uses its own key and starts at sequence 1 (monotonic, no reuse, overflow
+refuses to send). Inner type must be a known non-handshake message type (HandshakeReject excepted);
+plaintext frames after keys are active are rejected as `ProtocolError`; `EncryptedFrame` before keys is
+`ProtocolError`. TCP ordering gives a strict expected-sequence replay window (any sequence != expected
+is rejected as `ProtocolError`); buffered ciphertext remains bounded by the existing 64 KiB frame and
+69638-byte receive caps (encrypted overhead 26 bytes: 8 sequence + 2 inner type + 16 tag). Failed
+decryption/tamper closes the connection with `ProtocolError` (best-effort encrypted `HandshakeReject` if
+keys are still valid). Handshake messages remain plaintext until confirmation; no double encryption.
+
+### 16.4 UDP token-bound MAC and anti-replay
+
+In secure mode, input UDP datagrams use `InputPacketSecure = 0x0004` (plaintext `InputPacket = 0x0001`
+is rejected by a secure peer). Payload layout (after the 12-byte UDP header):
+`[u8 direction][u8 slot][u32 tick][32 mac][inner InputBundle payload]` (38 bytes overhead; max bundle
+776 + 38 = 814 bytes, within the 1200-byte UDP payload cap / 1212-byte packet cap). Named layout
+constants in `NetProtocol.h` tie `c_SecureUdpMacOffset` (6) to direction/slot/tick offsets. Direction:
+0 = client->host, 1 = host->client. `slot` is the sender's assigned slot (host->client uses the peer's
+assigned slot). `MAC = BLAKE2b_keyed(out=32, key=DirectionalUdpMacKey,
+"CCNP9UM1" || magic(u32) || version(u16) || suite(u16) || sessionToken(u32) || direction(u8) ||
+slot(u8) || tick(u32) || innerPayload)`. Receivers verify direction, slot, MAC in constant time before
+decoding/applying the bundle, require `bundle.Tick == tick`, and enforce a 64-tick sliding anti-replay
+window per connection: ticks newer than the highest accepted tick are accepted (bitmap shifted), unseen
+ticks within 64 allowed, duplicates and ticks older than 64 rejected. Tick comparison uses uint32
+serial-number arithmetic, so the window stays correct across uint32 wrap (2^32 ticks ~ 828 days at
+60 Hz relative to other traffic; a peer cannot legitimately jump more than 2^31 ticks). Rejected
+packets increment `BundlesRejected` and never crash/apply. Plaintext sessions keep the Phase 5 bundle
+layout unchanged.
+
+### 16.5 Structured logs, labels and secrets
+
+Security events (`event=security`) log only side, slot, encrypted (0/1), login (none/challenge),
+host_auth (none/password/unauthenticated) and suite; handshake rejection events log reason names;
+`event=port_mapper` logs enabled/attempted/mapped/method/detail and ports. NetLog's existing
+sensitive-key redaction (`password`/`secret`/`token`/`key`/`auth`/`chat` substrings) still replaces
+values, except the fixed non-secret status field `host_auth` (`none|password|unauthenticated`), which
+is logged verbatim (sanitized) so the security event is actionable (N3); any other `auth*` key stays
+redacted. Lines are capped at 512 bytes, files are bounded/rotated (4 MiB + `.1`), and chat bodies are
+never logged.
+Passwords live only in memory: GUI text boxes are wiped with `GUITextPanel::WipeText()` (best-effort
+volatile overwrite before clear), config/launch copies are wiped with `NetCrypto::WipeString`
+(`crypto_wipe` then clear), `NetConnection` copies are wiped on reset/close/auth completion/timeouts,
+ephemeral X25519 secrets and password keys/digests are wiped after use. Zeroization is best-effort in
+C++: allocator/OS copies and immutable environment storage cannot be guaranteed erased.
+The test password (`CCCP_NET_PASSWORD` / `CCCP_NET_CLIENT_PASSWORD`, max 64 bytes, rejected early if
+over-long) is read only from environment for headless runs and never from argv. Password proof is
+single-round Argon2id (4 MiB, 3 passes) + keyed BLAKE2b; an attacker who captures a proof can still
+attempt offline guessing hardened by Argon2id (see security review; strong passwords recommended).
+Auth attempts are rate-limited per IP (evaluated first) and globally; concurrent pending handshakes
+are capped per source IP (8, plaintext and secure) and globally for secure hosts (16); plaintext
+pending mod-sync reservations are capped at 4. The per-IP cap blocks single-IP exhaustion; distributed
+multi-IP unauthenticated pending connections remain an inherent residual bounded by those global caps
+and the 5 s handshake timeout (see 16.2).
+
+### 16.6 Optional UPnP/NAT-PMP port mapper
+
+`NetPortMapper` is best-effort and called only by the host when `SettingsMan::EnableUPnP()` is true
+(default false; persisted in Settings.ini; Host Setup toggle). The whole `Start()` call is bounded by a
+single wall-clock budget (`TimeoutMs`, clamped 50..10000 ms, default 1000 ms; host start uses 800 ms);
+`Start()` first calls `Stop()` so any previous mapping (including partial NAT-PMP/UPnP mappings) is
+released before reconfiguring. `Stop()` is bounded to <= ~300 ms and unmaps every protocol that was
+mapped (including partial TCP-only/UDP-only mappings); NAT-PMP unmaps use the external port(s) the
+gateway actually assigned (from the NAT-PMP response), not only the suggested port. UPnP HTTP
+requests start their deadline before the blocking connect and clamp to a 5 ms floor so the overall
+`Start()` budget is not overshot on short remaining budgets. Failures never block/fail hosting beyond
+that bound and log guidance to forward TCP+UDP 47600 manually.
+It maps both TCP and UDP at `HostUdpPort`/`HostTcpPort` (same numeric port):
+- NAT-PMP (RFC 6886): UDP 5351 to the default gateway (Linux/Android via `/proc/net/route`; Windows
+  gateway auto-discovery not implemented in this minimal version; tests/injection use `GatewayIPv4`),
+  request `[0][opcode 1=UDP/2=TCP][reserved u16][internalPort u16 BE][suggestedExternalPort u16 BE]
+  [lifetime u32 BE]`, response 16 bytes validated (version/opcode/size/result code/internal port);
+  responses accepted only from the gateway IP **and** the NAT-PMP port; retries bounded, lifetime 0
+  request on stop. PCP (RFC 6887) is not separately implemented (gap).
+- UPnP IGDv1 (local gateway only; no SSRF): SSDP `M-SEARCH` to 239.255.255.250:1900 (or injected
+  test address/port), response <= 2048 bytes with strict HTTP/1.x 200 status and LOCATION; responses
+  accepted only from LAN-private source IPv4 (loopback only with the explicit test-only
+  `AllowLoopbackTestEndpoints` override). The LOCATION host must equal the SSDP responder source IP and
+  pass the endpoint policy (RFC1918 private; loopback only test override; public/link-local/multicast
+  rejected); bounded HTTP GET of the description (<= 64 KiB, strict status), bounded tag parsing for
+  WANIPConnection/WANPPPConnection `<serviceType>` + `<controlURL>`; `serviceType` is validated against
+  a strict WAN URN token whitelist and CR/LF/XML metacharacters are rejected in URLs/headers/tags. The
+  controlURL host must match the description/responder host and the allowed-endpoint policy (relative
+  URLs resolved against LOCATION). SOAP `AddPortMapping` (TCP + UDP) and `DeletePortMapping` on stop
+  use XML-escaped fields, numeric IPv4 local client only, bounded 8 KiB responses and strict HTTP
+  status; `<errorCode>` fails. No hostname/DNS/HTTPS URLs accepted (numeric IPv4 http only). This is a
+  local-network-only mapper, not a general HTTP/URL fetcher; no external service is contacted.
+Mock loopback tests cover success/failure/malformed/timeout/disabled, partial mapping unmap, LOCATION
+host mismatch rejection and parser metachar rejection.
+
+### 16.7 Change control (Phase 9 addendum)
+
+- Protocol version **2**: new IDs `0x0001` (`EncryptedFrame`), `0x0104-0x0108` (security handshake),
+  UDP `0x0004` (`InputPacketSecure`); `HandshakeRejectReason` adds 11 `EncryptionRequired`. All Phase
+  4-8 plaintext layouts are unchanged; clients always send `HandshakeCapabilities`; same-build
+  required (a v1 client is rejected by a v2 host with `VersionMismatch`; a v1 host fails fast on the
+  unknown v2 `HandshakeCapabilities` message as `ProtocolError`).
+- Security tests: `-headless -netselftest --security` runs crypto vectors (X25519 RFC 7748, BLAKE2b,
+  XChaCha20-Poly1305 draft-irtf-cfrg-xchacha A.3.1), wrong-key/wrong-AD/wrong-nonce/tamper AEAD
+  negatives, challenge-response/key-binding/fake-host rejects (incl. tampered offer `udpPort` and
+  tampered `HandshakeRequest` `PlayerName`, N4, and control-character request identity normalization),
+  post-offer downgrade, modsync-before-security,
+  per-IP-first auth rate limiting with two-IP isolation (N1), pending-handshake quota helper (N2),
+  `HandshakeSecurityAccept` decoder validation, AEAD tamper/replay/plaintext-after-key, UDP MAC
+  binding/anti-replay/in-window out-of-order, log redaction (incl. visible `host_auth=password`,
+  N3) and mock NAT-PMP/UPnP servers. `Tools/net_lockstep_test.py --secure` runs the loopback secure
+  lockstep smoke with a per-run random env password and checks logs for
+  `encrypted=1 login=challenge host_auth=password` events, no plaintext fallback and no password
+  leak.

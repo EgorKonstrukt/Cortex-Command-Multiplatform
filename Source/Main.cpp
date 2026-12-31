@@ -57,6 +57,7 @@
 #include "InputScript.h"
 #include "SelfTest.h"
 #include "NetSelfTest.h"
+#include "NetCrypto.h"
 #include "NetLog.h"
 #include "SimConfig.h"
 #include "MultiplayerMan.h"
@@ -143,6 +144,11 @@ static bool s_NetSelfTestFuzz = false;
 /// </summary>
 static bool s_NetSelfTestManifest = true;
 static bool s_NetSelfTestModSync = true;
+
+/// <summary>
+/// Phase 9: `-netselftest --security` crypto/security/port-mapper checks requested.
+/// </summary>
+static bool s_NetSelfTestSecurity = false;
 
 /// <summary>
 /// Phase 8 headless scripted mod-sync test role (-net-modsync-test <role>), empty when not requested.
@@ -463,6 +469,8 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 			s_NetSelfTestManifest = true;
 		} else if (currentArg == "--modsync" || currentArg == "-modsync") {
 			s_NetSelfTestModSync = true;
+		} else if (currentArg == "--security" || currentArg == "-security") {
+			s_NetSelfTestSecurity = true;
 		} else if (currentArg == "-net-sync-mods") {
 			s_NetConfig.AllowModSync = true;
 		} else if (currentArg == "-net-modsync-test") {
@@ -666,9 +674,39 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 		}
 	}
 
-	if (s_NetConfig.RequireEncryption) {
-		// Fail closed even when no networking flag is present (never silently ignored).
-		std::cerr << "NET ERROR: encryption required (-require-encryption) is not supported until Phase 9" << std::endl;
+	if (s_NetConfig.RequireEncryption && !(s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Host))) {
+		std::cerr << "-require-encryption requires host mode (-host or -net-host)" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
+	if (s_NetConfig.Enabled && s_NetConfig.Password.empty() && !s_DedicatedHostMode) {
+		// Phase 9: in-memory passwords come only from the UI or environment (never argv/repo/logs).
+		const char* envValue = nullptr;
+		if (s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Host)) {
+			envValue = std::getenv("CCCP_NET_PASSWORD");
+		} else if (s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Client)) {
+			envValue = std::getenv("CCCP_NET_CLIENT_PASSWORD");
+			if (!envValue || envValue[0] == '\0') {
+				envValue = std::getenv("CCCP_NET_PASSWORD");
+			}
+		}
+		if (envValue && envValue[0] != '\0') {
+			std::string envSecret(envValue);
+			if (envSecret.size() > RTE::NetCrypto::c_MaxPasswordBytes) {
+				RTE::NetCrypto::WipeString(envSecret);
+				std::cerr << "Network password from environment exceeds " << RTE::NetCrypto::c_MaxPasswordBytes << " bytes" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			s_NetConfig.Password = envSecret;
+			RTE::NetCrypto::WipeString(envSecret);
+		}
+	}
+	if (s_NetConfig.Password.size() > RTE::NetCrypto::c_MaxPasswordBytes) {
+		std::cerr << "Network password exceeds " << RTE::NetCrypto::c_MaxPasswordBytes << " bytes" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
+	if (s_NetConfig.AllowModSync && s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Host) && (s_NetConfig.RequireEncryption || !s_NetConfig.Password.empty())) {
+		// H2 fail-closed: plaintext mod-sync negotiation cannot be combined with secure host mode.
+		std::cerr << "-net-sync-mods cannot be combined with -require-encryption or a host password (secure mode)" << std::endl;
 		std::exit(EXIT_FAILURE);
 	}
 	if (s_NetConfig.AutoStart && !s_DedicatedHostMode) {
@@ -1577,10 +1615,21 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 		config.MaxPlayers = 4;
 		config.HostName = playerName;
 		const char* envPassword = std::getenv("CCCP_LOBBY_TEST_PASSWORD");
-		config.Password = (envPassword && envPassword[0] != '\0') ? envPassword : "LobbyTestLock";
+		if (!envPassword || envPassword[0] == '\0') {
+			return fail("CCCP_LOBBY_TEST_PASSWORD not set");
+		}
+		std::string testPassword(envPassword);
+		if (testPassword.size() > RTE::NetCrypto::c_MaxPasswordBytes) {
+			RTE::NetCrypto::WipeString(testPassword);
+			return fail("CCCP_LOBBY_TEST_PASSWORD too long");
+		}
+		config.Password = testPassword;
+		RTE::NetCrypto::WipeString(testPassword);
 		if (!g_MultiplayerMan.StartHostingLobby(config)) {
+			RTE::NetCrypto::WipeString(config.Password);
 			return fail("StartHostingLobby failed");
 		}
+		RTE::NetCrypto::WipeString(config.Password);
 		const auto startTime = Clock::now();
 		bool admitted = false;
 		for (;;) {
@@ -1592,8 +1641,12 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 				}
 			}
 			if (current.RejectedJoins > 0) {
-				sleepMs(150);
-				g_MultiplayerMan.Poll();
+				// Hold the host briefly so the typed HandshakeReject frame is flushed/read before exit.
+				const auto holdStart = Clock::now();
+				while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - holdStart).count() < 1500) {
+					g_MultiplayerMan.Poll();
+					sleepMs(20);
+				}
 				break;
 			}
 			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 45000) {
@@ -1671,8 +1724,14 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 			g_MultiplayerMan.Poll();
 			if (g_MultiplayerMan.GetLobbySnapshot().RejectedJoins > 0) {
 				sawRejected = true;
-				sleepMs(250);
-				g_MultiplayerMan.Poll();
+				// Keep the host alive long enough for the rejected client to read the typed Full reject
+				// and for the holder to observe the close before this process exits (no close race).
+				// The holder stays connected until this process closes, so slot 1 is never freed early.
+				const auto holdStart = Clock::now();
+				while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - holdStart).count() < 3000) {
+					g_MultiplayerMan.Poll();
+					sleepMs(20);
+				}
 				break;
 			}
 			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 45000) {
@@ -1700,6 +1759,9 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 			g_MultiplayerMan.Poll();
 			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
 			if (current.LocalSlot < static_cast<uint8_t>(Players::MaxPlayerCount) && current.State == LobbyState::InLobby && !current.Slots[current.LocalSlot].PlayerName.empty()) {
+				// Marker used by Tools/net_lobby_test.py to launch the late client only after this holder
+				// is admitted (removes the startup race where either client could take the only slot).
+				std::cout << "LOBBY_TEST_READY client-hold joined" << std::endl;
 				break;
 			}
 			if (current.State == LobbyState::Error || g_MultiplayerMan.HasFatalError()) {
@@ -1719,7 +1781,13 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 			if (current.State == LobbyState::Error || g_MultiplayerMan.HasFatalError()) {
 				return pass("host-closed");
 			}
-			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 20000) {
+			// Hold the only remote slot until the host closes (host-full exits 3 s after it rejects the
+			// late client). The late client's cold data load takes 17-24 s before it connects, so a
+			// short hold released slot 1 early and admitted the late client instead of rejecting it
+			// (P2 `full_late` flake). Keep the holder alive well past the late client's cold-start
+			// bound (150 s guard; test teardown kills the holder after the scenario, and the lobby
+			// test's 240 s overall budget still applies).
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 150000) {
 				break;
 			}
 			sleepMs(10);
@@ -2016,9 +2084,10 @@ int main(int argc, char** argv) {
 	}
 
 	g_MultiplayerMan.Configure(s_NetConfig);
+	RTE::NetCrypto::WipeString(s_NetConfig.Password);
 
 	if (s_NetSelfTest) {
-		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz, s_NetSelfTestManifest, s_NetSelfTestModSync);
+		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz, s_NetSelfTestManifest, s_NetSelfTestModSync, s_NetSelfTestSecurity);
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
@@ -2075,9 +2144,7 @@ int main(int argc, char** argv) {
 			const Entity* activityPreset = g_PresetMan.GetEntityPreset(s_NetConfig.ActivityType, s_NetConfig.ActivityName);
 			const Activity* networkActivityPreset = dynamic_cast<const Activity*>(activityPreset);
 			std::string netActivityError;
-			if (s_NetConfig.RequireEncryption) {
-				netActivityError = "encryption required (-require-encryption) is not supported until Phase 9";
-			} else if (!activityPreset) {
+			if (!activityPreset) {
 				netActivityError = "activity preset '" + s_NetConfig.ActivityType + "' '" + s_NetConfig.ActivityName + "' not found";
 			} else if (!networkActivityPreset) {
 				netActivityError = "preset '" + s_NetConfig.ActivityType + "' '" + s_NetConfig.ActivityName + "' is not an Activity";
@@ -2108,6 +2175,7 @@ int main(int argc, char** argv) {
 					hostConfig.MaxPlayers = s_NetConfig.Humans;
 					hostConfig.RequireEncryption = s_NetConfig.RequireEncryption;
 					hostConfig.InputLogPath = s_NetConfig.InputLogPath;
+					// (Phase 9 password is read from CCCP_NET_PASSWORD below; never from argv/logs.)
 					hostConfig.AllowModSync = s_NetConfig.AllowModSync;
 					hostConfig.HostName = s_NetConfig.PlayerName.empty() ? "Host" : s_NetConfig.PlayerName;
 					hostConfig.ActivityType = s_NetConfig.ActivityType;
@@ -2118,16 +2186,28 @@ int main(int argc, char** argv) {
 					std::string envPassword;
 					if (const char* envPasswordValue = std::getenv("CCCP_NET_PASSWORD")) {
 						if (envPasswordValue[0] != '\0') {
-							envPassword = envPasswordValue;
+							envPassword.assign(envPasswordValue);
 						}
+					}
+					if (envPassword.size() > RTE::NetCrypto::c_MaxPasswordBytes) {
+						RTE::NetCrypto::WipeString(envPassword);
+						std::cerr << "NET ERROR: network password from environment exceeds " << RTE::NetCrypto::c_MaxPasswordBytes << " bytes" << std::endl;
+						s_NetActivityStartFailed = true;
+						System::SetQuit();
+					}
+					if (hostConfig.AllowModSync && (hostConfig.RequireEncryption || !envPassword.empty())) {
+						RTE::NetCrypto::WipeString(envPassword);
+						hostConfig.Password.clear();
+						std::cerr << "NET ERROR: mod sync cannot be combined with encryption or a password (secure mode)" << std::endl;
+						s_NetActivityStartFailed = true;
+						System::SetQuit();
 					}
 					hostConfig.Password = envPassword;
 					const bool hasPassword = !envPassword.empty();
-					for (char& character: envPassword) {
-						character = '\0';
-					}
-					envPassword.clear();
-					if (!g_MultiplayerMan.StartHostingLobby(hostConfig)) {
+					RTE::NetCrypto::WipeString(envPassword);
+					if (s_NetActivityStartFailed) {
+						RTE::NetCrypto::WipeString(hostConfig.Password);
+					} else if (!g_MultiplayerMan.StartHostingLobby(hostConfig)) {
 						const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
 						const std::string detail = snapshot.ErrorDetail.empty() ? "failed to start dedicated host" : snapshot.ErrorDetail;
 						std::cerr << "NET ERROR: " << detail << std::endl;
@@ -2135,15 +2215,12 @@ int main(int argc, char** argv) {
 						s_NetActivityStartFailed = true;
 						System::SetQuit();
 					} else {
-						RTE::NetLog::Instance().LogFields(0, "dedicated_host_start", {{"port", std::to_string(s_NetConfig.Port)}, {"slots", std::to_string(static_cast<int>(s_NetConfig.Slots))}, {"maxplayers", std::to_string(static_cast<int>(s_NetConfig.Humans))}, {"autostart", s_NetConfig.AutoStart ? "1" : "0"}, {"password", hasPassword ? "required" : "none"}, {"activity", s_NetConfig.ActivityType + "/" + s_NetConfig.ActivityName}});
+						RTE::NetLog::Instance().LogFields(0, "dedicated_host_start", {{"port", std::to_string(s_NetConfig.Port)}, {"slots", std::to_string(static_cast<int>(s_NetConfig.Slots))}, {"maxplayers", std::to_string(static_cast<int>(s_NetConfig.Humans))}, {"autostart", s_NetConfig.AutoStart ? "1" : "0"}, {"login", hasPassword ? "required" : "none"}, {"encryption_required", s_NetConfig.RequireEncryption ? "1" : "0"}, {"activity", s_NetConfig.ActivityType + "/" + s_NetConfig.ActivityName}});
 						if (!s_NetConfig.InputLogPath.empty()) {
 							g_MultiplayerMan.StartInputLogRecording(s_NetConfig.InputLogPath);
 						}
 					}
-					for (char& character: hostConfig.Password) {
-						character = '\0';
-					}
-					hostConfig.Password.clear();
+					RTE::NetCrypto::WipeString(hostConfig.Password);
 				} else {
 					g_MultiplayerMan.Start();
 				}

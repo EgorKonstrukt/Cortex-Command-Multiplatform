@@ -31,19 +31,19 @@ GUITextPanel::GUITextPanel(GUIManager* Manager) :
 
 GUITextPanel::GUITextPanel() :
     GUIPanel(),
-	m_FontSelectColor(0),
-	m_Text(""),
-	m_Locked(false),
-	m_WidthMargin(3),
-	m_HeightMargin(0),
-	m_CursorX(m_CursorY = 0),
-	m_CursorIndex(0),
-	m_StartIndex(0),
-	m_GotSelection(false),
-	m_SelectedColorIndex(0),
-	m_MaxTextLength(0),
-	m_NumericOnly(false),
-	m_MaxNumericValue(0) {
+    m_FontSelectColor(0),
+    m_Text(""),
+    m_Locked(false),
+    m_WidthMargin(3),
+    m_HeightMargin(0),
+    m_CursorX(m_CursorY = 0),
+    m_CursorIndex(0),
+    m_StartIndex(0),
+    m_GotSelection(false),
+    m_SelectedColorIndex(0),
+    m_MaxTextLength(0),
+    m_NumericOnly(false),
+    m_MaxNumericValue(0) {
 
 	m_Font = nullptr;
 	m_CursorColor = 0;
@@ -108,6 +108,11 @@ void GUITextPanel::Draw(GUIScreen* Screen) {
 	Screen->GetBitmap()->SetClipRect(GetRect());
 
 	std::string Text = m_Text.substr(m_StartIndex);
+	if (m_PasswordMask) {
+		for (char& character: Text) {
+			character = '*';
+		}
+	}
 
 	// Draw the text
 	m_Font->SetColor(m_FontColor);
@@ -559,6 +564,21 @@ std::string GUITextPanel::GetSelectionText() const {
 		return "";
 	}
 	return m_Text.substr(Start, End - Start);
+}
+
+void GUITextPanel::WipeText() {
+	if (!m_Text.empty()) {
+		volatile char* bytes = m_Text.data();
+		for (size_t index = 0; index < m_Text.size(); ++index) {
+			bytes[index] = '\0';
+		}
+		m_Text.clear();
+	}
+	m_GotSelection = false;
+	m_CursorIndex = 0;
+	m_StartIndex = 0;
+	m_CursorX = 0;
+	SendSignal(Changed, 0);
 }
 
 void GUITextPanel::SetText(const std::string& Text) {

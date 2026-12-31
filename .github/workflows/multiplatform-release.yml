@@ -194,7 +194,7 @@ jobs:
           (
             cd "$STAGE"
             timeout 300 xvfb-run -a ./CortexCommand -headless -selftest
-            timeout 120 xvfb-run -a ./CortexCommand -headless -netselftest --fuzz
+            timeout 600 xvfb-run -a ./CortexCommand -headless -netselftest --fuzz --manifest --modsync --security
           )
           # The self-test may create runtime files; keep them out of the release tarball.
           rm -rf "${STAGE}/Userdata" "${STAGE}/Screenshots"

@@ -32,7 +32,8 @@ namespace RTE {
 		bool LobbyMode = false; //!< Phase 6 manual lobby mode (host start from lobby; deferred scenario selection).
 		bool DedicatedHost = false; //!< Phase 7 `-host` dedicated headless host mode (lobby/autostart).
 		bool AutoStart = false; //!< Dedicated host starts the lobby match once configured clients are connected.
-		bool RequireEncryption = false; //!< `-require-encryption` placeholder (fails closed until Phase 9).
+		bool RequireEncryption = false; //!< `-require-encryption` Phase 9: host requires AEAD control + UDP MAC (rejects plaintext clients).
+		std::string Password; //!< Phase 9 in-memory password from env/UI only (never logged/persisted/argv).
 		std::string InputLogPath; //!< `-net-record-input <path>` host input log output path.
 		bool AllowModSync = false; //!< Phase 8 `-net-sync-mods`: host offers explicit opt-in verified mod sync on digest mismatch.
 	};
@@ -76,7 +77,8 @@ namespace RTE {
 		ProtocolError = 11,
 		ShuttingDown = 12,
 		HostLost = 13,
-		StartFailed = 14
+		StartFailed = 14,
+		EncryptionRequired = 15
 	};
 
 	/// One lobby roster slot as rendered by the lobby UI.
@@ -101,6 +103,9 @@ namespace RTE {
 		bool Started = false;
 		bool MatchRunning = false;
 		bool PasswordRequired = false;
+		bool EncryptionRequired = false; //!< Phase 9 host configured/policy requires encryption (configured, not necessarily active yet).
+		bool Encrypted = false; //!< Phase 9 AEAD control + UDP MAC session active for an established peer/self (active fact).
+		bool PasswordAuthenticated = false; //!< Phase 9 password challenge-response succeeded on an established session (active fact; host authenticates only in password mode).
 		uint8_t LocalSlot = 0;
 		uint8_t MaxPlayers = 2;
 		uint8_t TotalSlots = 2;
@@ -160,8 +165,8 @@ namespace RTE {
 	};
 
 	/// Host lobby setup configuration (password is in memory only; never logged or persisted).
-	/// The GUI leaves Password empty (password protection UI/authentication arrives in Phase 9);
-	/// headless tests and internal API callers may set it to exercise the typed PasswordRequired path.
+	/// Phase 9: a non-empty Password enables challenge-response authentication and secure (AEAD) mode;
+	/// RequireEncryption can also require encryption without a password.
 	struct LobbyHostConfig {
 		uint16_t Port = 47600;
 		uint8_t MaxPlayers = 16; //!< Desired human peers including host (2..TotalSlots); legacy lobby GUI uses this as total slots when TotalSlots==0.
@@ -173,7 +178,7 @@ namespace RTE {
 		std::string ScenarioName = "Net Test Arena";
 		bool DedicatedHost = false; //!< Phase 7 dedicated headless host mode.
 		bool AutoStart = false; //!< Dedicated host autostarts when configured clients connect.
-		bool RequireEncryption = false; //!< `-require-encryption` preserved into launch config (fails closed until Phase 9).
+		bool RequireEncryption = false; //!< Phase 9: require AEAD control + UDP MAC (rejects plaintext clients with EncryptionRequired).
 		std::string InputLogPath; //!< `-net-record-input <path>` preserved into launch config.
 		bool AllowModSync = false; //!< Phase 8: host offers opt-in verified mod sync to mismatched clients.
 	};
@@ -183,6 +188,7 @@ namespace RTE {
 		std::string Address; //!< "ip" or "ip:port".
 		uint16_t DefaultPort = 47600;
 		std::string PlayerName;
+		std::string Password; //!< Phase 9 in-memory join password (challenge-response proof; never sent on wire/logged).
 		std::string ActivityType = "NetGameActivity";
 		std::string ActivityName = "Net Test";
 		std::string ScenarioName = "Net Test Arena";
@@ -292,6 +298,10 @@ namespace RTE {
 			bool ReplayMismatch = false;
 			uint32_t ReplayTicks = 0;
 			bool DedicatedHost = false;
+			bool Encrypted = false; //!< Phase 9 secure session (AEAD control + UDP MAC) active for an established peer/self.
+			bool PasswordAuthenticated = false; //!< Phase 9 password challenge-response succeeded (active; host authenticated only in password mode).
+			bool PasswordRequired = false; //!< Phase 9 local/host policy configured a password (configured, not active state).
+			bool EncryptionRequired = false; //!< Phase 9 local/host policy requires encryption (configured, not active state).
 			uint64_t BytesSent = 0;
 			uint64_t BytesReceived = 0;
 			uint64_t ReplayFinalHash = 0;

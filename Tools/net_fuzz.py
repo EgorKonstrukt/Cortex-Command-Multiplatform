@@ -21,6 +21,7 @@ from pathlib import Path
 from net_lockstep_test import launch_process, pick_shared_port, stop_process, tail, write_test_settings
 
 MAGIC = 0x504E4343
+PROTOCOL_VERSION = 2
 
 
 def build_tcp_probes(rng):
@@ -50,11 +51,11 @@ def build_udp_probes(rng):
     probes.append(b"A" * 1500)
     probes.append(b"B" * 3000)
     # Valid UDP header, unknown type.
-    probes.append(struct.pack("<IHHI", MAGIC, 1, 0x7777, 1) + b"x")
+    probes.append(struct.pack("<IHHI", MAGIC, PROTOCOL_VERSION, 0x7777, 1) + b"x")
     # Valid UDP header, InputPacket, malformed bundle payloads (asserted/established handler).
-    probes.append(struct.pack("<IHHI", MAGIC, 1, 0x0001, 1))
-    probes.append(struct.pack("<IHHI", MAGIC, 1, 0x0001, 1) + b"\xFF" * 20)
-    probes.append(struct.pack("<IHHI", MAGIC, 1, 0x0001, 1) + struct.pack("<IHBB", 5, 0xFFFF, 0, 0) + b"\x00" * 48)
+    probes.append(struct.pack("<IHHI", MAGIC, PROTOCOL_VERSION, 0x0001, 1))
+    probes.append(struct.pack("<IHHI", MAGIC, PROTOCOL_VERSION, 0x0001, 1) + b"\xFF" * 20)
+    probes.append(struct.pack("<IHHI", MAGIC, PROTOCOL_VERSION, 0x0001, 1) + struct.pack("<IHBB", 5, 0xFFFF, 0, 0) + b"\x00" * 48)
     for _ in range(16):
         size = rng.randrange(0, 1400)
         probes.append(bytes(rng.randrange(0, 256) for _ in range(size)))
