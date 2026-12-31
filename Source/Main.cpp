@@ -57,6 +57,7 @@
 #include "InputScript.h"
 #include "SelfTest.h"
 #include "NetSelfTest.h"
+#include "NetLog.h"
 #include "SimConfig.h"
 #include "MultiplayerMan.h"
 #include "NetGameActivity.h"
@@ -86,7 +87,9 @@ FILE __iob_func[3] = {*stdin, *stdout, *stderr};
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -131,6 +134,26 @@ static bool s_NetSelfTest = false;
 static std::string s_LobbyTestRole;
 
 /// <summary>
+/// Phase 7: whether `-netselftest --fuzz` bounded deterministic fuzz vectors were requested.
+/// </summary>
+static bool s_NetSelfTestFuzz = false;
+
+/// <summary>
+/// Phase 7: structured network log path (`-net-log <path>`), empty when disabled.
+/// </summary>
+static std::string s_NetLogPath;
+
+/// <summary>
+/// Phase 7: headless input log replay path (`-net-replay <path>`), empty when not requested.
+/// </summary>
+static std::string s_NetReplayPath;
+
+/// <summary>
+/// Phase 7: dedicated headless host mode (`-host`).
+/// </summary>
+static bool s_DedicatedHostMode = false;
+
+/// <summary>
 /// Optional file path written when this process reaches the end of main (used by the Android determinism harness).
 /// </summary>
 static std::string s_CompletionMarkerPath;
@@ -139,6 +162,93 @@ static std::string s_CompletionMarkerPath;
 /// Direct-IP lockstep networking launch configuration parsed from early command-line arguments.
 /// </summary>
 static NetLaunchConfig s_NetConfig;
+
+/// <summary>
+/// CLI conflict/validation flags tracked during early argument parsing.
+/// </summary>
+static bool s_SawDedicatedHostArg = false;
+static bool s_SawNetHostArg = false;
+static bool s_SawNetSlotsArg = false;
+static bool s_SawNetHumansArg = false;
+
+/// <summary>
+/// Replay start failure detail captured before the MultiplayerMan state is reset/destroyed (printed on failure).
+/// </summary>
+static std::string s_ReplayStartError;
+
+/// <summary>
+/// Minimal graceful termination flag set by SIGINT/SIGTERM (and Windows console ctrl handler) and polled by
+/// the main loops; handlers never touch engine state or log.
+/// </summary>
+static volatile std::sig_atomic_t s_TerminationSignalRequested = 0;
+
+/// <summary>
+/// Whether signal-triggered quit handling already sent the End request, and its deadline.
+/// </summary>
+static bool s_TerminationQuitHandled = false;
+static std::chrono::steady_clock::time_point s_TerminationQuitStart{};
+
+/// <summary>
+/// In-game network confirmation state (two-press keyboard confirmation for surrender/end).
+/// </summary>
+enum class NetConfirmAction : uint8_t {
+	None = 0,
+	Surrender = 1,
+	End = 2
+};
+static NetConfirmAction s_NetConfirmAction = NetConfirmAction::None;
+static uint64_t s_NetConfirmDeadlineMs = 0;
+
+/// <summary>
+/// Signal/console handler: only records the request (async-signal-safe).
+/// </summary>
+extern "C" void HandleTerminationSignal(int) {
+	s_TerminationSignalRequested = 1;
+}
+
+#ifdef _WIN32
+static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+	if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+		s_TerminationSignalRequested = 1;
+		return TRUE;
+	}
+	return FALSE;
+}
+#endif
+
+/// <summary>
+/// Installs minimal graceful termination signal/console handlers.
+/// </summary>
+static void InstallTerminationSignalHandlers() {
+	std::signal(SIGINT, HandleTerminationSignal);
+	std::signal(SIGTERM, HandleTerminationSignal);
+#ifdef _WIN32
+	SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+#endif
+}
+
+/// <summary>
+/// Polls the async termination flag on the main thread and requests a clean host End when a net match runs.
+/// </summary>
+static void PollTerminationSignal(bool netMode) {
+	if (!s_TerminationSignalRequested) {
+		return;
+	}
+	if (!s_TerminationQuitHandled) {
+		s_TerminationQuitHandled = true;
+		s_TerminationQuitStart = std::chrono::steady_clock::now();
+		if (netMode && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive()) {
+			g_MultiplayerMan.RequestMatchEnd();
+		}
+	}
+	const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s_TerminationQuitStart).count();
+	const bool gracefulDone = !netMode || !g_MultiplayerMan.IsMatchRunning() || elapsedMs > 2000;
+	if (gracefulDone) {
+		System::SetQuit(true);
+		s_TerminationSignalRequested = 0;
+		s_TerminationQuitHandled = false;
+	}
+}
 
 /// <summary>
 /// Whether launching the network Activity failed in the main loop.
@@ -336,6 +446,76 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 		} else if (currentArg == "-netselftest") {
 			s_NetSelfTest = true;
 			System::EnableHeadlessMode();
+		} else if (currentArg == "--fuzz" || currentArg == "-fuzz") {
+			s_NetSelfTestFuzz = true;
+		} else if (currentArg == "-host") {
+			if (s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Client)) {
+				std::cerr << "Cannot combine -host and -net-join" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			if (s_SawNetHostArg) {
+				std::cerr << "Cannot combine -host and -net-host" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			s_SawDedicatedHostArg = true;
+			s_DedicatedHostMode = true;
+			s_NetConfig.Enabled = true;
+			s_NetConfig.Mode = static_cast<uint8_t>(MultiplayerMan::Mode::Host);
+			s_NetConfig.LobbyMode = true;
+			s_NetConfig.DedicatedHost = true;
+			System::EnableHeadlessMode();
+		} else if (currentArg == "-port") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			uint32_t port = 0;
+			if (!ParseUnsignedArgument(argValue[++i], 1, 65535, port)) {
+				std::cerr << "Invalid value for -port (expected 1..65535)" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			s_NetConfig.Port = static_cast<uint16_t>(port);
+			s_NetConfig.HostPortExplicit = true;
+		} else if (currentArg == "-maxplayers") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			uint32_t maxPlayers = 0;
+			if (!ParseUnsignedArgument(argValue[++i], 2, 16, maxPlayers)) {
+				std::cerr << "Invalid value for -maxplayers (expected 2..16)" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			// -maxplayers is the human peer cap only; -net-slots alone sets total slots. Slot layout is
+			// resolved after parsing (dedicated default 16; grow only when -net-slots was not given) so
+			// `-net-slots 4 -maxplayers 8` and `-maxplayers 8 -net-slots 4` behave identically.
+			s_NetConfig.Humans = static_cast<uint8_t>(maxPlayers);
+		} else if (currentArg == "-autostart") {
+			s_NetConfig.AutoStart = true;
+		} else if (currentArg == "-activity") {
+			if (i + 3 >= argCount) {
+				missingValue(currentArg);
+			}
+			s_NetConfig.ActivityType = argValue[i + 1];
+			s_NetConfig.ActivityName = argValue[i + 2];
+			s_NetConfig.ScenarioName = argValue[i + 3];
+			i += 3;
+		} else if (currentArg == "-net-log") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			s_NetLogPath = argValue[++i];
+		} else if (currentArg == "-net-replay") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			s_NetReplayPath = argValue[++i];
+			System::EnableHeadlessMode();
+		} else if (currentArg == "-net-record-input") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			s_NetConfig.InputLogPath = argValue[++i];
+		} else if (currentArg == "-require-encryption") {
+			s_NetConfig.RequireEncryption = true;
 		} else if (currentArg == "-net-lobby-test") {
 			if (lastArg) {
 				missingValue(currentArg);
@@ -347,6 +527,11 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 				std::cerr << "Cannot combine -net-host and -net-join" << std::endl;
 				std::exit(EXIT_FAILURE);
 			}
+			if (s_SawDedicatedHostArg) {
+				std::cerr << "Cannot combine -host and -net-host" << std::endl;
+				std::exit(EXIT_FAILURE);
+			}
+			s_SawNetHostArg = true;
 			s_NetConfig.Enabled = true;
 			s_NetConfig.Mode = static_cast<uint8_t>(MultiplayerMan::Mode::Host);
 			if (!lastArg && !argValue[i + 1][0]) {
@@ -391,6 +576,7 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 				std::exit(EXIT_FAILURE);
 			}
 			s_NetConfig.Slots = static_cast<uint8_t>(slots);
+			s_SawNetSlotsArg = true;
 		} else if (currentArg == "-net-humans") {
 			if (lastArg) {
 				missingValue(currentArg);
@@ -401,6 +587,7 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 				std::exit(EXIT_FAILURE);
 			}
 			s_NetConfig.Humans = static_cast<uint8_t>(humans);
+			s_SawNetHumansArg = true;
 		} else if (currentArg == "-net-name") {
 			if (lastArg) {
 				missingValue(currentArg);
@@ -455,6 +642,51 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 			}
 		}
 	}
+
+	if (s_NetConfig.RequireEncryption) {
+		// Fail closed even when no networking flag is present (never silently ignored).
+		std::cerr << "NET ERROR: encryption required (-require-encryption) is not supported until Phase 9" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
+	if (s_NetConfig.AutoStart && !s_DedicatedHostMode) {
+		std::cerr << "-autostart requires dedicated host mode (-host)" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
+	if (!s_LobbyTestRole.empty() && s_SawDedicatedHostArg) {
+		std::cerr << "Cannot combine -net-lobby-test with -host" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
+	if (s_DedicatedHostMode) {
+		// Dedicated -host default: 16 logical slots unless -net-slots requested an explicit layout.
+		// -maxplayers only caps human peers and never changes Slots (order-independent CLI).
+		if (!s_SawNetSlotsArg) {
+			s_NetConfig.Slots = 16;
+		}
+	}
+	if (s_NetConfig.Humans > s_NetConfig.Slots) {
+		if (!s_SawNetSlotsArg) {
+			// No explicit -net-slots: grow total slots to fit the requested humans (-net-humans/-maxplayers).
+			s_NetConfig.Slots = s_NetConfig.Humans;
+		} else {
+			std::cerr << "Invalid network slot layout: humans (" << static_cast<int>(s_NetConfig.Humans) << ") exceed total slots (" << static_cast<int>(s_NetConfig.Slots) << ")" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+	}
+
+	if (!s_NetReplayPath.empty()) {
+		if (s_NetConfig.Enabled || s_DedicatedHostMode) {
+			std::cerr << "Cannot combine -net-replay with host/join networking flags" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+		uint32_t replaySeed = 0;
+		std::string replayError;
+		if (!MultiplayerMan::ReadInputLogSeed(s_NetReplayPath, replaySeed, replayError)) {
+			std::cerr << "NET ERROR: failed to read input log seed: " << replayError << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+		SetRNGSeedOffset(replaySeed);
+		s_SeedSpecified = true;
+	}
 }
 
 /// <summary>
@@ -505,15 +737,69 @@ void HandleMainArgs(int argCount, char** argValue) {
 				g_ActivityMan.SetSaveGameToLaunch(argValue[++i]);
 				launchModeSet = true;
 			} else if (i + 3 < argCount && currentArg == "-activity") {
-				g_ActivityMan.SetActivityToLaunch(argValue[i + 1], argValue[i + 2], argValue[i + 3]);
+				// Never pre-arm a local Activity for net sessions/dedicated host/replay: the network/lobby
+				// start barrier (or replay StartActivityPending) launches the activity once configured.
+				if (!s_NetConfig.Enabled && !s_DedicatedHostMode && s_NetReplayPath.empty()) {
+					g_ActivityMan.SetActivityToLaunch(argValue[i + 1], argValue[i + 2], argValue[i + 3]);
+					launchModeSet = true;
+				}
 				i += 3;
-				launchModeSet = true;
 			}
 		}
 		++i;
 	}
 	if (launchModeSet) {
 		g_SettingsMan.SetSkipIntro(true);
+	}
+}
+
+/// <summary>
+/// Sets a short confirmation prompt on the live NetGameActivity overlay (palette-safe screen 0 text).
+/// </summary>
+static void SetNetConfirmPrompt(const std::string& prompt) {
+	if (auto* netActivity = dynamic_cast<NetGameActivity*>(g_ActivityMan.GetActivity())) {
+		netActivity->SetConfirmPrompt(prompt);
+	}
+}
+
+/// <summary>
+/// Clears any pending in-game network confirmation state and overlay prompt.
+/// </summary>
+static void ClearNetConfirmation() {
+	s_NetConfirmAction = NetConfirmAction::None;
+	s_NetConfirmDeadlineMs = 0;
+	SetNetConfirmPrompt("");
+}
+
+/// <summary>
+/// Two-press confirmation for network Surrender/End (keyboard F8/F9). First press arms within 3 s.
+/// </summary>
+static void HandleNetConfirmAction(NetConfirmAction action) {
+	if (!g_MultiplayerMan.IsNetRequested() || !g_MultiplayerMan.IsMatchRunning() || g_MultiplayerMan.IsReplayActive()) {
+		return;
+	}
+	const uint64_t nowMs = RTE::NetLog::GetMonotonicMs();
+	if (s_NetConfirmAction == action && nowMs <= s_NetConfirmDeadlineMs) {
+		const NetConfirmAction confirmed = action;
+		ClearNetConfirmation();
+		if (confirmed == NetConfirmAction::Surrender) {
+			g_MultiplayerMan.RequestSurrender();
+		} else {
+			g_MultiplayerMan.RequestMatchEnd();
+		}
+		return;
+	}
+	s_NetConfirmAction = action;
+	s_NetConfirmDeadlineMs = nowMs + 3000ULL;
+	SetNetConfirmPrompt(action == NetConfirmAction::Surrender ? "Press F8 again to confirm SURRENDER" : "Press F9 again to confirm END MATCH");
+}
+
+/// <summary>
+/// Expires an armed confirmation prompt after its 3 s window.
+/// </summary>
+static void PollNetConfirmationTimeout() {
+	if (s_NetConfirmAction != NetConfirmAction::None && RTE::NetLog::GetMonotonicMs() > s_NetConfirmDeadlineMs) {
+		ClearNetConfirmation();
 	}
 }
 
@@ -533,12 +819,29 @@ void PollSDLEvents() {
 			case SDL_EVENT_KEY_DOWN:
 				if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
+				} else if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive()) {
+					ClearNetConfirmation();
+					if (g_MultiplayerMan.IsMatchPaused()) {
+						g_MultiplayerMan.RequestHostResume();
+					} else {
+						g_MultiplayerMan.RequestHostPause();
+					}
+				} else if (!sdlEvent.key.repeat && sdlEvent.key.key == SDLK_F8 && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive() && !g_MenuMan.GetIsInMenuScreen()) {
+					HandleNetConfirmAction(NetConfirmAction::Surrender);
+				} else if (!sdlEvent.key.repeat && sdlEvent.key.key == SDLK_F9 && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive() && !g_MenuMan.GetIsInMenuScreen()) {
+					HandleNetConfirmAction(NetConfirmAction::End);
 				}
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
 			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 				if (sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
+				} else if ((sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_START) && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive()) {
+					if (g_MultiplayerMan.IsMatchPaused()) {
+						g_MultiplayerMan.RequestHostResume();
+					} else {
+						g_MultiplayerMan.RequestHostPause();
+					}
 				}
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
@@ -591,8 +894,13 @@ void RunMenuLoop() {
 	s_NetCancelRequested = false;
 
 	while (!System::IsSetToQuit()) {
+		PollTerminationSignal(false);
+		if (System::IsSetToQuit()) {
+			break;
+		}
 		g_WindowMan.ClearBackbuffer();
 		PollSDLEvents();
+		PollNetConfirmationTimeout();
 
 		g_WindowMan.Update();
 
@@ -685,6 +993,12 @@ void RunGameLoop() {
 	while (!System::IsSetToQuit()) {
 		PROFILE_SCOPE("Game Loop");
 
+		PollTerminationSignal(g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsReplayActive());
+		if (System::IsSetToQuit()) {
+			break;
+		}
+		PollNetConfirmationTimeout();
+
 		bool serverUpdated = false;
 		updateStartTime = g_TimerMan.GetAbsoluteTime();
 
@@ -744,6 +1058,13 @@ void RunGameLoop() {
 							std::cerr << message << std::endl;
 							g_ConsoleMan.PrintString(message);
 							g_ConsoleMan.SetEnabled(true);
+						}
+						System::SetQuit();
+						netQuitRequested = true;
+					} else if (netStatus.MatchEnded) {
+						RTE::NetLog::Instance().LogFields(netStatus.CompletedSimTicks, "match_ended_exit", {{"mode", netStatus.ReplayActive ? "replay" : "match"}, {"ticks", std::to_string(netStatus.CompletedSimTicks)}});
+						if (auto* netActivity = dynamic_cast<NetGameActivity*>(g_ActivityMan.GetActivity())) {
+							netActivity->EndForNetworkFault();
 						}
 						System::SetQuit();
 						netQuitRequested = true;
@@ -940,6 +1261,33 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 		}
 		return true;
 	};
+	auto waitForMatchEnded = [&](int tickLimit, int timeoutMs) -> bool {
+		int extraTicks = 0;
+		const auto startTime = Clock::now();
+		while (!g_MultiplayerMan.IsMatchEnded()) {
+			g_MultiplayerMan.Poll();
+			if (g_MultiplayerMan.IsMatchEnded()) {
+				break;
+			}
+			if (g_MultiplayerMan.IsTickReady()) {
+				if (extraTicks >= tickLimit) {
+					return false;
+				}
+				if (!g_MultiplayerMan.BeginSimTick()) {
+					return false;
+				}
+				g_MultiplayerMan.OnSimTickCompleted();
+				++extraTicks;
+				continue;
+			}
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			sleepMs(2);
+		}
+		return true;
+	};
 	auto pass = [&](const std::string& detail) {
 		std::cout << "LOBBY_TEST_PASS " << role << " " << detail << std::endl;
 		return true;
@@ -1073,13 +1421,14 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 		if (!g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName)) {
 			return fail("start activity request missing");
 		}
-		// Bounded post-tick hold so the client can finish and exit before the host closes the session.
-		const auto holdStart = Clock::now();
-		while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - holdStart).count() < 1000) {
-			g_MultiplayerMan.Poll();
-			sleepMs(10);
+		// Loopback End-order exchange: host issues End, both peers apply it at the tick barrier and report match_end.
+		if (!g_MultiplayerMan.RequestMatchEnd()) {
+			return fail("RequestMatchEnd failed");
 		}
-		return pass("ticks=5");
+		if (!waitForMatchEnded(64, 15000)) {
+			return fail("host did not reach applied MatchEnded");
+		}
+		return pass("ticks=5 end=1");
 	}
 
 	if (role == "client") {
@@ -1170,8 +1519,10 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 		std::string activityType;
 		std::string activityName;
 		g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName);
-		g_MultiplayerMan.Poll();
-		return pass("ticks=5");
+		if (!waitForMatchEnded(64, 15000)) {
+			return fail("client did not observe applied MatchEnded");
+		}
+		return pass("ticks=5 end=1");
 	}
 
 	if (role == "host-password") {
@@ -1389,8 +1740,13 @@ int main(int argc, char** argv) {
 	// argv[0] actually unreliable for exe path and name, because of course, why would it be, why would anything be simple and make sense.
 	// Just use it anyway until some dumb edge case pops up and it becomes a problem.
 	System::Initialize(argv[0]);
+	InstallTerminationSignalHandlers();
 
 	HandleEarlyMainArgs(argc, argv);
+
+	if (!s_NetLogPath.empty()) {
+		RTE::NetLog::Instance().Configure(s_NetLogPath);
+	}
 
 	// This comes after the early arguments because the seed can be set by them, and before the managers because the Lua states get their seeds from it.
 	SeedRNG();
@@ -1413,7 +1769,7 @@ int main(int argc, char** argv) {
 	g_MultiplayerMan.Configure(s_NetConfig);
 
 	if (s_NetSelfTest) {
-		const bool netSelfTestPassed = NetSelfTest::Run();
+		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz);
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
@@ -1462,7 +1818,9 @@ int main(int argc, char** argv) {
 			const Entity* activityPreset = g_PresetMan.GetEntityPreset(s_NetConfig.ActivityType, s_NetConfig.ActivityName);
 			const Activity* networkActivityPreset = dynamic_cast<const Activity*>(activityPreset);
 			std::string netActivityError;
-			if (!activityPreset) {
+			if (s_NetConfig.RequireEncryption) {
+				netActivityError = "encryption required (-require-encryption) is not supported until Phase 9";
+			} else if (!activityPreset) {
 				netActivityError = "activity preset '" + s_NetConfig.ActivityType + "' '" + s_NetConfig.ActivityName + "' not found";
 			} else if (!networkActivityPreset) {
 				netActivityError = "preset '" + s_NetConfig.ActivityType + "' '" + s_NetConfig.ActivityName + "' is not an Activity";
@@ -1473,6 +1831,7 @@ int main(int argc, char** argv) {
 			}
 			if (!netActivityError.empty()) {
 				std::cerr << "NET ERROR: " << netActivityError << std::endl;
+				RTE::NetLog::Instance().Log(0, "net_start_error", "reason=" + RTE::NetLog::SanitizeValue(netActivityError, 180));
 				g_ConsoleMan.PrintString("NET ERROR: " + netActivityError);
 				g_ConsoleMan.SetEnabled(true);
 				s_NetActivityStartFailed = true;
@@ -1485,17 +1844,93 @@ int main(int argc, char** argv) {
 						outFrame = (localSlot >= Players::PlayerOne && localSlot < Players::MaxPlayerCount) ? scriptedFrames[localSlot] : scriptedFrames[Players::PlayerOne];
 					});
 				}
-				g_MultiplayerMan.Start();
+				if (s_DedicatedHostMode) {
+					LobbyHostConfig hostConfig;
+					hostConfig.Port = s_NetConfig.Port;
+					hostConfig.TotalSlots = s_NetConfig.Slots;
+					hostConfig.MaxPlayers = s_NetConfig.Humans;
+					hostConfig.RequireEncryption = s_NetConfig.RequireEncryption;
+					hostConfig.InputLogPath = s_NetConfig.InputLogPath;
+					hostConfig.HostName = s_NetConfig.PlayerName.empty() ? "Host" : s_NetConfig.PlayerName;
+					hostConfig.ActivityType = s_NetConfig.ActivityType;
+					hostConfig.ActivityName = s_NetConfig.ActivityName;
+					hostConfig.ScenarioName = s_NetConfig.ScenarioName;
+					hostConfig.DedicatedHost = true;
+					hostConfig.AutoStart = s_NetConfig.AutoStart;
+					std::string envPassword;
+					if (const char* envPasswordValue = std::getenv("CCCP_NET_PASSWORD")) {
+						if (envPasswordValue[0] != '\0') {
+							envPassword = envPasswordValue;
+						}
+					}
+					hostConfig.Password = envPassword;
+					const bool hasPassword = !envPassword.empty();
+					for (char& character: envPassword) {
+						character = '\0';
+					}
+					envPassword.clear();
+					if (!g_MultiplayerMan.StartHostingLobby(hostConfig)) {
+						const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
+						const std::string detail = snapshot.ErrorDetail.empty() ? "failed to start dedicated host" : snapshot.ErrorDetail;
+						std::cerr << "NET ERROR: " << detail << std::endl;
+						RTE::NetLog::Instance().Log(0, "host_start_error", "detail=" + RTE::NetLog::SanitizeValue(detail, 180));
+						s_NetActivityStartFailed = true;
+						System::SetQuit();
+					} else {
+						RTE::NetLog::Instance().LogFields(0, "dedicated_host_start", {{"port", std::to_string(s_NetConfig.Port)}, {"slots", std::to_string(static_cast<int>(s_NetConfig.Slots))}, {"maxplayers", std::to_string(static_cast<int>(s_NetConfig.Humans))}, {"autostart", s_NetConfig.AutoStart ? "1" : "0"}, {"password", hasPassword ? "required" : "none"}, {"activity", s_NetConfig.ActivityType + "/" + s_NetConfig.ActivityName}});
+						if (!s_NetConfig.InputLogPath.empty()) {
+							g_MultiplayerMan.StartInputLogRecording(s_NetConfig.InputLogPath);
+						}
+					}
+					for (char& character: hostConfig.Password) {
+						character = '\0';
+					}
+					hostConfig.Password.clear();
+				} else {
+					g_MultiplayerMan.Start();
+				}
+			}
+		} else if (!s_NetReplayPath.empty()) {
+			std::string replayError;
+			if (!g_MultiplayerMan.StartReplay(s_NetReplayPath, replayError)) {
+				s_ReplayStartError = replayError.empty() ? "replay start failed" : replayError;
+				std::cerr << "NET ERROR: replay failed: " << s_ReplayStartError << std::endl;
+				RTE::NetLog::Instance().LogFields(0, "error", {{"kind", "replay_start"}, {"detail", s_ReplayStartError}});
+				s_NetActivityStartFailed = true;
+				System::SetQuit();
 			}
 		}
 
-		if (!g_ActivityMan.Initialize()) {
-			if (!s_NetConfig.Enabled) {
+		// Net launch / dedicated host / replay always start their Activity through the network/replay start
+		// barrier; never pre-arm a local RestartActivity from -activity/-save flags before that barrier.
+		if (!s_NetConfig.Enabled && !s_DedicatedHostMode && s_NetReplayPath.empty()) {
+			if (!g_ActivityMan.Initialize()) {
 				RunMenuLoop();
 			}
 		}
 
 		RunGameLoop();
+
+		if (!s_NetReplayPath.empty()) {
+			const MultiplayerMan::Status replayStatus = g_MultiplayerMan.GetStatus();
+			const uint64_t finalHash = replayStatus.ReplayFinalHash;
+			const bool replayFailed = s_NetActivityStartFailed || !g_MultiplayerMan.IsReplayFinished() || g_MultiplayerMan.HasReplayMismatch() || g_MultiplayerMan.HasFatalError();
+			if (replayFailed) {
+				std::string replayDetail = s_ReplayStartError;
+				if (replayDetail.empty()) {
+					replayDetail = g_MultiplayerMan.GetReplayError();
+				}
+				if (replayDetail.empty()) {
+					replayDetail = replayStatus.ErrorDetail;
+				}
+				if (replayDetail.empty()) {
+					replayDetail = g_MultiplayerMan.IsReplayFinished() ? "unknown replay failure" : "replay did not reach recorded EndRecord.FinalTick";
+				}
+				std::cerr << "NET REPLAY FAILED ticks=" << replayStatus.CompletedSimTicks << " hash=" << finalHash << " detail=" << replayDetail << std::endl;
+			} else {
+				std::cout << "NET REPLAY OK ticks=" << replayStatus.CompletedSimTicks << " finalHash=" << finalHash << std::endl;
+			}
+		}
 	}
 
 	g_ThreadMan.GetPriorityThreadPool().wait_for_tasks();
@@ -1512,12 +1947,16 @@ int main(int argc, char** argv) {
 		}
 	}
 
+	// Capture network/replay failure state before DestroyManagers resets manager internals.
+	const bool replayFailedBeforeDestroy = !s_NetReplayPath.empty() && (s_NetActivityStartFailed || !g_MultiplayerMan.IsReplayFinished() || g_MultiplayerMan.HasReplayMismatch() || g_MultiplayerMan.HasFatalError());
+	const bool netFailed = s_NetActivityStartFailed || replayFailedBeforeDestroy || (g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.HasFatalError());
+
 	DestroyManagers();
+	RTE::NetLog::Instance().Shutdown();
 
 	allegro_exit();
 	SDL_Quit();
 
-	const bool netFailed = s_NetActivityStartFailed || (g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.HasFatalError());
 	int exitCode = (DeterminismChecker::HasDiverged() || netFailed) ? EXIT_FAILURE : EXIT_SUCCESS;
 	if (!s_CompletionMarkerPath.empty()) {
 		std::ofstream marker(s_CompletionMarkerPath, std::ios::out | std::ios::trunc);

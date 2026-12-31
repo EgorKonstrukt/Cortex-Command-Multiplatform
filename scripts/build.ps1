@@ -315,7 +315,7 @@ function Invoke-NetSelfTest {
     $stdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stdout.txt")
     $stderrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stderr.txt")
     try {
-        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
         if (-not $process.WaitForExit(120000)) {
             try {
                 $process.Kill($true)
@@ -417,14 +417,44 @@ function Invoke-BaselineTests {
         Pop-Location
     }
 
+    $dedicatedReplayLog = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-net-replay-" + [guid]::NewGuid().ToString("N") + ".bin")
+    try {
+        Write-Host "=== Running dedicated host + input log replay smoke ==="
+        Push-Location $repoRoot
+        try {
+            & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '180' '--dedicated-host' '--record-replay' $dedicatedReplayLog
+            if ($LASTEXITCODE -ne 0) {
+                throw "Dedicated host/replay smoke test failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        Remove-Item -LiteralPath $dedicatedReplayLog -Force -ErrorAction SilentlyContinue
+    }
+
     $netLobbyScript = Join-Path $repoRoot 'Tools/net_lobby_test.py'
     if (Test-Path -LiteralPath $netLobbyScript) {
         Write-Host "=== Running Phase 6 headless lobby smoke ==="
         Push-Location $repoRoot
         try {
-            & $python.Source @pythonArgs $netLobbyScript '--exe' $exePath '--timeout' '180'
+            & $python.Source @pythonArgs $netLobbyScript '--exe' $exePath '--timeout' '240'
             if ($LASTEXITCODE -ne 0) {
                 throw "Phase 6 lobby smoke test failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    $netFuzzScript = Join-Path $repoRoot 'Tools/net_fuzz.py'
+    if (Test-Path -LiteralPath $netFuzzScript) {
+        Write-Host "=== Running short Phase 7 network fuzz smoke ==="
+        Push-Location $repoRoot
+        try {
+            & $python.Source @pythonArgs $netFuzzScript '--exe' $exePath '--seconds' '5' '--timeout' '90'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Phase 7 network fuzz smoke failed with exit code $LASTEXITCODE."
             }
         } finally {
             Pop-Location

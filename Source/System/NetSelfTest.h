@@ -7,8 +7,9 @@ namespace RTE {
 
 	public:
 		/// Runs all network checks on local loopback/ephemeral ports and prints a per-check report.
+		/// @param includeFuzz Whether to additionally run extended Phase 7 bounded deterministic fuzz vectors (`--fuzz`).
 		/// @return Whether every check passed.
-		static bool Run();
+		static bool Run(bool includeFuzz = false);
 	};
 
 } // namespace RTE

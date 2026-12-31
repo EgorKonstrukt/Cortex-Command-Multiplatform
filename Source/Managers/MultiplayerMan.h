@@ -30,6 +30,10 @@ namespace RTE {
 		std::string ScenarioName = "Net Test Arena"; //!< Scenario/scene preset name.
 		uint64_t JoinTimeoutMs = 15000; //!< Lobby join/start timeout in milliseconds.
 		bool LobbyMode = false; //!< Phase 6 manual lobby mode (host start from lobby; deferred scenario selection).
+		bool DedicatedHost = false; //!< Phase 7 `-host` dedicated headless host mode (lobby/autostart).
+		bool AutoStart = false; //!< Dedicated host starts the lobby match once configured clients are connected.
+		bool RequireEncryption = false; //!< `-require-encryption` placeholder (fails closed until Phase 9).
+		std::string InputLogPath; //!< `-net-record-input <path>` host input log output path.
 	};
 
 	/// Per-slot roster metadata exposed to NetGameActivity (no transport types).
@@ -40,6 +44,7 @@ namespace RTE {
 		bool Remote = false;
 		uint8_t Team = 0;
 		uint8_t ColorIndex = 0;
+		uint8_t ControlMode = 0; //!< NetProtocol::SlotControlMode value: 0 Human, 1 AI (deterministic AI controller), 2 NoInput (controller disabled).
 		std::string PlayerName;
 	};
 
@@ -113,12 +118,17 @@ namespace RTE {
 	/// headless tests and internal API callers may set it to exercise the typed PasswordRequired path.
 	struct LobbyHostConfig {
 		uint16_t Port = 47600;
-		uint8_t MaxPlayers = 16;
+		uint8_t MaxPlayers = 16; //!< Desired human peers including host (2..TotalSlots); legacy lobby GUI uses this as total slots when TotalSlots==0.
+		uint8_t TotalSlots = 0; //!< Total active logical slots 2..16; 0 means use MaxPlayers (Phase 6 GUI default).
 		std::string HostName;
 		std::string Password;
 		std::string ActivityType = "NetGameActivity";
 		std::string ActivityName = "Net Test";
 		std::string ScenarioName = "Net Test Arena";
+		bool DedicatedHost = false; //!< Phase 7 dedicated headless host mode.
+		bool AutoStart = false; //!< Dedicated host autostarts when configured clients connect.
+		bool RequireEncryption = false; //!< `-require-encryption` preserved into launch config (fails closed until Phase 9).
+		std::string InputLogPath; //!< `-net-record-input <path>` preserved into launch config.
 	};
 
 	/// Client join configuration.
@@ -166,7 +176,16 @@ namespace RTE {
 		enum class Mode : uint8_t {
 			Offline = 0,
 			Host = 1,
-			Client = 2
+			Client = 2,
+			Replay = 3
+		};
+
+		/// Public match action request values (aligned with NetProtocol::MatchControlAction).
+		enum class MatchAction : uint8_t {
+			Pause = 0,
+			Resume = 1,
+			Surrender = 2,
+			End = 3
 		};
 
 		/// Snapshot of session/network status for overlays, logs and tests.
@@ -205,6 +224,30 @@ namespace RTE {
 			uint64_t LastChecksumHash = 0;
 			uint32_t WaitElapsedMs = 0;
 			bool StallDeadlineExceeded = false;
+			// Phase 7 hardening status.
+			bool Paused = false; //!< Match paused by a reliable MatchControlOrder.
+			uint8_t PauseSourceSlot = 0;
+			uint32_t PauseEffectiveTick = 0;
+			bool MatchEnded = false; //!< Match ended cleanly by an End order (or replay completion).
+			uint32_t EndEffectiveTick = 0;
+			uint16_t SurrenderedMask = 0; //!< Slots that surrendered.
+			uint16_t AiControlledMask = 0; //!< Slots taken over by deterministic AI/no-input.
+			uint32_t NackRequests = 0;
+			uint32_t NackRetransmits = 0;
+			uint32_t RateLimitedMessages = 0;
+			uint32_t GraceTakeovers = 0;
+			uint32_t PendingOrders = 0;
+			bool OrderBarrierWaiting = false;
+			bool InputLogRecording = false;
+			uint32_t InputLogRecords = 0;
+			uint64_t InputLogBytes = 0;
+			bool ReplayActive = false;
+			bool ReplayMismatch = false;
+			uint32_t ReplayTicks = 0;
+			bool DedicatedHost = false;
+			uint64_t BytesSent = 0;
+			uint64_t BytesReceived = 0;
+			uint64_t ReplayFinalHash = 0;
 		};
 
 		using LocalInputProvider = std::function<void(uint32_t targetTick, int localSlot, PlayerInputFrame& outFrame)>;
@@ -354,6 +397,54 @@ namespace RTE {
 
 		/// Maps a typed failure reason to a short user-visible string.
 		static const char* LobbyFailureReasonText(LobbyFailureReason reason);
+#pragma endregion
+
+#pragma region Phase 7 Hardening API
+		/// Host/client: requests a reliable tick-barriered match action (0 Pause, 1 Resume, 2 Surrender, 3 End).
+		/// Host issues a MatchControlOrder directly; clients send a MatchControlRequest to the host.
+		bool RequestMatchAction(MatchAction action);
+
+		/// Convenience wrappers for host pause/resume/surrender/end requests.
+		bool RequestHostPause() { return RequestMatchAction(MatchAction::Pause); }
+		bool RequestHostResume() { return RequestMatchAction(MatchAction::Resume); }
+		bool RequestSurrender() { return RequestMatchAction(MatchAction::Surrender); }
+		bool RequestMatchEnd() { return RequestMatchAction(MatchAction::End); }
+
+		/// Gets whether the match is currently paused by an applied MatchControlOrder.
+		bool IsMatchPaused() const;
+
+		/// Gets whether the match ended cleanly via a MatchControlOrder End (or replay completion).
+		bool IsMatchEnded() const;
+
+		/// Gets the mask of slots currently taken over by deterministic AI (CIM_AI) or NoInput (controller disabled).
+		uint16_t GetAiControlledMask() const;
+
+		/// Gets the mask of slots that surrendered.
+		uint16_t GetSurrenderedMask() const;
+
+		/// Host: starts recording the bounded/compressed input log for the next/current host match.
+		bool StartInputLogRecording(const std::string& path);
+
+		/// Stops input log recording and flushes the bounded end record.
+		void StopInputLogRecording();
+
+		/// Starts headless replay from an input log file (verifies checkpoints and final hash).
+		/// @param path Input log path.
+		/// @param outError Receives a visible error on failure.
+		/// @return Whether replay started.
+		bool StartReplay(const std::string& path, std::string& outError);
+
+		/// Reads only the seed from an input log header (used before RNG/Lua initialization).
+		static bool ReadInputLogSeed(const std::string& path, uint32_t& outSeed, std::string& outError);
+
+		bool IsReplayActive() const;
+		bool HasReplayMismatch() const;
+
+		/// Gets whether replay reached its recorded EndRecord.FinalTick (hash verified or mismatch recorded).
+		bool IsReplayFinished() const;
+
+		/// Gets the last replay failure detail (empty when no replay failure occurred).
+		std::string GetReplayError() const;
 #pragma endregion
 
 		/// Closes sockets/connections and resets session state (called from Main DestroyManagers).

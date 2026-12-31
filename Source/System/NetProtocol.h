@@ -57,6 +57,34 @@ namespace RTE {
 		inline constexpr uint16_t c_MaxInputBundleLookaheadTicks = 32; //!< Maximum future tick lookahead accepted for pipelined input frames.
 		inline constexpr size_t c_MaxStallWaitMs = 5000; //!< Visible stall deadline before the host reports a stuck wait (never advances).
 
+		// Phase 7 hardening constants (no floats; bounded caches/queues).
+		inline constexpr uint32_t c_MaxBundleCacheTicks = 120; //!< Host NACK/resend bundle cache window in ticks.
+		inline constexpr size_t c_MaxBundleCacheBytes = 100 * 1024; //!< Host NACK/resend bundle cache byte cap.
+		inline constexpr uint32_t c_NackMaxRangeTicks = 32; //!< Max tick span in one BundleNack request.
+		inline constexpr uint32_t c_NackRateBurst = 8; //!< Per-peer BundleNack token bucket burst.
+		inline constexpr uint32_t c_NackRatePerSecond = 8; //!< Per-peer BundleNack token bucket refill.
+		inline constexpr uint32_t c_InputUdpRateBurst = 512; //!< Per-peer UDP input datagram bucket burst (covers pipelined/headless bursts).
+		inline constexpr uint32_t c_InputUdpRatePerSecond = 1024; //!< Per-peer UDP input datagram bucket refill (legitimate 60 Hz + resend bursts; abuse still bounded).
+		inline constexpr uint32_t c_OrderRequestRateBurst = 4; //!< Per-peer MatchControlRequest bucket burst.
+		inline constexpr uint32_t c_OrderRequestRatePerSecond = 2; //!< Per-peer MatchControlRequest bucket refill.
+		inline constexpr uint64_t c_GraceTimeoutMs = 10000; //!< Missing-human grace window before deterministic AI/no-input takeover.
+		inline constexpr uint64_t c_OrderBarrierTimeoutMs = 5000; //!< Tick-barrier order ack timeout before the host drops non-acking peers (never proceeds without acks).
+		inline constexpr uint64_t c_HostRttSampleWaitMs = 1000; //!< Bounded host wait for an RTT sample from every start participant before computing D.
+		inline constexpr uint32_t c_OrderEffectiveTickMarginTicks = 2; //!< Minimum effective-tick margin for issued orders.
+		inline constexpr uint32_t c_MaxOrderEffectiveAheadTicks = 64; //!< Maximum allowed effectiveTick ahead of NextSimTick.
+		inline constexpr size_t c_MaxPendingOrders = 32; //!< Host pending tick-barrier order bound; also client pending order cap.
+		inline constexpr size_t c_OrderHistoryCount = 64; //!< Bounded processed order sequence history per peer.
+		inline constexpr uint16_t c_NetLogMaxLineBytes = 512; //!< Max structured log line length written to disk/stderr.
+		inline constexpr uint32_t c_InputLogVersion = 1; //!< Input log format version.
+		inline constexpr uint32_t c_InputLogMagic = 0x474C4343U; //!< ASCII "CCLG" bytes 43 43 4C 47 in file order.
+		inline constexpr uint32_t c_InputLogChunkMagic = 0x4B4E4843U; //!< ASCII "CHNK" bytes 43 48 4E 4B in file order.
+		inline constexpr size_t c_InputLogChunkHeaderBytes = 16; //!< [u32 magic][u16 version][u16 flags][u32 uncompressedSize][u32 storedSize].
+		inline constexpr size_t c_InputLogMaxChunkUncompressedBytes = 4096;
+		inline constexpr size_t c_InputLogMaxStoredChunkBytes = 8192;
+		inline constexpr uint64_t c_InputLogMaxFileBytes = 64ULL * 1024ULL * 1024ULL;
+		inline constexpr size_t c_MaxInputLogRecordBytes = 2048;
+		inline constexpr uint32_t c_MaxInputLogRecords = 2000000; //!< Hard cap on records per input log (record and replay sides).
+
 		inline constexpr uint32_t c_DefaultRateLimitBurst = 128;
 		inline constexpr uint32_t c_DefaultRateLimitPerSecond = 240;
 		inline constexpr uint64_t c_ConnectTimeoutMs = 5000;
@@ -98,6 +126,11 @@ namespace RTE {
 			DesyncReport = 0x0405,
 			DesyncPause = 0x0406,
 			TickWait = 0x0407,
+			BundleNack = 0x0410,
+			SlotControlOrder = 0x0411,
+			MatchControlOrder = 0x0412,
+			MatchControlRequest = 0x0413,
+			OrderAck = 0x0414,
 			ChatSend = 0x0701,
 			ChatMessage = 0x0702
 		};
@@ -289,6 +322,108 @@ namespace RTE {
 		struct TickWaitMessage {
 			uint32_t Tick = 0;
 			uint16_t WaitingSlotMask = 0;
+		};
+
+		/// Phase 7 deterministic slot control modes (SlotControlOrder).
+		/// Human: player slot; AI: deterministic AI controller takeover (CIM_AI + deterministic AI mode);
+		/// NoInput: deterministic no-input takeover (controller disabled/frozen). Host slot 0 stays Human.
+		enum class SlotControlMode : uint8_t {
+			Human = 0,
+			AI = 1,
+			NoInput = 2,
+			Count = 3
+		};
+
+		/// Reason carried by a SlotControlOrder (diagnostics/logging only; never changes hash semantics).
+		enum class SlotControlReason : uint8_t {
+			HostRequest = 0,
+			GraceTimeout = 1,
+			Departure = 2,
+			Count = 3
+		};
+
+		/// Phase 7 reliable match control actions (MatchControlOrder / MatchControlRequest).
+		enum class MatchControlAction : uint8_t {
+			Pause = 0,
+			Resume = 1,
+			Surrender = 2,
+			End = 3,
+			Count = 4
+		};
+
+		/// Which order kind an OrderAck acknowledges.
+		enum class OrderKind : uint8_t {
+			SlotControl = 1,
+			MatchControl = 2
+		};
+
+		/// Client -> host retransmit request for missing ordered input bundles (0x0410).
+		struct BundleNackMessage {
+			uint32_t FirstTick = 0;
+			uint32_t LastTick = 0;
+			uint16_t Slot = 0;
+			uint16_t Reserved = 0;
+		};
+
+		/// Host -> all deterministic slot control order applied at an explicit tick (0x0411).
+		struct SlotControlOrderMessage {
+			uint32_t EffectiveTick = 0;
+			uint8_t Slot = 0;
+			uint8_t Mode = 0; //!< SlotControlMode value.
+			uint8_t Reason = 0; //!< SlotControlReason value.
+			uint8_t Reserved = 0;
+			uint32_t OrderSequence = 0; //!< Host monotonic idempotency key (non-zero).
+		};
+
+		/// Host -> all reliable tick-barriered match control order (0x0412).
+		struct MatchControlOrderMessage {
+			uint32_t EffectiveTick = 0;
+			uint8_t Action = 0; //!< MatchControlAction value.
+			uint8_t SourceSlot = 0;
+			uint8_t Reserved = 0;
+			uint8_t Reserved2 = 0;
+			uint32_t OrderSequence = 0; //!< Host monotonic idempotency key (non-zero).
+		};
+
+		/// Client -> host request for a host-issued match control order (0x0413).
+		struct MatchControlRequestMessage {
+			uint8_t Action = 0; //!< MatchControlAction value.
+			uint8_t Slot = 0;
+			uint16_t Reserved = 0;
+			uint32_t ClientSequence = 0; //!< Non-zero client request sequence (idempotency/logging).
+		};
+
+		/// Client -> host acknowledgement for a received SlotControlOrder/MatchControlOrder (0x0414).
+		struct OrderAckMessage {
+			uint32_t OrderSequence = 0;
+			uint8_t Kind = 0; //!< OrderKind value.
+			uint8_t Slot = 0;
+			uint16_t Reserved = 0;
+		};
+
+		/// Input log record types stored inside a bounded (optionally RLE-compressed) chunk.
+		enum class InputLogRecordType : uint8_t {
+			OrderedBundle = 1,
+			SlotControlOrder = 2,
+			MatchControlOrder = 3,
+			Checksum = 4,
+			End = 5
+		};
+
+		/// Input log header (magic/version/encoded StartConfig/total ticks).
+		struct InputLogHeader {
+			StartConfigMessage StartConfig;
+			uint32_t TotalTicks = 0; //!< 0 when unknown (end record terminates stream).
+		};
+
+		struct InputLogChecksumRecord {
+			uint32_t Tick = 0;
+			uint64_t Hash = 0;
+		};
+
+		struct InputLogEndRecord {
+			uint32_t FinalTick = 0;
+			uint64_t FinalHash = 0;
 		};
 
 		/// One slot entry in the host-authoritative Phase 6 lobby roster.
@@ -559,6 +694,46 @@ namespace RTE {
 		bool DecodeDesyncNoticePayload(std::span<const uint8_t> payload, DesyncNotice& outNotice);
 		bool EncodeTickWaitPayload(const TickWaitMessage& wait, std::vector<uint8_t>& outPayload);
 		bool DecodeTickWaitPayload(std::span<const uint8_t> payload, TickWaitMessage& outWait);
+
+		/// Phase 7 hardening payload encode/decode (0x0410-0x0414), exact-consumption and bounds-checked.
+		bool EncodeBundleNackPayload(const BundleNackMessage& nack, std::vector<uint8_t>& outPayload);
+		bool DecodeBundleNackPayload(std::span<const uint8_t> payload, BundleNackMessage& outNack);
+		bool EncodeSlotControlOrderPayload(const SlotControlOrderMessage& order, std::vector<uint8_t>& outPayload);
+		bool DecodeSlotControlOrderPayload(std::span<const uint8_t> payload, SlotControlOrderMessage& outOrder);
+		bool EncodeMatchControlOrderPayload(const MatchControlOrderMessage& order, std::vector<uint8_t>& outPayload);
+		bool DecodeMatchControlOrderPayload(std::span<const uint8_t> payload, MatchControlOrderMessage& outOrder);
+		bool EncodeMatchControlRequestPayload(const MatchControlRequestMessage& request, std::vector<uint8_t>& outPayload);
+		bool DecodeMatchControlRequestPayload(std::span<const uint8_t> payload, MatchControlRequestMessage& outRequest);
+		bool EncodeOrderAckPayload(const OrderAckMessage& ack, std::vector<uint8_t>& outPayload);
+		bool DecodeOrderAckPayload(std::span<const uint8_t> payload, OrderAckMessage& outAck);
+
+		const char* SlotControlModeName(SlotControlMode mode);
+		const char* MatchControlActionName(MatchControlAction action);
+		uint32_t ComputeOrderEffectiveTick(uint32_t nextRelevantTick, uint32_t marginTicks = c_OrderEffectiveTickMarginTicks);
+		bool IsOrderEffectiveTickInWindow(uint32_t effectiveTick, uint32_t nextSimTick, uint32_t lookaheadTicks = c_MaxOrderEffectiveAheadTicks);
+
+		/// Pure tick-barrier ack evaluation. Timeout never returns Apply: the host must drop non-acking
+		/// peers (drop their bits from requiredMask on the next poll) before applying the order.
+		enum class OrderBarrierDecision : uint8_t {
+			Wait = 0,
+			Apply = 1,
+			Timeout = 2
+		};
+		OrderBarrierDecision EvaluateOrderBarrier(uint16_t ackMask, uint16_t requiredMask, uint64_t elapsedUs, uint64_t timeoutMs = c_OrderBarrierTimeoutMs);
+
+		/// Input log format helpers (pure, bounded; no compression dependency).
+		bool EncodeInputLogHeader(const InputLogHeader& header, std::vector<uint8_t>& outBytes);
+		bool DecodeInputLogHeader(std::span<const uint8_t> bytes, InputLogHeader& outHeader, size_t& outConsumed);
+		bool EncodeInputLogChecksumRecord(const InputLogChecksumRecord& record, std::vector<uint8_t>& outPayload);
+		bool DecodeInputLogChecksumRecord(std::span<const uint8_t> payload, InputLogChecksumRecord& outRecord);
+		bool EncodeInputLogEndRecord(const InputLogEndRecord& record, std::vector<uint8_t>& outPayload);
+		bool DecodeInputLogEndRecord(std::span<const uint8_t> payload, InputLogEndRecord& outRecord);
+		bool EncodeInputLogRecord(InputLogRecordType type, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outRecord);
+		bool DecodeInputLogRecordHeader(std::span<const uint8_t> data, uint8_t& outType, uint16_t& outPayloadLength, size_t& outHeaderBytes);
+		bool CompressInputLogChunkRle(const uint8_t* data, size_t size, std::vector<uint8_t>& outCompressed);
+		bool DecompressInputLogChunkRle(std::span<const uint8_t> compressed, size_t expectedSize, std::vector<uint8_t>& outData);
+		bool EncodeInputLogChunkHeader(bool compressed, uint32_t uncompressedSize, uint32_t storedSize, std::vector<uint8_t>& outHeader);
+		bool DecodeInputLogChunkHeader(std::span<const uint8_t> data, bool& outCompressed, uint32_t& outUncompressedSize, uint32_t& outStoredSize);
 
 		/// Pure checksum comparison / desync pause-order helpers.
 		bool IsChecksumTickInWindow(uint32_t checksumTick, uint32_t completedSimTicks);

@@ -1,6 +1,6 @@
 # Cortex Command MP Network Protocol (v1)
 
-> Status: **DRAFT — implemented by Phase 4 (card 4), Phase 5 lockstep slice (card 5) and Phase 6 lobby/chat/discovery UX (card 6)**. Normative
+> Status: **DRAFT — implemented by Phase 4 (card 4), Phase 5 lockstep slice (card 5), Phase 6 lobby/chat/discovery UX (card 6) and Phase 7 internet/tournament hardening + dedicated host (card 7)**. Normative
 > wire specification for the versioned transport/handshake foundation, the lockstep match-control
 > protocol and the RTS lobby/chat/discovery protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
 > and `Source/Managers/MultiplayerMan.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
@@ -72,7 +72,7 @@ are never reused.
 | `0x0100-0x01FF` | Handshake and admission | Implemented (`0x0101-0x0103`) |
 | `0x0200-0x02FF` | Control / heartbeat | Implemented (`0x0201-0x0203`) |
 | `0x0300-0x03FF` | Lobby / session | Implemented Phase 6 (`0x0301-0x0303`); `0x0300` remains rejected |
-| `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`); `0x0400` remains rejected |
+| `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`) and Phase 7 (`0x0410-0x0414`); `0x0400`, `0x0408-0x040F`, others remain rejected |
 | `0x0500-0x05FF` | Mod sync | Reserved for Phase 8 (rejected) |
 | `0x0600-0x06FF` | Diagnostics | Reserved (rejected) |
 | `0x0700-0x07FF` | Chat | Implemented Phase 6 (`0x0701-0x0702`); `0x0700` remains rejected |
@@ -95,6 +95,11 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x0405` | `DesyncReport` | Peer -> host mismatch report (Section 8.5) |
 | `0x0406` | `DesyncPause` | Host -> all durable pause notice (Section 8.5) |
 | `0x0407` | `TickWait` | Host -> all visible stall/waiting slot notice (Section 8.6) |
+| `0x0410` | `BundleNack` | Client -> host bounded missing-bundle retransmit request (Section 13.1) |
+| `0x0411` | `SlotControlOrder` | Host -> all deterministic AI/no-input takeover at explicit tick (Section 13.4) |
+| `0x0412` | `MatchControlOrder` | Host -> all reliable tick-barriered Pause/Resume/Surrender/End (Section 13.5) |
+| `0x0413` | `MatchControlRequest` | Client -> host request for a host-issued MatchControlOrder (Section 13.5) |
+| `0x0414` | `OrderAck` | Client -> host acknowledgement for SlotControlOrder/MatchControlOrder (Section 13.5) |
 | `0x0301` | `LobbyRoster` | Host-authoritative lobby roster/selection snapshot (Section 10.1) |
 | `0x0302` | `LobbyClientUpdate` | Client -> host lobby slot request (Section 10.2) |
 | `0x0303` | `LobbyError` | Host -> client typed lobby error (Section 10.3) |
@@ -136,6 +141,14 @@ decode/validate with exact-consumption payload decoders. UDP input bundles remai
 | Discovery response payload max | 512 bytes (total UDP datagram <= 524 bytes) |
 | Max pending outbound send queue | 262144 bytes (256 KiB) |
 | Max queued inbound match-control messages / bytes | 64 messages / 65536 payload bytes |
+| Host NACK/resend bundle cache | 120 ticks / 100 KiB (oldest evicted first) |
+| BundleNack tick span / per-peer rate | < 32 ticks span; burst 8, refill 8/s |
+| Per-peer UDP input datagram rate | burst 512, refill 1024/s |
+| Per-peer MatchControlRequest rate | burst 4, refill 2/s |
+| Missing-human grace timeout | 10000 ms before deterministic AI takeover order |
+| Order barrier ack timeout | 5000 ms (logs timeout and drops non-acking peers; never proceeds without acks) |
+| Order idempotency sequence | non-zero u32 hosted monotonic sequence per order kind |
+| Input log max chunk / stored chunk / file | 4096 / 8192 / 64 MiB bytes (RLE optional per chunk) |
 | UDP input payload max | 1200 bytes (total UDP packet <= 1212 bytes) |
 | Max players | 16 logical slots |
 
@@ -248,12 +261,17 @@ Created -> Handshaking -> Established -> Closing -> Closed
   bounded by the closing timeout. Every terminal or non-established transition (`Closing`, `Closed`,
   `Rejected`, `TimedOut`, `RateLimited`, `ProtocolError`, handshake/close timeouts, send/receive
   socket errors) clears the bound UDP endpoint (peer address, session token, bound flag) and the
-  outstanding-Ping tracking, and clears send/receive buffers so pending send bytes return to 0.
-  UDP receive/send calls additionally require the `Established` state, so a connection that is
-  closing or terminal never accepts or emits UDP input. Reusing a `NetConnection` object
-  (`Connect`/`AttachAcceptedSocket`) resets session identity, RTT/jitter, ping tracking, UDP endpoint,
-  the inbound token-bucket rate limiter (restored to a full burst while preserving the configured
-  burst/refill rate), and buffers.
+  outstanding-Ping tracking, and clears the TCP send/receive byte buffers so pending send bytes return
+  to 0. The parsed inbound application-message queue is cleared by local close/reset/timeout/
+  reject/failure paths (`Close`, `ResetSessionState`, `ResetBuffers`), but is preserved by a remote
+  `Disconnect` frame and by the remote TCP `Closed` (EOF) / `Error` branches of `PollSocket` (only the
+  stream byte buffers are dropped), so a control message parsed in the same read (e.g. a
+  `MatchControlOrder` End) can still be drained before the close is classified; reuse clears the queue
+  via `ResetSessionState`. UDP receive/send calls additionally require the `Established` state, so a
+  connection that is closing or terminal never accepts or emits UDP input. Reusing a `NetConnection`
+  object (`Connect`/`AttachAcceptedSocket`) resets session identity, RTT/jitter, ping tracking, UDP
+  endpoint, the inbound token-bucket rate limiter (restored to a full burst while preserving the
+  configured burst/refill rate), and buffers (including the inbound application-message queue).
 
 ### 6.2 Lobby/session state (`NetProtocol::SessionState`)
 
@@ -266,6 +284,11 @@ Idle -> WaitingForConfig -> ConfigAck -> Ready -> Started
 - `ConfigAck`: host match config (activity/scenario/mods/input delay) acknowledged by peers.
 - `Ready`: all slots ready; host may start.
 - `Started`: match running; no hot-join in v1.
+- Host accept guard: once the start barrier has begun (`HostConfigSent`) or the match is running
+  (`MatchStarted`), new TCP connections are never admitted to a freed slot. Non-lobby (`-net-host`) hosts
+  close newly accepted sockets immediately; lobby hosts accept only to emit a typed
+  `HandshakeReject(ShuttingDown)` (no slot assigned, never added to the roster or start participants).
+  Normal pre-start lobby joins and Phase 5 lockstep connects happen before this guard.
 Only forward transitions in this chain are valid; invalid transitions are rejected by
 `AdvanceSessionState`.
 
@@ -502,9 +525,14 @@ offset  size  field
 - Boundary examples: `(30000, 10000)` -> LAN 2; `(30001, 0)` -> `floor(30001/25000)=1` -> D = 5;
   `(0, 20001)` -> `floor(20001/25000)=0` -> D = 4; `(224999, 0)` -> `floor(224999/25000)=8` -> D = 12;
   `(225000, 0)` -> `floor(225000/25000)=9` -> D = 13 -> `AboveCap`.
-- Host computes D from the maximum RTT/jitter sample across client connections (or no-sample LAN 2), records
-  it in `StartConfig.delayTicks`, and aborts with visible reason `"input delay above cap (AboveCap)"` if
-  rejected. All peers use the host-provided D identically.
+- Host computes D from the maximum RTT/jitter sample across established non-rejected start participants
+  (or no-sample LAN 2), records it in `StartConfig.delayTicks`, and aborts with visible reason
+  `"input delay above cap (AboveCap)"` if rejected. All peers use the host-provided D identically.
+- RTT/jitter sampling before D: `NetConnection` sends an immediate first `Ping` as soon as it reaches
+  `Established` when heartbeats are enabled (tests with heartbeat interval 0 keep explicit Ping control).
+  Before `BuildHostRosterAndConfig`/`StartConfig`, the host waits a bounded window (`c_HostRttSampleWaitMs =
+  1000 ms`) for at least one sample from every start participant; on timeout it logs `rtt_sample_timeout`
+  and falls back to LAN D=2. Pending/rejected/non-participant connections never contribute samples.
 
 ## 8.9 Input delay semantics, stall, checksum, host loss
 
@@ -902,3 +930,237 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   filled only by updating this document and the Phase cards; unknown IDs remain rejected until assigned.
 - Phase 8 replaces only the placeholder digest contents (SHA-256 manifest digest); the 32-byte field
   layout stays stable.
+- Phase 7 additions (`0x0410-0x0414`, input log format, structured log) are additive within protocol
+  version 1; existing Phase 4-6 payload layouts are unchanged.
+
+## 13. Phase 7 hardening (internet/tournament + dedicated host)
+
+### 13.1 Adaptive D confirmation and BundleNack/resend (`0x0410`)
+
+- D is still computed once by `NetProtocol::EvaluateInputDelay(rtt, jitter, hasSample)` from integer
+  monotonic RTT/jitter samples (LAN <= 30 ms RTT and <= 10 ms jitter -> D=2; otherwise
+  `4 + floor((rtt+jitter)/25000)` clamped to 4..12; above 12 -> `AboveCap` reject; no sample -> D=2),
+  recorded in `StartConfig.delayTicks`, and never changes per tick. All peers use the host-provided D.
+- Host retains the last `c_MaxBundleCacheTicks = 120` built ordered bundles up to
+  `c_MaxBundleCacheBytes = 100 KiB` (bounded map, oldest evicted). Periodic ~100 ms rebroadcast of the
+  newest ~8 bundles remains; consumed `HostReadyBundles` ticks are never re-added.
+- `BundleNack` (`0x0410`, client -> host, 12 bytes):
+  `[u32 firstTick][u32 lastTick][u16 slot][u16 reserved=0]`. Validation: `slot < 16`, reserved 0,
+  `firstTick <= lastTick`, span `lastTick - firstTick < c_NackMaxRangeTicks (32)`, `slot` equals the
+  sender's assigned slot, exact consumption. Malformed payload/slot mismatch is a per-peer violation
+  (`LobbyError`/`Disconnect`); valid-but-out-of-window ticks are ignored safely. Per-peer bucket burst 8,
+  refill 8/s; excess is dropped and counted (`RateLimitedMessages`) + logged. Host retransmits each
+  cached tick in range to that peer's bound UDP endpoint/token via `InputPacket`; duplicates/late/
+  out-of-window are dropped safely by normal receiver rules.
+- Client sends a NACK when stalled waiting for `NextSimTick` for >= 150 ms (at most one per 200 ms,
+  range `[NextSimTick, NextSimTick + D + 2]`, own bucket burst 8/refill 8/s). Client `SendClientFrame`/
+  resend behaviour and host periodic rebroadcast are unchanged.
+
+### 13.2 Per-connection rate limits and abuse handling
+
+- Inbound TCP frame bucket remains burst 128 / refill 240 frames/s (`NetConnection`); flood -> typed
+  `RateLimited` state + `HandshakeReject(ProtocolError)` detail "rate limit exceeded" and connection close.
+- Per-peer UDP input lane: bucket burst 512 / refill 1024 datagrams/s (`TokenBucketRateLimiter`,
+  integer microseconds; sized so legitimate 60 Hz pipelining/resends and fast headless runs are not
+  throttled while floods remain bounded). Excess datagrams are dropped, counted in `BundlesRejected` /
+  `RateLimitedMessages`, and logged once per peer as `event=rate_limit kind=input_udp`.
+- Per-Poll receive/accept caps: host accept loop <= 32 accepts per Poll; host and client UDP receive loops
+  <= 64 datagrams per Poll; discovery receive <= 32 per Poll. Remaining datagrams stay queued for the next
+  Poll (no unbounded work per frame; flood starvation guard).
+- `BundleNack` bucket burst 8 / 8/s; `MatchControlRequest` bucket burst 4 / 2/s; chat bucket burst
+  5 / 5/s; lobby update bucket burst 10 / 10/s; discovery response bucket burst 32 / 16/s. Excess
+  requests are dropped without amplification and increment `RateLimitedMessages`; chat/lobby limits keep
+  their Phase 6 silent-drop behaviour plus structured logging. Host never raises a host-wide fatal error
+  for per-peer abuse; malformed control payloads drop the offending peer (`LobbyError` + `Disconnect`),
+  host stays alive, all counters/logs bounded (no chat bodies/passwords).
+
+### 13.3 Structured network log (`-net-log <path>`)
+
+- `RTE::NetLog` writes one `key=value` line per event to stderr and (if configured) the `-net-log <path>`
+  file: `ts_ms=<monotonic ms> tick=<n> event=<name> key=value ...`. Values are control-character
+  sanitized, line length capped at 512 bytes, and sensitive keys (`password`, `secret`, `token`, `key`,
+  `chat`, `auth`) are always rendered `<redacted>`. Chat bodies, passwords, and keys are never logged.
+- File is bounded to 4 MiB and rotates to `<path>.1` (old `.1` replaced) before exceeding the bound.
+- Key events: `host_start`, `client_start`, `handshake`, `state` (`side`, `state`; `Running` is emitted
+  every 60-tick checksum boundary on Host/Client as a bounded liveness marker), `lobby_roster`, `start_config`,
+  `order_issued`/`order_ack`/`order_received`/`slot_control`/`pause`/`resume`/`surrender`/`match_end`,
+  `order_rejected` (`reason=late|window|cap`; client late/out-of-window/cap policy), `order_barrier_timeout`,
+  `grace_timeout`, `rtt_sample_timeout`, `nack_request`/`nack_retransmit`, `rate_limit`, `checksum_mismatch`,
+  `stall`, `error` (`kind=fatal|replay_start`), `input_log_start`/`input_log_limit`/`input_log_stop`,
+  `replay_start`/`replay_end`/`replay_mismatch`, `net_metrics` (only Host/Client sessions; includes observed
+  `max_udp_sent_bytes`/`max_bundle_payload_bytes` and `bytes_scope=udp_input_lane`),
+  `dedicated_host_start`, `autostart`, `match_ended_exit`, plus legacy `net_message` lines. A mapper
+  placeholder field (`mapper=placeholder`) is recorded on host start for later Phase 9 mapping.
+- `NetLog::Log()` raw `key=value` text is parsed token-by-token and routed through the same sanitize/redact
+  rules as `LogFields` (sensitive keys always `<redacted>`). The logger is single-threaded by design (main
+  thread only, no internal mutex); signal handlers only set an async flag and never log. File lines are
+  flushed per write for liveness/crash durability.
+
+### 13.4 Deterministic grace-timeout AI takeover (`SlotControlOrder` `0x0411`)
+
+- `SlotControlOrder` (host -> all, 12 bytes):
+  `[u32 effectiveTick][u8 slot][u8 mode][u8 reason][u8 reserved=0][u32 orderSequence]`.
+  `mode`: 0 Human, 1 AI, 2 NoInput; `reason`: 0 HostRequest, 1 GraceTimeout, 2 Departure; sequence
+  non-zero host monotonic idempotency key. Unknown mode/reason/sequence 0/slot 0 or >= 16/truncation/
+  trailing rejected (host slot 0 always stays human; encode, decode and host issue all reject slot 0).
+- Host missing-input grace: while stalled on missing human slot frames for > `c_GraceTimeoutMs =
+  10000 ms`, host issues a `SlotControlOrder(slot, AI, GraceTimeout, effectiveTick=NextHostBundleTick)`
+  (one slot per poll), requiring acks from all currently established remote peers (see barrier below).
+  The 10 s window preserves the Phase 5 `--drop-client` 3 s stall observation.
+- Barrier timeout never proceeds without acks: `EvaluateOrderBarrier` returns `Wait` until every required
+  peer acked, `Apply` on full acks, or `Timeout` after `c_OrderBarrierTimeoutMs = 5000 ms`. On `Timeout`
+  the host logs `order_barrier_timeout` and flags every non-acking connected peer for removal
+  (`Disconnect`, removed on the next poll) and does NOT apply the order in that pass; a later poll
+  recomputes required peers without removed peers and applies only when all remaining required peers
+  acked. A peer cannot remain connected with an old `HumanMask` while the host applies the new one.
+- Apply-at-tick: at `NextSimTick >= effectiveTick` after acks, all peers apply identically: roster/
+  `StartConfig.Roster` entry gets `active=true, human=false, remote=false`, name normalized to
+  `AI <slot+1>`, control mode stored in the local roster (`ControlMode`: 0 Human/1 AI/2 NoInput);
+  `HumanMask` is recomputed from `StartConfig.Roster` (no synthetic bit-0 fallback; slot 0 is invariant
+  human so the mask is never forced inconsistently); `AiControlledMask` bit set; host stops waiting that
+  slot and bundle validation uses the new `HumanMask`; pending frames from the slot are no longer
+  required; the local peer's own slot no longer captures/resends local frames once removed. Both host and
+  client apply pending orders only at the `NextSimTick >= effectiveTick` boundary (client `BeginSimTick`/
+  poll-before-tick; host before building/executing `effectiveTick` bundles, blocking ticks `>= effectiveTick`).
+- Real deterministic takeover semantics: `NetGameActivity::ApplyNetworkRosterStates()` runs inside the
+  simulation tick `Update()` (never from the overlay poll), flips `m_IsHuman`/`m_IsRemote`, and on a
+  mode transition applies the controller change to the slot's controlled actor exactly once on every
+  peer: `AI` -> `CIM_AI` controller plus deterministic `AIMODE_SENTRY` for `AHuman`/`ACrab`;
+  `NoInput` -> `CIM_DISABLED` (frozen no-input actor); `Human` -> `CIM_PLAYER`. `AiControlledMask`
+  therefore reports both AI and NoInput takeovers; the overlay shows `AI/no-input slots`.
+- Known limitation (takeover respawn): controller modes are applied once at the transition tick to the
+  slot's currently controlled actor (`ApplySlotControlModeToActor`) and are not re-applied to later
+  respawned/replacement actors. A `NoInput` slot's later actors are therefore not re-disabled and fall
+  back to normal non-human/team-AI control; `AI` takeover follows the normal non-human team-AI path;
+  `Human` restores `CIM_PLAYER` on the actor present at that tick. The replicated roster (`Human`,
+  `HumanMask`, `ControlMode`, `AiControlledMask`) remains authoritative for input capture and bundle
+  validation.
+- Idempotency: host sequence non-zero; clients keep a bounded 64-entry `SeenHostOrders` set; duplicate
+  order sequence is ignored (still re-acked). Client order validation requires
+  `IsOrderEffectiveTickInWindow(effectiveTick, NextSimTick)` (lookahead <= 64; late/out-of-window orders
+  are ignored without ack and logged `order_rejected reason=late|window`) and caps `ClientPendingOrders`
+  at 32 (`order_rejected reason=cap`; no ack, host barrier times out and drops the peer). Host loss still
+  ends match with no migration.
+
+### 13.5 Tick-barriered match control (`MatchControlOrder` `0x0412`, `MatchControlRequest` `0x0413`, `OrderAck` `0x0414`)
+
+- `MatchControlOrder` (host -> all, 12 bytes):
+  `[u32 effectiveTick][u8 action][u8 sourceSlot][u8 reserved=0][u8 reserved2=0][u32 orderSequence]`.
+  `action`: 0 Pause, 1 Resume, 2 Surrender, 3 End; `sourceSlot < 16`; sequence non-zero.
+- `MatchControlRequest` (client -> host, 8 bytes):
+  `[u8 action][u8 slot][u16 reserved=0][u32 clientSequence!=0]`; host validates slot == peer slot,
+  per-peer bucket burst 4/2/s, ignores repeated clientSequence, then issues its own
+  `MatchControlOrder` (host is trusted referee).
+- `OrderAck` (client -> host, 8 bytes): `[u32 orderSequence][u8 kind (1 SlotControl, 2 MatchControl)]
+  [u8 slot][u16 reserved=0]`; slot must equal sender slot; ack sets bit in the host required mask.
+- Effective ticks (integer): Pause -> `NextSimTick + max(DelayTicks, 2)`; End -> same unless already
+  paused (`NextSimTick`); Resume/Surrender -> `NextSimTick`. `IsOrderEffectiveTickInWindow` bounds
+  future effective ticks to 64 ahead. Host blocks building and executing ticks `>= effectiveTick`
+  until the order is acked by every established remote peer; the 5 s barrier timeout never proceeds
+  without acks: non-acking peers are disconnected/removed and the order applies only when the remaining
+  required peers acked (see 13.4). Clients ack immediately on receipt, queue the order by effective tick,
+  and apply at the tick boundary before bundle validation/execution (`SeenHostOrders` idempotency).
+- Clean End shutdown: an End order is a clean terminal on both sides. Peers do not send `Disconnect`
+  after `MatchEnded`; a client treats a received/queued End as clean even if the host closes TCP before
+  the effective tick; `NetConnection::HandleDisconnect` and the remote TCP EOF/error branches of
+  `NetConnection::PollSocket` preserve already-queued inbound messages (only stream byte buffers are
+  dropped). The host
+  keeps servicing NACK/resend/cached-bundle traffic for a bounded post-End grace (`3 s`, last 32 cached
+  bundles rebroadcast every 50 ms) until clients reach the End tick and close, then closes. Host loss
+  without End still reports HostLost.
+- Host `RequestMatchAction` issues orders directly; clients send `MatchControlRequest`; `Esc`/Pause in
+  a network match in `Main` requests host pause/resume instead of local-only pause when no replay is
+  active. Surrender/End have a two-press keyboard confirmation in `Main`: `F8` then `F8` within 3 s
+  requests Surrender; `F9` then `F9` requests End; the overlay shows the armed confirmation prompt.
+  Touch/mouse confirmation buttons remain a documented DR-UI-2 follow-up (keyboard path implemented;
+  API + overlay states implemented).
+
+### 13.6 Input log format and replay (`-net-record-input <path>`, `-net-replay <path>`)
+
+- Host writes a bounded binary log (max 64 MiB, max `c_MaxInputLogRecords = 2,000,000` records
+  including the terminating End record; recording stops at the bound with `InputLogFailed` and
+  `event=input_log_limit reason=max_records` and still writes a best-effort End record):
+  `Header`: `[u32 magic "CCLG" (0x474C4343)][u16 version=1][u16 reserved=0][u32 startConfigLen]
+  [startConfig payload (EncodeStartConfigPayload layout)][u32 totalTicks (0=unknown)]`.
+  `Chunks` (exact **16-byte** header `c_InputLogChunkHeaderBytes`): `[u32 magic "CHNK" (0x4B4E4843)]
+  [u16 version=1][u16 flags (bit0 RLE)][u32 uncompressedSize (<=4096)][u32 storedSize (<=8192)]
+  [stored bytes]`. Optional RLE uses control byte: high bit 0 -> literal run `(ctrl+1)` bytes; high bit
+  1 -> repeat `((ctrl&0x7F)+1)` copies of next byte. `Records` inside decompressed chunks:
+  `[u8 type][u16 length (<=2048)][payload]`:
+  1 `OrderedBundle` = encoded InputBundle payload; 2 `SlotControlOrder` = encoded order; 3
+  `MatchControlOrder` = encoded order; 4 `Checksum` = `[u32 tick][u64 hash]` (multiple of 60);
+  5 `End` = `[u32 finalTick][u64 finalHash]`. Truncated/malformed headers/chunks/records are rejected
+  (including chunk headers shorter than 16 bytes); no chat bodies/secrets are stored.
+- Host records: ordered bundles as built, applied slot/match orders, host checksum records every 60
+  ticks, and an End record with final tick + `DeterminismChecker::ComputeSimStateHash(true)` at stop
+  (including stop by `-sim-updates N`, which gives FinalTick=N).
+- Replay (`-headless -net-replay <path>`): `Main` reads the header seed before RNG init, freezes the
+  recorded `SimConfig`, starts the recorded activity, applies recorded slot orders at their effective
+  ticks, feeds recorded ordered bundles sequentially, verifies every recorded 60-tick checksum, and
+  stops exactly at `EndRecord.FinalTick` (recorded bundles at/after FinalTick are truncated; FinalTick is
+  authoritative). It compares the final state hash at that tick, prints `NET REPLAY OK ticks=<n>
+  finalHash=<h>` only when finished without mismatch, else `NET REPLAY FAILED ... detail=<reason>` and
+  exits nonzero on any mismatch/missing bundle/empty log. No networking sockets are opened in replay
+  mode.
+
+### 13.7 Dedicated headless host CLI and `-require-encryption`
+
+- `-host` implies `-headless` and starts the Phase 6 lobby in dedicated mode without menus/`RunMenuLoop`.
+  Flags: `-port <1..65535>`, `-maxplayers <2..16>` (human peer cap only; never changes slots),
+  `-net-slots <2..16>` (total logical slots; default 16 for dedicated `-host`; humans <= slots),
+  `-activity <type> <preset> <scenario>`, `-autostart`, `-net-log <path>`, `-net-record-input <path>`,
+  `-require-encryption`, `-net-replay <path>`.
+  `-maxplayers`/`-net-slots` parsing is order-independent and behaves identically in either order: an
+  explicit `-net-slots` below `-maxplayers`/`-net-humans` is rejected as humans > slots (for example
+  `-net-slots 4 -maxplayers 8` and `-maxplayers 8 -net-slots 4` both fail), while without an explicit
+  `-net-slots` dedicated `-host` keeps its 16-slot default and non-dedicated modes grow slots to fit the
+  requested humans.
+  Conflicting CLI combinations fail clearly: `-host` with `-net-host`/`-net-join`/`-net-lobby-test`,
+  `-net-host` with `-net-join`, `-autostart` without `-host`, `-net-replay` with host/join flags, humans
+  greater than slots.
+- `-activity` is never pre-armed into `ActivityMan` for net sessions/dedicated host/replay: those modes
+  launch only through the network/replay start barrier (no local `RestartActivity()` before network
+  match). Non-net `-activity` behavior is unchanged.
+- Password: read ONLY from environment `CCCP_NET_PASSWORD` when dedicated hosting; the temporary string
+  is zeroized after `StartHostingLobby` copies it into in-memory lobby state, never placed in argv/logs
+  or files. Phase 9 authentication is deferred: a set password advertises `passwordRequired=true` and
+  admission rejects with typed `PasswordRequired` (fail closed). `-require-encryption` fails closed
+  whenever the flag is present (even without other net flags) with a visible "not supported until Phase
+  9" error and nonzero exit; `RequireEncryption`/`InputLogPath` are preserved through
+  `LobbyHostConfig`/`StartHostingLobby`.
+- `-autostart` in lobby mode starts `StartMatchFromLobby` once the configured remote human count
+  (`-maxplayers - 1`, at least 1) has joined; clients using ordinary `-net-join` are accepted by a
+  dedicated lobby host because non-lobby clients ignore `LobbyRoster`/`ChatMessage` and continue with
+  Phase 5 direct handshake/start semantics when activity/scenario defaults match. Host logs structured
+  `dedicated_host_start`, `autostart`, lobby/match/state events and `net_metrics`; ends cleanly on End
+  order (exit 0), fatal error (nonzero) or process termination. Password/chat bodies are never logged.
+- Signals: SIGINT/SIGTERM and Windows console ctrl events set an async-safe flag polled by the main
+  loops; during a running net match `Main` requests a host End order (bounded 2 s) before quitting so
+  the input log End record is flushed and peers receive a clean End; otherwise it quits cleanly.
+
+### 13.8 Selftests, fuzz and load tools
+
+- `-headless -netselftest` keeps all Phase 4-6 checks and adds Phase 7 pure checks (new IDs/ranges,
+  BundleNack/SlotControlOrder/MatchControlOrder/MatchControlRequest/OrderAck round-trips and truncation/
+  trailing/range/sequence/slot-0 rejects, effective-tick window/name/order-barrier helpers, input log
+  header/record/checksum/end round-trips, 16-byte chunk header, RLE compress/decompress edges inc.
+  max 4096-byte runs, NetLog FormatLine redaction/line cap/rotation/invalid-path controls, immediate
+  Ping RTT sampling on Established). It prints a `[netselftest] checks=<n> passed=<n> failed=<n>` count.
+- `-headless -netselftest --fuzz` adds 2048 deterministic bounded malformed/truncated/oversize/unknown-ID
+  decoder vectors including input-log header/record/chunk/RLE decoders (no crash/hang/unbounded
+  allocation). `Tools/net_fuzz.py --seconds 20` launches a loopback host AND one real headless
+  `-net-join` client, waits for an established ticking lockstep match, sends bounded malformed TCP
+  frames and UDP datagrams (pre-handshake and match-control/input handlers), and asserts both processes
+  stay alive and keep ticking (`state=Running` markers grow) with no crash marker; it reports TCP and
+  UDP packet counts separately. `--timeout` is an overall deadline covering startup, fuzz, and post-fuzz
+  liveness: on expiry the tool stops host/client cleanly, prints log tails, and fails instead of hanging.
+  `Tools/net_load_test.py --clients 16 --slots 16 --ticks 900` (16 total
+  human peers = host + 15 clients, within the 16 logical slot cap) reports identical trace hashes,
+  computed AND observed payload budget validation (<=1200 B bundle payload, <=1212 B UDP packet, 48
+  B/player/tick), whole-process host CPU ms/tick (approximation), and host UDP input-lane tx/rx bytes
+  plus observed maxima from the structured `net_metrics` log; missing/zero metrics fail the run.
+  Results are recorded in `.context/NET-LOAD-RESULTS.md`.
+- `Tools/net_lockstep_test.py --dedicated-host` launches the dedicated host and ordinary `-net-join`
+  clients (`--record-replay <path>` records the host input log and verifies `-headless -net-replay`);
+  `scripts/build.ps1 -RunTests` runs `-netselftest --fuzz`, a short `net_fuzz.py` smoke, a direct
+  lockstep smoke, a dedicated-host + record/replay smoke, and lobby smoke (`--timeout 240`).

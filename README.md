@@ -337,8 +337,8 @@ flowchart TD
 ### Current multiplayer-related code
 
 - `Source/Activities/NetGameActivity.h/.cpp` exists as an **offline** 16-slot runner: host/local slot 0 owns screen 0; slots 1-15 run as AI/scripted players on teams 2-16. Its "Net Test" preset (`NetworkCompatible = 1`, `ShowInMenus = 0`, `MaxPlayerSupport = 16`) and "Net Test Arena" scene (`Data/Base.rte/Scenes/NetTestArena.ini`, included from `Scenes.ini`) exist in `Data/Base.rte/`.
-- `PlayerColorTable` and the 16-slot/remote-slot model are implemented. `MultiplayerMan`, `MultiplayerMenuGUI`, `NetSocket`, `NetConnection`, `NetProtocol`, `ModManifest`, `.context/NET-PROTOCOL.md`, `Tools/net_lockstep_test.py`, `Tools/net_lobby_test.py`, `Tools/net_load_test.py`, `Tools/net_fuzz.py`, `Tools/net_modsync_test.py`, and `Tools/net_rejoin_test.py` do **not** exist yet.
-- Planned CLI entry points: `-net-host [port]`, `-net-join <ip[:port]>`, `-net-port <n>`, `-net-slots <2..16>`, `-net-name <name>` (Phase 5); `-headless -host` with `-port`, `-maxplayers`, `-activity`, `-autostart`, `-net-log`, `-net-replay`, `-require-encryption` (Phase 7/9); `-netselftest` (Phase 4+).
+- `PlayerColorTable` and the 16-slot/remote-slot model are implemented. The Phase 5-7 multiplayer stack exists: `MultiplayerMan`, `MultiplayerMenuGUI`, `NetSocket`, `NetConnection`, `NetProtocol`, `NetGameActivity`, `.context/NET-PROTOCOL.md`, `Tools/net_lockstep_test.py`, `Tools/net_lobby_test.py`, `Tools/net_load_test.py`, `Tools/net_fuzz.py`; Phase 8+ tools (`net_modsync_test.py`, `net_rejoin_test.py`) are not present yet.
+- Implemented CLI entry points: `-net-host [port]`, `-net-join <ip[:port]>`, `-net-port <n>`, `-net-slots <2..16>`, `-net-humans <2..16>`, `-net-name <name>`, `-net-record-input <path>` (Phase 5/7); `-headless -host` with `-port`, `-maxplayers`, `-net-slots`, `-activity`, `-autostart`, `-net-log`, `-net-replay`, `-require-encryption` (Phase 7/9); `-netselftest [--fuzz]` (Phase 4+).
 
 ## Player slots and colors
 

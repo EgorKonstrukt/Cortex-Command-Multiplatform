@@ -2,13 +2,17 @@
 
 #include "GameVersion.h"
 #include "NetConnection.h"
+#include "NetLog.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <span>
@@ -22,12 +26,16 @@ using namespace RTE;
 namespace {
 
 	bool s_AllPassed = true;
+	int s_CheckCount = 0;
+	int s_CheckFailedCount = 0;
 
 	void Check(bool condition, const std::string& description) {
+		++s_CheckCount;
 		if (condition) {
 			std::cout << "[netselftest] PASS " << description << "\n";
 		} else {
 			s_AllPassed = false;
+			++s_CheckFailedCount;
 			std::cerr << "[netselftest] FAIL " << description << "\n";
 		}
 	}
@@ -2030,11 +2038,410 @@ namespace {
 		Check(responsePacketOk, "DiscoveryResponse UDP packet encodes bounded payload with echoed nonce");
 	}
 
+	void TestPhase7Hardening() {
+		// New message IDs live in the 0x0400 match-control range, outside legacy and previously used IDs.
+		const bool knownPhase7Ids = NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::BundleNack)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::SlotControlOrder)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlOrder)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlRequest)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::OrderAck)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::BundleNack)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::SlotControlOrder)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlOrder)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlRequest)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::OrderAck)) && !NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::Ping)) && !NetProtocol::IsKnownMessageType(0x0408) && !NetProtocol::IsKnownMessageType(0x04FF);
+		Check(knownPhase7Ids, "Phase 7 message IDs 0x0410-0x0414 are known match-control IDs; 0x0408/0x04FF remain rejected");
+
+		NetProtocol::BundleNackMessage nack;
+		nack.FirstTick = 100;
+		nack.LastTick = 108;
+		nack.Slot = 3;
+		nack.Reserved = 0;
+		std::vector<uint8_t> nackPayload;
+		NetProtocol::BundleNackMessage decodedNack;
+		const bool nackOk = NetProtocol::EncodeBundleNackPayload(nack, nackPayload) && nackPayload.size() == 12 && NetProtocol::DecodeBundleNackPayload(Bytes(nackPayload), decodedNack) && decodedNack.FirstTick == 100 && decodedNack.LastTick == 108 && decodedNack.Slot == 3;
+		Check(nackOk, "BundleNack payload round-trips 12-byte bounded range");
+		std::vector<uint8_t> badNack = nackPayload;
+		badNack.pop_back();
+		Check(!NetProtocol::DecodeBundleNackPayload(Bytes(badNack), decodedNack), "BundleNack decode rejects truncation");
+		badNack = nackPayload;
+		badNack.push_back(0);
+		Check(!NetProtocol::DecodeBundleNackPayload(Bytes(badNack), decodedNack), "BundleNack decode rejects trailing bytes");
+		nack.FirstTick = 20;
+		nack.LastTick = 10;
+		Check(!NetProtocol::EncodeBundleNackPayload(nack, nackPayload), "BundleNack encode rejects firstTick > lastTick");
+		nack.FirstTick = 0;
+		nack.LastTick = NetProtocol::c_NackMaxRangeTicks;
+		Check(!NetProtocol::EncodeBundleNackPayload(nack, nackPayload), "BundleNack encode rejects span >= c_NackMaxRangeTicks");
+		nack.LastTick = 1;
+		nack.Slot = 16;
+		Check(!NetProtocol::EncodeBundleNackPayload(nack, nackPayload), "BundleNack encode rejects slot >= 16");
+
+		NetProtocol::SlotControlOrderMessage slotOrder;
+		slotOrder.EffectiveTick = 1234;
+		slotOrder.Slot = 5;
+		slotOrder.Mode = static_cast<uint8_t>(NetProtocol::SlotControlMode::AI);
+		slotOrder.Reason = static_cast<uint8_t>(NetProtocol::SlotControlReason::GraceTimeout);
+		slotOrder.OrderSequence = 7;
+		std::vector<uint8_t> slotOrderPayload;
+		NetProtocol::SlotControlOrderMessage decodedSlotOrder;
+		const bool slotOrderOk = NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotOrderPayload) && slotOrderPayload.size() == 12 && NetProtocol::DecodeSlotControlOrderPayload(Bytes(slotOrderPayload), decodedSlotOrder) && decodedSlotOrder.EffectiveTick == 1234 && decodedSlotOrder.Slot == 5 && decodedSlotOrder.Mode == static_cast<uint8_t>(NetProtocol::SlotControlMode::AI) && decodedSlotOrder.Reason == static_cast<uint8_t>(NetProtocol::SlotControlReason::GraceTimeout) && decodedSlotOrder.OrderSequence == 7;
+		Check(slotOrderOk, "SlotControlOrder payload round-trips effective tick, slot, mode, reason, sequence");
+		slotOrder.OrderSequence = 0;
+		Check(!NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotOrderPayload), "SlotControlOrder encode rejects zero idempotency sequence");
+		slotOrder.OrderSequence = 7;
+		slotOrder.Mode = 3;
+		Check(!NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotOrderPayload), "SlotControlOrder encode rejects unknown mode");
+		slotOrder.Mode = static_cast<uint8_t>(NetProtocol::SlotControlMode::AI);
+		slotOrder.Slot = 16;
+		Check(!NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotOrderPayload), "SlotControlOrder encode rejects slot >= 16");
+		slotOrder.Slot = 0;
+		Check(!NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotOrderPayload), "SlotControlOrder encode rejects slot 0 (host stays human)");
+		std::vector<uint8_t> badSlotOrder = slotOrderPayload;
+		badSlotOrder.pop_back();
+		Check(!NetProtocol::DecodeSlotControlOrderPayload(Bytes(badSlotOrder), decodedSlotOrder), "SlotControlOrder decode rejects truncation");
+		std::vector<uint8_t> slotZeroOrder;
+		slotOrder.Slot = 5;
+		Check(NetProtocol::EncodeSlotControlOrderPayload(slotOrder, slotZeroOrder) && slotZeroOrder.size() == 12, "SlotControlOrder encode accepts valid slot 5");
+		slotZeroOrder[4] = 0; // slot field offset after u32 effectiveTick
+		Check(!NetProtocol::DecodeSlotControlOrderPayload(Bytes(slotZeroOrder), decodedSlotOrder), "SlotControlOrder decode rejects slot 0 (host stays human)");
+
+		NetProtocol::MatchControlOrderMessage matchOrder;
+		matchOrder.EffectiveTick = 600;
+		matchOrder.Action = static_cast<uint8_t>(NetProtocol::MatchControlAction::Pause);
+		matchOrder.SourceSlot = 1;
+		matchOrder.OrderSequence = 9;
+		std::vector<uint8_t> matchOrderPayload;
+		NetProtocol::MatchControlOrderMessage decodedMatchOrder;
+		const bool matchOrderOk = NetProtocol::EncodeMatchControlOrderPayload(matchOrder, matchOrderPayload) && matchOrderPayload.size() == 12 && NetProtocol::DecodeMatchControlOrderPayload(Bytes(matchOrderPayload), decodedMatchOrder) && decodedMatchOrder.EffectiveTick == 600 && decodedMatchOrder.Action == static_cast<uint8_t>(NetProtocol::MatchControlAction::Pause) && decodedMatchOrder.SourceSlot == 1 && decodedMatchOrder.OrderSequence == 9;
+		Check(matchOrderOk, "MatchControlOrder payload round-trips effective tick, action, source slot, sequence");
+		matchOrder.Action = 4;
+		Check(!NetProtocol::EncodeMatchControlOrderPayload(matchOrder, matchOrderPayload), "MatchControlOrder encode rejects unknown action");
+		matchOrder.Action = static_cast<uint8_t>(NetProtocol::MatchControlAction::Resume);
+		matchOrder.Reserved = 1;
+		Check(!NetProtocol::EncodeMatchControlOrderPayload(matchOrder, matchOrderPayload), "MatchControlOrder encode rejects non-zero reserved");
+		std::vector<uint8_t> badMatchOrder = matchOrderPayload;
+		badMatchOrder.resize(11);
+		Check(!NetProtocol::DecodeMatchControlOrderPayload(Bytes(badMatchOrder), decodedMatchOrder), "MatchControlOrder decode rejects truncation");
+
+		NetProtocol::MatchControlRequestMessage request;
+		request.Action = static_cast<uint8_t>(NetProtocol::MatchControlAction::Surrender);
+		request.Slot = 2;
+		request.ClientSequence = 3;
+		std::vector<uint8_t> requestPayload;
+		NetProtocol::MatchControlRequestMessage decodedRequest;
+		const bool requestOk = NetProtocol::EncodeMatchControlRequestPayload(request, requestPayload) && requestPayload.size() == 8 && NetProtocol::DecodeMatchControlRequestPayload(Bytes(requestPayload), decodedRequest) && decodedRequest.Action == request.Action && decodedRequest.Slot == 2 && decodedRequest.ClientSequence == 3;
+		Check(requestOk, "MatchControlRequest payload round-trips request fields");
+		request.ClientSequence = 0;
+		Check(!NetProtocol::EncodeMatchControlRequestPayload(request, requestPayload), "MatchControlRequest encode rejects zero sequence");
+		request.ClientSequence = 3;
+		request.Reserved = 1;
+		Check(!NetProtocol::EncodeMatchControlRequestPayload(request, requestPayload), "MatchControlRequest encode rejects non-zero reserved");
+
+		NetProtocol::OrderAckMessage ack;
+		ack.OrderSequence = 9;
+		ack.Kind = static_cast<uint8_t>(NetProtocol::OrderKind::MatchControl);
+		ack.Slot = 1;
+		std::vector<uint8_t> ackPayload;
+		NetProtocol::OrderAckMessage decodedAck;
+		const bool ackOk = NetProtocol::EncodeOrderAckPayload(ack, ackPayload) && ackPayload.size() == 8 && NetProtocol::DecodeOrderAckPayload(Bytes(ackPayload), decodedAck) && decodedAck.OrderSequence == 9 && decodedAck.Kind == static_cast<uint8_t>(NetProtocol::OrderKind::MatchControl) && decodedAck.Slot == 1;
+		Check(ackOk, "OrderAck payload round-trips sequence, kind and slot");
+		ack.Kind = 0;
+		Check(!NetProtocol::EncodeOrderAckPayload(ack, ackPayload), "OrderAck encode rejects unknown kind");
+		ack.Kind = static_cast<uint8_t>(NetProtocol::OrderKind::SlotControl);
+		ack.OrderSequence = 0;
+		Check(!NetProtocol::EncodeOrderAckPayload(ack, ackPayload), "OrderAck encode rejects zero sequence");
+
+		Check(NetProtocol::ComputeOrderEffectiveTick(100, 2) == 102 && NetProtocol::IsOrderEffectiveTickInWindow(101, 100, 64) && !NetProtocol::IsOrderEffectiveTickInWindow(99, 100, 64) && !NetProtocol::IsOrderEffectiveTickInWindow(200, 100, 64) && std::string(NetProtocol::SlotControlModeName(NetProtocol::SlotControlMode::AI)) == "AI" && std::string(NetProtocol::SlotControlModeName(NetProtocol::SlotControlMode::NoInput)) == "NoInput" && std::string(NetProtocol::MatchControlActionName(NetProtocol::MatchControlAction::End)) == "End", "order effective tick window and name helpers are deterministic and integer-only");
+		Check(NetProtocol::EvaluateOrderBarrier(0x0002, 0x0002, 0, 5000) == NetProtocol::OrderBarrierDecision::Apply && NetProtocol::EvaluateOrderBarrier(0x0000, 0x0000, 0, 5000) == NetProtocol::OrderBarrierDecision::Apply && NetProtocol::EvaluateOrderBarrier(0x0000, 0x0002, 4999999ULL, 5000) == NetProtocol::OrderBarrierDecision::Wait && NetProtocol::EvaluateOrderBarrier(0x0000, 0x0002, 5000000ULL, 5000) == NetProtocol::OrderBarrierDecision::Timeout && NetProtocol::EvaluateOrderBarrier(0x0002, 0x0003, 9000000ULL, 5000) == NetProtocol::OrderBarrierDecision::Timeout, "order barrier helper applies only on full acks and reports timeout instead of proceeding");
+
+		NetProtocol::StartConfigMessage startConfig;
+		startConfig.Magic = NetProtocol::c_ProtocolMagic;
+		startConfig.ProtocolVersion = NetProtocol::c_ProtocolVersion;
+		startConfig.DelayTicks = 2;
+		startConfig.TotalSlots = 2;
+		SimConfig simConfig;
+		simConfig.SeedOffset = 0x12345678U;
+		simConfig.Normalize();
+		startConfig.MatchSimConfig = simConfig;
+		startConfig.Seed = simConfig.SeedOffset;
+		startConfig.MatchStartTick = 0;
+		startConfig.ActivityType = "NetGameActivity";
+		startConfig.ActivityName = "Net Test";
+		startConfig.ScenarioName = "Net Test Arena";
+		NetProtocol::RosterEntry hostEntry;
+		hostEntry.Slot = 0;
+		hostEntry.Active = true;
+		hostEntry.Human = true;
+		hostEntry.Remote = false;
+		hostEntry.PlayerName = "Host";
+		NetProtocol::RosterEntry clientEntry;
+		clientEntry.Slot = 1;
+		clientEntry.Active = true;
+		clientEntry.Human = true;
+		clientEntry.Remote = true;
+		clientEntry.Team = 1;
+		clientEntry.ColorIndex = 1;
+		clientEntry.PlayerName = "Client";
+		startConfig.Roster = {hostEntry, clientEntry};
+		NetProtocol::InputLogHeader logHeader;
+		logHeader.StartConfig = startConfig;
+		logHeader.TotalTicks = 0;
+		std::vector<uint8_t> headerBytes;
+		Check(NetProtocol::EncodeInputLogHeader(logHeader, headerBytes), "InputLog header encodes fixed config header");
+		NetProtocol::InputLogHeader decodedLogHeader;
+		size_t consumed = 0;
+		const bool logHeaderOk = NetProtocol::DecodeInputLogHeader(Bytes(headerBytes), decodedLogHeader, consumed) && consumed == headerBytes.size() && decodedLogHeader.StartConfig.Seed == simConfig.SeedOffset && decodedLogHeader.StartConfig.DelayTicks == 2 && decodedLogHeader.StartConfig.TotalSlots == 2 && decodedLogHeader.StartConfig.Roster.size() == 2 && decodedLogHeader.StartConfig.ActivityName == "Net Test";
+		Check(logHeaderOk, "InputLog header round-trips StartConfig, seed, roster and exact consumed size");
+		std::vector<uint8_t> badHeader = headerBytes;
+		badHeader[0] = 0;
+		Check(!NetProtocol::DecodeInputLogHeader(Bytes(badHeader), decodedLogHeader, consumed), "InputLog header rejects bad magic");
+		badHeader = headerBytes;
+		badHeader.resize(headerBytes.size() - 1);
+		Check(!NetProtocol::DecodeInputLogHeader(Bytes(badHeader), decodedLogHeader, consumed), "InputLog header rejects truncation");
+		headerBytes.push_back(0xAA);
+		Check(NetProtocol::DecodeInputLogHeader(Bytes(headerBytes), decodedLogHeader, consumed) && consumed == headerBytes.size() - 1, "InputLog header decodes with chunk bytes following");
+
+		NetProtocol::InputLogRecordType recordType = NetProtocol::InputLogRecordType::OrderedBundle;
+		std::vector<uint8_t> samplePayload(40, 0x5A);
+		std::vector<uint8_t> recordBytes;
+		uint8_t decodedType = 0;
+		uint16_t decodedLength = 0;
+		size_t recordHeaderBytes = 0;
+		const bool recordOk = NetProtocol::EncodeInputLogRecord(recordType, samplePayload.data(), samplePayload.size(), recordBytes) && NetProtocol::DecodeInputLogRecordHeader(Bytes(recordBytes), decodedType, decodedLength, recordHeaderBytes) && decodedType == static_cast<uint8_t>(recordType) && decodedLength == samplePayload.size() && recordHeaderBytes == 3;
+		Check(recordOk, "InputLog record header round-trips type and bounded payload length");
+		Check(!NetProtocol::EncodeInputLogRecord(static_cast<NetProtocol::InputLogRecordType>(99), samplePayload.data(), samplePayload.size(), recordBytes), "InputLog record encode rejects unknown type");
+		const uint8_t badRecordHeader[3] = {1, 0xFF, 0xFF};
+		Check(!NetProtocol::DecodeInputLogRecordHeader(std::span<const uint8_t>(badRecordHeader, 3), decodedType, decodedLength, recordHeaderBytes), "InputLog record header rejects payload over cap");
+		const std::vector<uint8_t> maxRecordPayload(NetProtocol::c_MaxInputLogRecordBytes, 0x33);
+		const std::vector<uint8_t> overRecordPayload(NetProtocol::c_MaxInputLogRecordBytes + 1, 0x33);
+		Check(NetProtocol::EncodeInputLogRecord(NetProtocol::InputLogRecordType::OrderedBundle, maxRecordPayload.data(), maxRecordPayload.size(), recordBytes) && recordBytes.size() == 3 + NetProtocol::c_MaxInputLogRecordBytes && !NetProtocol::EncodeInputLogRecord(NetProtocol::InputLogRecordType::OrderedBundle, overRecordPayload.data(), overRecordPayload.size(), recordBytes), "InputLog record encode enforces the 2048-byte payload cap exactly");
+		Check(!NetProtocol::DecodeInputLogRecordHeader(std::span<const uint8_t>(recordBytes.data(), 2), decodedType, decodedLength, recordHeaderBytes) && !NetProtocol::DecodeInputLogRecordHeader(std::span<const uint8_t>(), decodedType, decodedLength, recordHeaderBytes), "InputLog record header rejects truncated/empty headers");
+
+		NetProtocol::InputLogChecksumRecord checksumRecord;
+		checksumRecord.Tick = 60;
+		checksumRecord.Hash = 0x1122334455667788ULL;
+		std::vector<uint8_t> checksumPayload;
+		NetProtocol::InputLogChecksumRecord decodedChecksum;
+		Check(NetProtocol::EncodeInputLogChecksumRecord(checksumRecord, checksumPayload) && NetProtocol::DecodeInputLogChecksumRecord(Bytes(checksumPayload), decodedChecksum) && decodedChecksum.Tick == 60 && decodedChecksum.Hash == checksumRecord.Hash, "InputLog checksum record round-trips tick/hash");
+		checksumRecord.Tick = 61;
+		Check(!NetProtocol::EncodeInputLogChecksumRecord(checksumRecord, checksumPayload), "InputLog checksum record rejects non-cadence tick");
+		NetProtocol::InputLogEndRecord endRecord;
+		endRecord.FinalTick = 600;
+		endRecord.FinalHash = 0xAABBCCDDEEFF0011ULL;
+		std::vector<uint8_t> endPayload;
+		NetProtocol::InputLogEndRecord decodedEnd;
+		Check(NetProtocol::EncodeInputLogEndRecord(endRecord, endPayload) && NetProtocol::DecodeInputLogEndRecord(Bytes(endPayload), decodedEnd) && decodedEnd.FinalTick == 600 && decodedEnd.FinalHash == endRecord.FinalHash, "InputLog end record round-trips final tick/hash");
+
+		std::vector<uint8_t> chunkData;
+		for (int index = 0; index < 200; ++index) {
+			chunkData.push_back(static_cast<uint8_t>(index % 7));
+		}
+		for (int index = 0; index < 100; ++index) {
+			chunkData.push_back(0x42);
+		}
+		std::vector<uint8_t> compressed;
+		std::vector<uint8_t> decompressed;
+		const bool rleOk = NetProtocol::CompressInputLogChunkRle(chunkData.data(), chunkData.size(), compressed) && compressed.size() < chunkData.size() && compressed.size() <= NetProtocol::c_InputLogMaxStoredChunkBytes && NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(compressed.data(), compressed.size()), chunkData.size(), decompressed) && decompressed == chunkData;
+		Check(rleOk, "InputLog RLE chunk compresses and decompresses byte-identically within bounds");
+		Check(!NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(compressed.data(), compressed.size()), chunkData.size() + 1, decompressed), "InputLog RLE decompress rejects wrong expected size");
+		Check(!NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(compressed.data(), compressed.size() - 1), chunkData.size(), decompressed), "InputLog RLE decompress rejects truncated compressed data");
+		std::vector<uint8_t> chunkHeader;
+		bool chunkCompressed = false;
+		uint32_t chunkUncompressed = 0;
+		uint32_t chunkStored = 0;
+		const bool chunkHeaderOk = NetProtocol::EncodeInputLogChunkHeader(true, static_cast<uint32_t>(chunkData.size()), static_cast<uint32_t>(compressed.size()), chunkHeader) && chunkHeader.size() == NetProtocol::c_InputLogChunkHeaderBytes && chunkHeader.size() == 16 && NetProtocol::DecodeInputLogChunkHeader(Bytes(chunkHeader), chunkCompressed, chunkUncompressed, chunkStored) && chunkCompressed && chunkUncompressed == chunkData.size() && chunkStored == compressed.size();
+		Check(chunkHeaderOk, "InputLog chunk header round-trips flags and bounded sizes (16-byte header)");
+		Check(!NetProtocol::EncodeInputLogChunkHeader(true, static_cast<uint32_t>(NetProtocol::c_InputLogMaxChunkUncompressedBytes + 1), 10, chunkHeader), "InputLog chunk header rejects oversized uncompressed size");
+		std::vector<uint8_t> shortChunkHeader;
+		Check(NetProtocol::EncodeInputLogChunkHeader(false, 4, 4, shortChunkHeader) && shortChunkHeader.size() == 16, "InputLog chunk header encodes exactly 16 bytes");
+		shortChunkHeader.pop_back();
+		Check(!NetProtocol::DecodeInputLogChunkHeader(Bytes(shortChunkHeader), chunkCompressed, chunkUncompressed, chunkStored), "InputLog chunk header decode rejects 15-byte truncated headers");
+
+		// RLE edges: single byte, maximal run (4096 same bytes), incompressible alternating bytes, invalid streams.
+		const std::vector<uint8_t> oneByte = {0x7A};
+		std::vector<uint8_t> oneCompressed;
+		std::vector<uint8_t> oneOut;
+		const bool oneRleOk = NetProtocol::CompressInputLogChunkRle(oneByte.data(), oneByte.size(), oneCompressed) && !oneCompressed.empty() && NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(oneCompressed.data(), oneCompressed.size()), 1, oneOut) && oneOut == oneByte;
+		Check(oneRleOk, "InputLog RLE handles a single-byte chunk");
+		const std::vector<uint8_t> maxRun(NetProtocol::c_InputLogMaxChunkUncompressedBytes, 0x5A);
+		std::vector<uint8_t> maxRunCompressed;
+		std::vector<uint8_t> maxRunOut;
+		const bool maxRunOk = NetProtocol::CompressInputLogChunkRle(maxRun.data(), maxRun.size(), maxRunCompressed) && maxRunCompressed.size() <= NetProtocol::c_InputLogMaxStoredChunkBytes && maxRunCompressed.size() < maxRun.size() && NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(maxRunCompressed.data(), maxRunCompressed.size()), maxRun.size(), maxRunOut) && maxRunOut == maxRun;
+		Check(maxRunOk, "InputLog RLE compresses/decompresses a maximal 4096-byte run within bounds");
+		std::vector<uint8_t> alternating(NetProtocol::c_InputLogMaxChunkUncompressedBytes);
+		for (size_t index = 0; index < alternating.size(); ++index) {
+			alternating[index] = static_cast<uint8_t>((index & 1U) != 0 ? 0xA5U : 0x5AU);
+		}
+		std::vector<uint8_t> alternatingCompressed;
+		std::vector<uint8_t> alternatingOut;
+		const bool alternatingOk = NetProtocol::CompressInputLogChunkRle(alternating.data(), alternating.size(), alternatingCompressed) && alternatingCompressed.size() <= NetProtocol::c_InputLogMaxStoredChunkBytes && NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(alternatingCompressed.data(), alternatingCompressed.size()), alternating.size(), alternatingOut) && alternatingOut == alternating;
+		Check(alternatingOk, "InputLog RLE compresses/decompresses incompressible alternating 4096-byte data");
+		Check(!NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(), 0, alternatingOut) && !NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(), 1, alternatingOut), "InputLog RLE rejects empty compressed data and zero expected size");
+		const std::vector<uint8_t> truncatedRun = {0xFF}; // repeat marker with missing value byte
+		Check(!NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(truncatedRun.data(), truncatedRun.size()), 2, alternatingOut), "InputLog RLE rejects truncated repeat control bytes");
+		Check(!NetProtocol::CompressInputLogChunkRle(nullptr, 1, alternatingCompressed) && !NetProtocol::CompressInputLogChunkRle(maxRun.data(), 0, alternatingCompressed) && !NetProtocol::CompressInputLogChunkRle(maxRun.data(), NetProtocol::c_InputLogMaxChunkUncompressedBytes + 1, alternatingCompressed), "InputLog RLE compress rejects null/empty/oversize chunks");
+	}
+
+	void TestPhase7FuzzVectors() {
+		// Bounded deterministic fuzz: mutate frame/udp/message bytes; decoders must fail closed without crash/hang.
+		uint32_t state = 0x7F4A7C15U;
+		auto next = [&state]() {
+			state = 1664525U * state + 1013904223U;
+			return state;
+		};
+		const size_t iterations = 2048;
+		bool allBounded = true;
+		for (size_t iteration = 0; iteration < iterations; ++iteration) {
+			const size_t length = static_cast<size_t>(next() % 96U);
+			std::vector<uint8_t> bytes(length);
+			for (size_t index = 0; index < length; ++index) {
+				bytes[index] = static_cast<uint8_t>(next() & 0xFFU);
+			}
+			if (length >= 4) {
+				if ((iteration & 3U) == 0) {
+					bytes[0] = static_cast<uint8_t>(NetProtocol::c_ProtocolMagic & 0xFFU);
+					bytes[1] = static_cast<uint8_t>((NetProtocol::c_ProtocolMagic >> 8) & 0xFFU);
+					bytes[2] = static_cast<uint8_t>((NetProtocol::c_ProtocolMagic >> 16) & 0xFFU);
+					bytes[3] = static_cast<uint8_t>((NetProtocol::c_ProtocolMagic >> 24) & 0xFFU);
+				}
+			}
+			NetProtocol::BundleNackMessage nack;
+			NetProtocol::SlotControlOrderMessage slotOrder;
+			NetProtocol::MatchControlOrderMessage matchOrder;
+			NetProtocol::MatchControlRequestMessage request;
+			NetProtocol::OrderAckMessage ack;
+			NetProtocol::InputBundle bundle;
+			NetProtocol::HandshakeRequest handshake;
+			NetProtocol::StartConfigMessage startConfig;
+			NetProtocol::ChatSendMessage chatSend;
+			NetProtocol::LobbyRosterStateMessage roster;
+			NetProtocol::DiscoveryResponse discovery;
+			NetProtocol::UdpHeader udpHeader;
+			NetProtocol::InputLogHeader logHeader;
+			NetProtocol::InputLogChecksumRecord checksumRecord;
+			NetProtocol::InputLogEndRecord endRecord;
+			size_t logConsumed = 0;
+			uint8_t inputLogRecordType = 0;
+			uint16_t inputLogRecordLength = 0;
+			size_t inputLogRecordHeaderBytes = 0;
+			bool chunkCompressed = false;
+			uint32_t chunkUncompressedSize = 0;
+			uint32_t chunkStoredSize = 0;
+			std::vector<uint8_t> fuzzCompressed;
+			std::vector<uint8_t> fuzzDecompressed;
+			const uint8_t* payloadPtr = nullptr;
+			size_t payloadSize = 0;
+			uint16_t frameType = 0;
+			uint32_t frameLength = 0;
+			(void)NetProtocol::DecodeInputLogHeader(Bytes(bytes), logHeader, logConsumed);
+			(void)NetProtocol::DecodeInputLogRecordHeader(Bytes(bytes), inputLogRecordType, inputLogRecordLength, inputLogRecordHeaderBytes);
+			(void)NetProtocol::DecodeInputLogChunkHeader(Bytes(bytes), chunkCompressed, chunkUncompressedSize, chunkStoredSize);
+			(void)NetProtocol::DecodeInputLogChecksumRecord(Bytes(bytes), checksumRecord);
+			(void)NetProtocol::DecodeInputLogEndRecord(Bytes(bytes), endRecord);
+			if (chunkUncompressedSize > NetProtocol::c_InputLogMaxChunkUncompressedBytes || chunkStoredSize > NetProtocol::c_InputLogMaxStoredChunkBytes || inputLogRecordLength > NetProtocol::c_MaxInputLogRecordBytes) {
+				allBounded = false;
+			}
+			(void)NetProtocol::DecompressInputLogChunkRle(Bytes(bytes), static_cast<size_t>(next() % 5000U), fuzzDecompressed);
+			if (NetProtocol::CompressInputLogChunkRle(bytes.data(), bytes.size(), fuzzCompressed) && fuzzCompressed.size() > NetProtocol::c_InputLogMaxStoredChunkBytes) {
+				allBounded = false;
+			}
+			(void)NetProtocol::DecodeBundleNackPayload(Bytes(bytes), nack);
+			(void)NetProtocol::DecodeSlotControlOrderPayload(Bytes(bytes), slotOrder);
+			(void)NetProtocol::DecodeMatchControlOrderPayload(Bytes(bytes), matchOrder);
+			(void)NetProtocol::DecodeMatchControlRequestPayload(Bytes(bytes), request);
+			(void)NetProtocol::DecodeOrderAckPayload(Bytes(bytes), ack);
+			(void)NetProtocol::DecodeInputBundlePayload(Bytes(bytes), bundle);
+			(void)NetProtocol::DecodeHandshakeRequestPayload(Bytes(bytes), handshake);
+			(void)NetProtocol::DecodeStartConfigPayload(Bytes(bytes), startConfig);
+			(void)NetProtocol::DecodeChatSendPayload(Bytes(bytes), chatSend);
+			(void)NetProtocol::DecodeLobbyRosterPayload(Bytes(bytes), roster);
+			(void)NetProtocol::DecodeDiscoveryResponsePayload(Bytes(bytes), discovery);
+			(void)NetProtocol::DecodeUdpPacket(Bytes(bytes), udpHeader, payloadPtr, payloadSize);
+			(void)NetProtocol::DecodeFrameHeader(bytes.data(), bytes.size(), frameType, frameLength);
+			if (payloadSize > NetProtocol::c_MaxUdpPayloadBytes || frameLength > NetProtocol::c_MaxMessagePayloadBytes) {
+				allBounded = false;
+			}
+		}
+		Check(allBounded, "Phase 7 bounded fuzz vectors (2048 malformed/truncated/oversize/unknown-ID inputs) decode without crash or unbounded allocation");
+	}
+
+	void TestNetLogAndAutoPing() {
+		Check(NetLog::SanitizeValue("a\nb\tc\r", 96) == "a_b_c_" && NetLog::SanitizeValue(std::string(200, 'x'), 16).size() == 16, "NetLog SanitizeValue strips controls and truncates to maxBytes");
+		Check(NetLog::RedactValue("password", "hunter2") == "<redacted>" && NetLog::RedactValue("token", "abc") == "<redacted>" && NetLog::RedactValue("chat", "hello") == "<redacted>" && NetLog::RedactValue("detail", "ok value") == "ok_value", "NetLog RedactValue redacts sensitive keys and sanitizes safe values");
+		const std::string formatted = NetLog::FormatLine(7, "state", "password=secret detail=ok\nline", 1234);
+		std::string manyFields;
+		for (int index = 0; index < 80; ++index) {
+			manyFields += "detail=0123456789abcdef ";
+		}
+		const std::string longFormatted = NetLog::FormatLine(7, "state", manyFields, 1234);
+		Check(formatted.find("secret") == std::string::npos && formatted.find("password=<redacted>") != std::string::npos && formatted.find('\n') == std::string::npos && formatted.size() <= NetProtocol::c_NetLogMaxLineBytes && longFormatted.size() <= NetProtocol::c_NetLogMaxLineBytes && longFormatted.find('\n') == std::string::npos, "NetLog FormatLine redacts raw key=value fields and caps lines at 512 bytes");
+
+		NetLog& log = NetLog::Instance();
+		const auto tempDir = std::filesystem::temp_directory_path();
+		const std::string unique = std::to_string(static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+		const std::filesystem::path invalidPath = tempDir / ("cccp-netselftest-missing-" + unique) / "net.log";
+		log.Configure(invalidPath.string(), false, 256);
+		const bool invalidSafe = !log.IsFileEnabled();
+		log.Log(0, "test", "password=secret token=abc");
+		log.Shutdown();
+		Check(invalidSafe, "NetLog Configure with an invalid path fails closed without crashing");
+
+		const std::filesystem::path logPath = tempDir / ("cccp-netselftest-netlog-" + unique + ".log");
+		const std::filesystem::path rotatedPath = std::filesystem::path(logPath.string() + ".1");
+		std::error_code removeError;
+		std::filesystem::remove(logPath, removeError);
+		std::filesystem::remove(rotatedPath, removeError);
+		log.Configure(logPath.string(), false, 256);
+		const bool openOk = log.IsFileEnabled();
+		if (openOk) {
+			for (int index = 0; index < 12; ++index) {
+				log.LogFields(static_cast<uint64_t>(index), "rotate", {{"detail", std::string(96, 'x')}, {"password", "neverlogged"}});
+			}
+		}
+		log.Shutdown();
+		std::error_code sizeError;
+		const uint64_t mainSize = openOk ? std::filesystem::file_size(logPath, sizeError) : 0;
+		const bool rotatedExists = std::filesystem::exists(rotatedPath);
+		const uint64_t rotatedSize = rotatedExists ? std::filesystem::file_size(rotatedPath, sizeError) : 0;
+		std::string fileText;
+		if (openOk) {
+			std::ifstream reader(logPath);
+			fileText.assign(std::istreambuf_iterator<char>(reader), std::istreambuf_iterator<char>());
+		}
+		Check(openOk && rotatedExists && mainSize <= 256 && rotatedSize <= 256 && fileText.find("neverlogged") == std::string::npos && fileText.find("password=<redacted>") != std::string::npos, "NetLog rotates bounded files and never writes sensitive values");
+		std::filesystem::remove(logPath, removeError);
+		std::filesystem::remove(rotatedPath, removeError);
+		log.Configure("", true);
+
+		bool autoPingOk = false;
+		{
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			if (CreateConnectionPair(client, host)) {
+				client->SetHeartbeatIntervalMs(100);
+				host->SetHeartbeatIntervalMs(100);
+				host->ConfigureHostHandshake(MakePolicy(), 4, 0x12345678U, NetProtocol::c_DefaultPort, 0x5555AAAAULL);
+				if (client->SendHandshakeRequest(MakeRequest())) {
+					const bool established = WaitFor(
+					    [&]() {
+						    host->Update();
+						    client->Update();
+						    return client->IsEstablished() && host->IsEstablished();
+					    },
+					    1000);
+					const bool sampled = established && WaitFor(
+					                                        [&]() {
+						                                        host->Update();
+						                                        client->Update();
+						                                        return client->HasRttSample() && host->HasRttSample();
+					                                        },
+					                                        1000);
+					autoPingOk = sampled && client->GetRttMicroseconds() <= 2000000U && host->GetRttMicroseconds() <= 2000000U && client->GetJitterMicroseconds() <= 2000000U && host->GetJitterMicroseconds() <= 2000000U;
+				}
+			}
+		}
+		Check(autoPingOk, "Established connections send an immediate Ping so the host samples RTT/jitter before computing D");
+	}
+
 } // namespace
 
-bool NetSelfTest::Run() {
+bool NetSelfTest::Run(bool includeFuzz) {
 	s_AllPassed = true;
-	std::cout << "[netselftest] Starting Phase 4/5 network self-test\n";
+	s_CheckCount = 0;
+	s_CheckFailedCount = 0;
+	std::cout << "[netselftest] Starting Phase 4/5/6/7 network self-test\n";
 	if (!NetSocket::InitializeSockets()) {
 		Check(false, "socket runtime initializes");
 		std::cerr << "[netselftest] FAILED\n";
@@ -2055,8 +2462,14 @@ bool NetSelfTest::Run() {
 	TestFuzzVectors();
 	TestLockstepProtocol();
 	TestPhase6LobbyProtocol();
+	TestPhase7Hardening();
+	TestNetLogAndAutoPing();
+	if (includeFuzz) {
+		TestPhase7FuzzVectors();
+	}
 	NetSocket::ShutdownSockets();
 	Check(!NetSocket::AreSocketsInitialized(), "socket runtime shuts down cleanly");
+	std::cout << "[netselftest] checks=" << s_CheckCount << " passed=" << (s_CheckCount - s_CheckFailedCount) << " failed=" << s_CheckFailedCount << "\n";
 	std::cout << "[netselftest] " << (s_AllPassed ? "ALL CHECKS PASSED" : "FAILED") << "\n";
 	return s_AllPassed;
 }

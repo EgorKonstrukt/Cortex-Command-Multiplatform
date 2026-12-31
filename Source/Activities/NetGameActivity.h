@@ -2,6 +2,7 @@
 
 #include "GameActivity.h"
 
+#include <array>
 #include <string>
 
 namespace RTE {
@@ -60,8 +61,17 @@ namespace RTE {
 		void Update() override;
 
 		/// Refreshes the palette-safe (8bpp-safe) HUD status overlay from MultiplayerMan status.
-		/// Safe to call while the simulation is gated (waiting/desync/host loss).
+		/// Overlay-only: never mutates simulation-visible roster/control state and is a no-op for screen text in headless mode.
+		/// Safe to call while the simulation is gated (waiting/desync/host loss/paused).
 		void RefreshNetworkOverlay();
+
+		/// Sets a short local confirmation prompt (e.g. keyboard Surrender/End confirm) shown in the overlay.
+		void SetConfirmPrompt(const std::string& prompt);
+
+		/// Applies deterministic roster slot-control changes at the simulation tick boundary (called from Update,
+		/// after MultiplayerMan::BeginSimTick applied pending orders). AI mode switches the controlled actor to
+		/// the deterministic AI controller; NoInput mode disables the controller.
+		void ApplyNetworkRosterStates();
 
 		/// Ends the live match after a fatal network fault (host loss or desync pause).
 		void EndForNetworkFault();
@@ -70,8 +80,13 @@ namespace RTE {
 		static Entity::ClassInfo m_sClass; //!< ClassInfo for this class.
 
 		std::string m_LastOverlayMessage; //!< Last overlay text applied to screen 0.
+		std::string m_ConfirmPrompt; //!< Local two-press confirmation prompt text.
+		std::array<uint8_t, Players::MaxPlayerCount> m_AppliedControlMode{}; //!< Last applied SlotControlMode per slot (255 = unset).
 		bool m_NetworkOverlayShown = false; //!< Whether this activity currently owns screen 0's text overlay.
 		bool m_NetworkFaultHandled = false; //!< Whether the live network fault teardown already ran once.
+
+		/// Applies one slot control mode to the slot's currently controlled actor (deterministic on every peer).
+		void ApplySlotControlModeToActor(uint8_t slot, uint8_t mode);
 
 		/// Clears all the member variables of this NetGameActivity, effectively resetting the members of this abstraction level only.
 		void Clear();

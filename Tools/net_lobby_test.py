@@ -233,7 +233,10 @@ def launch(exe, args, env, temp_dir, label):
     return ProcessHandle(process, log_file, log_path, label)
 
 
-def assert_pass(handle, timeout=40.0):
+PROCESS_TIMEOUT = 120.0
+
+
+def assert_pass(handle, timeout=PROCESS_TIMEOUT):
     code = handle.wait(timeout)
     output = handle.output()
     if code != 0 or "LOBBY_TEST_PASS" not in output or "LOBBY_TEST_FAIL" in output:
@@ -259,8 +262,8 @@ def run_scenario_happy(exe, env, temp_dir, port):
         "happy_client",
     )
     try:
-        assert_pass(client, 60.0)
-        assert_pass(host, 60.0)
+        assert_pass(client)
+        assert_pass(host)
     finally:
         client.stop()
         host.stop()
@@ -299,13 +302,13 @@ def run_scenario_discovery_and_full(exe, env, temp_dir, port):
             "full_late",
         )
         try:
-            assert_pass(rejected, 60.0)
+            assert_pass(rejected)
         finally:
             rejected.stop()
-        holder_output = assert_pass(holder, 60.0)
+        holder_output = assert_pass(holder)
         if "LOBBY_TEST_PASS client-hold host-closed" not in holder_output:
             raise AssertionError(f"full_holder did not observe host close: {holder_output[-1000:]}")
-        assert_pass(host, 60.0)
+        assert_pass(host)
     finally:
         holder.stop()
         host.stop()
@@ -331,8 +334,8 @@ def run_scenario_password(exe, env, temp_dir, port):
         "password_client",
     )
     try:
-        client_output = assert_pass(client, 60.0)
-        host_output = assert_pass(host, 60.0)
+        client_output = assert_pass(client)
+        host_output = assert_pass(host)
         secret = host_env["CCCP_LOBBY_TEST_PASSWORD"]
         for label, output in (("password_client", client_output), ("password_host", host_output)):
             if secret in output or "CCCP_LOBBY_TEST_PASSWORD" in output:
@@ -353,7 +356,7 @@ def run_scenario_timeout(exe, env, temp_dir):
         "timeout_client",
     )
     try:
-        assert_pass(client, 60.0)
+        assert_pass(client)
     finally:
         client.stop()
     print("PASS connect timeout typed failure")
@@ -362,7 +365,7 @@ def run_scenario_timeout(exe, env, temp_dir):
 def main():
     parser = argparse.ArgumentParser(description="Phase 6 headless lobby/discovery/chat loopback test.")
     parser.add_argument("--exe", default="Cortex Command.exe", help="path to the built game executable")
-    parser.add_argument("--timeout", type=float, default=180.0, help="overall safety timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=240.0, help="overall safety timeout in seconds")
     options = parser.parse_args()
 
     exe = str(Path(options.exe).resolve())

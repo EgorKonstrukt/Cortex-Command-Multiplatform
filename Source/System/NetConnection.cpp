@@ -14,11 +14,15 @@ namespace RTE {
 	}
 
 	void NetConnection::ResetBuffers() {
+		ResetStreamBuffers();
+		m_InboundQueue.clear();
+		m_InboundQueueBytes = 0;
+	}
+
+	void NetConnection::ResetStreamBuffers() {
 		m_ReceiveBuffer.clear();
 		m_SendBuffer.clear();
 		m_SendOffset = 0;
-		m_InboundQueue.clear();
-		m_InboundQueueBytes = 0;
 	}
 
 	void NetConnection::ClearSessionIdentity() {
@@ -342,14 +346,18 @@ namespace RTE {
 				break;
 			} else if (status == NetSocket::IoStatus::Closed) {
 				CloseTcpSocket();
-				ResetBuffers();
+				// Remote EOF: drop only the TCP byte buffers and keep application messages already parsed in
+				// this poll (e.g. a MatchControlOrder End received in the same read as FIN) so the owner can
+				// drain the inbound queue before classifying the close. Reuse clears it via ResetSessionState.
+				ResetStreamBuffers();
 				ClearTransientState();
 				ClearSessionIdentity();
 				m_State = State::Closed;
 				return false;
 			} else {
 				CloseTcpSocket();
-				ResetBuffers();
+				// Remote socket error: same queue preservation as EOF so a same-read End is not lost.
+				ResetStreamBuffers();
 				ClearTransientState();
 				ClearSessionIdentity();
 				m_State = State::ProtocolError;
@@ -596,7 +604,10 @@ namespace RTE {
 			return false;
 		}
 		CloseTcpSocket();
-		ResetBuffers();
+		// Preserve already-queued application messages (e.g. a MatchControlOrder End received in the same
+		// read as Disconnect) so the owner can apply a clean terminal order instead of misclassifying the
+		// close as host loss; only the receive/send byte buffers are dropped.
+		ResetStreamBuffers();
 		ClearTransientState();
 		ClearSessionIdentity();
 		m_State = State::Closed;
@@ -625,7 +636,10 @@ namespace RTE {
 			m_State = State::TimedOut;
 			return;
 		}
-		if (m_HeartbeatIntervalUs > 0 && nowUs >= m_NextHeartbeatUs) {
+		// Send an immediate first Ping as soon as the connection is Established (when heartbeats are enabled)
+		// so the host can sample RTT/jitter before computing adaptive input delay D. Tests with heartbeat
+		// interval 0 keep explicit Ping control and never receive an automatic sample.
+		if (m_HeartbeatIntervalUs > 0 && (nowUs >= m_NextHeartbeatUs || (!m_HasRttSample && !m_HasOutstandingPing))) {
 			const uint32_t sequence = m_NextPingSequence++;
 			if (SendPingAt(sequence, nowUs)) {
 				m_NextHeartbeatUs = nowUs + m_HeartbeatIntervalUs;

@@ -23,6 +23,7 @@ sources += files(
 'NetSocket.cpp',
 'NetProtocol.cpp',
 'NetConnection.cpp',
+'NetLog.cpp',
 'NetSelfTest.cpp',
 'PlayerInputFrame.cpp',
 'PlayerColorTable.cpp',

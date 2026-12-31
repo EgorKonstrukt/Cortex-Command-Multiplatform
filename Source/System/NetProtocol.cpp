@@ -508,6 +508,11 @@ namespace RTE {
 				case MessageType::DesyncReport:
 				case MessageType::DesyncPause:
 				case MessageType::TickWait:
+				case MessageType::BundleNack:
+				case MessageType::SlotControlOrder:
+				case MessageType::MatchControlOrder:
+				case MessageType::MatchControlRequest:
+				case MessageType::OrderAck:
 					return true;
 				default:
 					return false;
@@ -1227,6 +1232,418 @@ namespace RTE {
 				return false;
 			}
 			outWait = parsed;
+			return true;
+		}
+
+		// ---- Phase 7 hardening payloads, order helpers and input log helpers ----------------------------
+
+		bool EncodeBundleNackPayload(const BundleNackMessage& nack, std::vector<uint8_t>& outPayload) {
+			if (nack.Slot >= c_MaxPlayers || nack.Reserved != 0 || nack.FirstTick > nack.LastTick) {
+				return false;
+			}
+			if (static_cast<uint64_t>(nack.LastTick) - static_cast<uint64_t>(nack.FirstTick) >= c_NackMaxRangeTicks) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(nack.FirstTick) || !writer.WriteU32(nack.LastTick) || !writer.WriteU16(nack.Slot) || !writer.WriteU16(nack.Reserved)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeBundleNackPayload(std::span<const uint8_t> payload, BundleNackMessage& outNack) {
+			NetReader reader(payload);
+			BundleNackMessage parsed;
+			if (!reader.ReadU32(parsed.FirstTick) || !reader.ReadU32(parsed.LastTick) || !reader.ReadU16(parsed.Slot) || !reader.ReadU16(parsed.Reserved) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Slot >= c_MaxPlayers || parsed.Reserved != 0 || parsed.FirstTick > parsed.LastTick) {
+				return false;
+			}
+			if (static_cast<uint64_t>(parsed.LastTick) - static_cast<uint64_t>(parsed.FirstTick) >= c_NackMaxRangeTicks) {
+				return false;
+			}
+			outNack = parsed;
+			return true;
+		}
+
+		bool EncodeSlotControlOrderPayload(const SlotControlOrderMessage& order, std::vector<uint8_t>& outPayload) {
+			if (order.Slot == 0 || order.Slot >= c_MaxPlayers || order.Mode >= static_cast<uint8_t>(SlotControlMode::Count) || order.Reason >= static_cast<uint8_t>(SlotControlReason::Count) || order.Reserved != 0 || order.OrderSequence == 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(order.EffectiveTick) || !writer.WriteU8(order.Slot) || !writer.WriteU8(order.Mode) || !writer.WriteU8(order.Reason) || !writer.WriteU8(order.Reserved) || !writer.WriteU32(order.OrderSequence)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeSlotControlOrderPayload(std::span<const uint8_t> payload, SlotControlOrderMessage& outOrder) {
+			NetReader reader(payload);
+			SlotControlOrderMessage parsed;
+			if (!reader.ReadU32(parsed.EffectiveTick) || !reader.ReadU8(parsed.Slot) || !reader.ReadU8(parsed.Mode) || !reader.ReadU8(parsed.Reason) || !reader.ReadU8(parsed.Reserved) || !reader.ReadU32(parsed.OrderSequence) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Slot == 0 || parsed.Slot >= c_MaxPlayers || parsed.Mode >= static_cast<uint8_t>(SlotControlMode::Count) || parsed.Reason >= static_cast<uint8_t>(SlotControlReason::Count) || parsed.Reserved != 0 || parsed.OrderSequence == 0) {
+				return false;
+			}
+			outOrder = parsed;
+			return true;
+		}
+
+		bool EncodeMatchControlOrderPayload(const MatchControlOrderMessage& order, std::vector<uint8_t>& outPayload) {
+			if (order.Action >= static_cast<uint8_t>(MatchControlAction::Count) || order.SourceSlot >= c_MaxPlayers || order.Reserved != 0 || order.Reserved2 != 0 || order.OrderSequence == 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(order.EffectiveTick) || !writer.WriteU8(order.Action) || !writer.WriteU8(order.SourceSlot) || !writer.WriteU8(order.Reserved) || !writer.WriteU8(order.Reserved2) || !writer.WriteU32(order.OrderSequence)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeMatchControlOrderPayload(std::span<const uint8_t> payload, MatchControlOrderMessage& outOrder) {
+			NetReader reader(payload);
+			MatchControlOrderMessage parsed;
+			if (!reader.ReadU32(parsed.EffectiveTick) || !reader.ReadU8(parsed.Action) || !reader.ReadU8(parsed.SourceSlot) || !reader.ReadU8(parsed.Reserved) || !reader.ReadU8(parsed.Reserved2) || !reader.ReadU32(parsed.OrderSequence) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Action >= static_cast<uint8_t>(MatchControlAction::Count) || parsed.SourceSlot >= c_MaxPlayers || parsed.Reserved != 0 || parsed.Reserved2 != 0 || parsed.OrderSequence == 0) {
+				return false;
+			}
+			outOrder = parsed;
+			return true;
+		}
+
+		bool EncodeMatchControlRequestPayload(const MatchControlRequestMessage& request, std::vector<uint8_t>& outPayload) {
+			if (request.Action >= static_cast<uint8_t>(MatchControlAction::Count) || request.Slot >= c_MaxPlayers || request.Reserved != 0 || request.ClientSequence == 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU8(request.Action) || !writer.WriteU8(request.Slot) || !writer.WriteU16(request.Reserved) || !writer.WriteU32(request.ClientSequence)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeMatchControlRequestPayload(std::span<const uint8_t> payload, MatchControlRequestMessage& outRequest) {
+			NetReader reader(payload);
+			MatchControlRequestMessage parsed;
+			if (!reader.ReadU8(parsed.Action) || !reader.ReadU8(parsed.Slot) || !reader.ReadU16(parsed.Reserved) || !reader.ReadU32(parsed.ClientSequence) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Action >= static_cast<uint8_t>(MatchControlAction::Count) || parsed.Slot >= c_MaxPlayers || parsed.Reserved != 0 || parsed.ClientSequence == 0) {
+				return false;
+			}
+			outRequest = parsed;
+			return true;
+		}
+
+		bool EncodeOrderAckPayload(const OrderAckMessage& ack, std::vector<uint8_t>& outPayload) {
+			if (ack.OrderSequence == 0 || (ack.Kind != static_cast<uint8_t>(OrderKind::SlotControl) && ack.Kind != static_cast<uint8_t>(OrderKind::MatchControl)) || ack.Slot >= c_MaxPlayers || ack.Reserved != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(ack.OrderSequence) || !writer.WriteU8(ack.Kind) || !writer.WriteU8(ack.Slot) || !writer.WriteU16(ack.Reserved)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeOrderAckPayload(std::span<const uint8_t> payload, OrderAckMessage& outAck) {
+			NetReader reader(payload);
+			OrderAckMessage parsed;
+			if (!reader.ReadU32(parsed.OrderSequence) || !reader.ReadU8(parsed.Kind) || !reader.ReadU8(parsed.Slot) || !reader.ReadU16(parsed.Reserved) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.OrderSequence == 0 || (parsed.Kind != static_cast<uint8_t>(OrderKind::SlotControl) && parsed.Kind != static_cast<uint8_t>(OrderKind::MatchControl)) || parsed.Slot >= c_MaxPlayers || parsed.Reserved != 0) {
+				return false;
+			}
+			outAck = parsed;
+			return true;
+		}
+
+		const char* SlotControlModeName(SlotControlMode mode) {
+			switch (mode) {
+				case SlotControlMode::Human:
+					return "Human";
+				case SlotControlMode::AI:
+					return "AI";
+				case SlotControlMode::NoInput:
+					return "NoInput";
+				default:
+					return "Unknown";
+			}
+		}
+
+		const char* MatchControlActionName(MatchControlAction action) {
+			switch (action) {
+				case MatchControlAction::Pause:
+					return "Pause";
+				case MatchControlAction::Resume:
+					return "Resume";
+				case MatchControlAction::Surrender:
+					return "Surrender";
+				case MatchControlAction::End:
+					return "End";
+				default:
+					return "Unknown";
+			}
+		}
+
+		uint32_t ComputeOrderEffectiveTick(uint32_t nextRelevantTick, uint32_t marginTicks) {
+			const uint64_t tick = static_cast<uint64_t>(nextRelevantTick) + static_cast<uint64_t>(marginTicks);
+			if (tick > 0xFFFFFFFFULL) {
+				return 0xFFFFFFFFU;
+			}
+			return static_cast<uint32_t>(tick);
+		}
+
+		bool IsOrderEffectiveTickInWindow(uint32_t effectiveTick, uint32_t nextSimTick, uint32_t lookaheadTicks) {
+			if (effectiveTick < nextSimTick) {
+				return false;
+			}
+			return static_cast<uint64_t>(effectiveTick) - static_cast<uint64_t>(nextSimTick) <= static_cast<uint64_t>(lookaheadTicks);
+		}
+
+		OrderBarrierDecision EvaluateOrderBarrier(uint16_t ackMask, uint16_t requiredMask, uint64_t elapsedUs, uint64_t timeoutMs) {
+			if ((ackMask & requiredMask) == requiredMask) {
+				return OrderBarrierDecision::Apply;
+			}
+			if (elapsedUs >= timeoutMs * 1000ULL) {
+				return OrderBarrierDecision::Timeout;
+			}
+			return OrderBarrierDecision::Wait;
+		}
+
+		bool EncodeInputLogHeader(const InputLogHeader& header, std::vector<uint8_t>& outBytes) {
+			std::vector<uint8_t> configPayload;
+			if (!EncodeStartConfigPayload(header.StartConfig, configPayload) || configPayload.size() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(c_InputLogMagic) || !writer.WriteU16(static_cast<uint16_t>(c_InputLogVersion)) || !writer.WriteU16(0) || !writer.WriteU32(static_cast<uint32_t>(configPayload.size())) || !writer.WriteBytes(configPayload.data(), configPayload.size()) || !writer.WriteU32(header.TotalTicks)) {
+				return false;
+			}
+			outBytes = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputLogHeader(std::span<const uint8_t> bytes, InputLogHeader& outHeader, size_t& outConsumed) {
+			outConsumed = 0;
+			if (bytes.size() < 16) {
+				return false;
+			}
+			NetReader reader(bytes);
+			uint32_t magic = 0;
+			uint16_t version = 0;
+			uint16_t reserved = 0;
+			uint32_t configLength = 0;
+			if (!reader.ReadU32(magic) || magic != c_InputLogMagic || !reader.ReadU16(version) || version != static_cast<uint16_t>(c_InputLogVersion) || !reader.ReadU16(reserved) || reserved != 0 || !reader.ReadU32(configLength)) {
+				return false;
+			}
+			if (configLength == 0 || configLength > c_MaxMessagePayloadBytes || 12ULL + static_cast<uint64_t>(configLength) + 4ULL > static_cast<uint64_t>(bytes.size())) {
+				return false;
+			}
+			InputLogHeader parsed;
+			if (!DecodeStartConfigPayload(bytes.subspan(12, configLength), parsed.StartConfig)) {
+				return false;
+			}
+			const size_t totalTicksOffset = 12 + static_cast<size_t>(configLength);
+			NetReader tail(bytes.subspan(totalTicksOffset));
+			if (!tail.ReadU32(parsed.TotalTicks)) {
+				return false;
+			}
+			outHeader = std::move(parsed);
+			outConsumed = totalTicksOffset + 4;
+			return true;
+		}
+
+		bool EncodeInputLogChecksumRecord(const InputLogChecksumRecord& record, std::vector<uint8_t>& outPayload) {
+			if (record.Tick == 0 || (record.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(record.Tick) || !writer.WriteU64(record.Hash)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputLogChecksumRecord(std::span<const uint8_t> payload, InputLogChecksumRecord& outRecord) {
+			NetReader reader(payload);
+			InputLogChecksumRecord parsed;
+			if (!reader.ReadU32(parsed.Tick) || !reader.ReadU64(parsed.Hash) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Tick == 0 || (parsed.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			outRecord = parsed;
+			return true;
+		}
+
+		bool EncodeInputLogEndRecord(const InputLogEndRecord& record, std::vector<uint8_t>& outPayload) {
+			NetWriter writer;
+			if (!writer.WriteU32(record.FinalTick) || !writer.WriteU64(record.FinalHash)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputLogEndRecord(std::span<const uint8_t> payload, InputLogEndRecord& outRecord) {
+			NetReader reader(payload);
+			InputLogEndRecord parsed;
+			if (!reader.ReadU32(parsed.FinalTick) || !reader.ReadU64(parsed.FinalHash) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outRecord = parsed;
+			return true;
+		}
+
+		bool EncodeInputLogRecord(InputLogRecordType type, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outRecord) {
+			const uint8_t typeValue = static_cast<uint8_t>(type);
+			if (typeValue < static_cast<uint8_t>(InputLogRecordType::OrderedBundle) || typeValue > static_cast<uint8_t>(InputLogRecordType::End)) {
+				return false;
+			}
+			if (payloadSize > c_MaxInputLogRecordBytes || payloadSize > 0xFFFFU || (payloadSize > 0 && payload == nullptr)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU8(typeValue) || !writer.WriteU16(static_cast<uint16_t>(payloadSize))) {
+				return false;
+			}
+			if (payloadSize > 0 && !writer.WriteBytes(payload, payloadSize)) {
+				return false;
+			}
+			outRecord = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputLogRecordHeader(std::span<const uint8_t> data, uint8_t& outType, uint16_t& outPayloadLength, size_t& outHeaderBytes) {
+			outHeaderBytes = 0;
+			if (data.size() < 3) {
+				return false;
+			}
+			const uint8_t typeValue = data[0];
+			if (typeValue < static_cast<uint8_t>(InputLogRecordType::OrderedBundle) || typeValue > static_cast<uint8_t>(InputLogRecordType::End)) {
+				return false;
+			}
+			const uint16_t length = static_cast<uint16_t>(data[1]) | (static_cast<uint16_t>(data[2]) << 8);
+			if (length > c_MaxInputLogRecordBytes) {
+				return false;
+			}
+			outType = typeValue;
+			outPayloadLength = length;
+			outHeaderBytes = 3;
+			return true;
+		}
+
+		bool CompressInputLogChunkRle(const uint8_t* data, size_t size, std::vector<uint8_t>& outCompressed) {
+			outCompressed.clear();
+			if (data == nullptr || size == 0 || size > c_InputLogMaxChunkUncompressedBytes) {
+				return false;
+			}
+			size_t index = 0;
+			while (index < size) {
+				size_t runLength = 1;
+				while (index + runLength < size && data[index + runLength] == data[index] && runLength < 128) {
+					++runLength;
+				}
+				if (runLength >= 3) {
+					outCompressed.push_back(static_cast<uint8_t>(0x80U | static_cast<uint8_t>(runLength - 1)));
+					outCompressed.push_back(data[index]);
+					index += runLength;
+					continue;
+				}
+				const size_t literalStart = index;
+				size_t literalLength = 0;
+				while (index < size && literalLength < 128) {
+					if (index + 2 < size && data[index] == data[index + 1] && data[index] == data[index + 2]) {
+						break;
+					}
+					++index;
+					++literalLength;
+				}
+				// literalLength is always >= 1 here: a >=3 run at this index was already consumed above.
+				outCompressed.push_back(static_cast<uint8_t>(literalLength - 1));
+				outCompressed.insert(outCompressed.end(), data + literalStart, data + literalStart + literalLength);
+				if (outCompressed.size() > c_InputLogMaxStoredChunkBytes) {
+					outCompressed.clear();
+					return false;
+				}
+			}
+			return outCompressed.size() <= c_InputLogMaxStoredChunkBytes;
+		}
+
+		bool DecompressInputLogChunkRle(std::span<const uint8_t> compressed, size_t expectedSize, std::vector<uint8_t>& outData) {
+			outData.clear();
+			if (expectedSize == 0 || expectedSize > c_InputLogMaxChunkUncompressedBytes || compressed.size() > c_InputLogMaxStoredChunkBytes) {
+				return false;
+			}
+			size_t index = 0;
+			while (index < compressed.size()) {
+				const uint8_t control = compressed[index++];
+				if ((control & 0x80U) != 0) {
+					const size_t count = static_cast<size_t>(control & 0x7FU) + 1;
+					if (index >= compressed.size() || outData.size() + count > expectedSize) {
+						return false;
+					}
+					const uint8_t value = compressed[index++];
+					outData.insert(outData.end(), count, value);
+				} else {
+					const size_t count = static_cast<size_t>(control) + 1;
+					if (index + count > compressed.size() || outData.size() + count > expectedSize) {
+						return false;
+					}
+					outData.insert(outData.end(), compressed.begin() + static_cast<std::ptrdiff_t>(index), compressed.begin() + static_cast<std::ptrdiff_t>(index + count));
+					index += count;
+				}
+			}
+			return outData.size() == expectedSize;
+		}
+
+		bool EncodeInputLogChunkHeader(bool compressed, uint32_t uncompressedSize, uint32_t storedSize, std::vector<uint8_t>& outHeader) {
+			if (uncompressedSize == 0 || uncompressedSize > c_InputLogMaxChunkUncompressedBytes || storedSize == 0 || storedSize > c_InputLogMaxStoredChunkBytes) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(c_InputLogChunkMagic) || !writer.WriteU16(static_cast<uint16_t>(c_InputLogVersion)) || !writer.WriteU16(compressed ? 1U : 0U) || !writer.WriteU32(uncompressedSize) || !writer.WriteU32(storedSize)) {
+				return false;
+			}
+			if (writer.GetSize() != c_InputLogChunkHeaderBytes) {
+				return false;
+			}
+			outHeader = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputLogChunkHeader(std::span<const uint8_t> data, bool& outCompressed, uint32_t& outUncompressedSize, uint32_t& outStoredSize) {
+			if (data.size() < c_InputLogChunkHeaderBytes) {
+				return false;
+			}
+			NetReader reader(data);
+			uint32_t magic = 0;
+			uint16_t version = 0;
+			uint16_t flags = 0;
+			uint32_t uncompressedSize = 0;
+			uint32_t storedSize = 0;
+			if (!reader.ReadU32(magic) || magic != c_InputLogChunkMagic || !reader.ReadU16(version) || version != static_cast<uint16_t>(c_InputLogVersion) || !reader.ReadU16(flags) || (flags & static_cast<uint16_t>(~1U)) != 0 || !reader.ReadU32(uncompressedSize) || !reader.ReadU32(storedSize)) {
+				return false;
+			}
+			if (uncompressedSize == 0 || uncompressedSize > c_InputLogMaxChunkUncompressedBytes || storedSize == 0 || storedSize > c_InputLogMaxStoredChunkBytes) {
+				return false;
+			}
+			outCompressed = (flags & 1U) != 0;
+			outUncompressedSize = uncompressedSize;
+			outStoredSize = storedSize;
 			return true;
 		}
 

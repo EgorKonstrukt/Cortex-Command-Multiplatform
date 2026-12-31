@@ -5,6 +5,7 @@
 #include "DeterminismChecker.h"
 #include "GameVersion.h"
 #include "NetConnection.h"
+#include "NetLog.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
 #include "SimConfig.h"
@@ -13,9 +14,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -31,6 +36,11 @@ namespace {
 	constexpr size_t c_MaxDiscoveredHosts = 32;
 	constexpr size_t c_MaxIssuedDiscoveryNonces = 8;
 	constexpr size_t c_MaxTrackedHostPeers = NetProtocol::c_MaxPlayers + 4; //!< Roster humans/pending peers bound.
+	constexpr int c_MaxHostAcceptsPerPoll = 32; //!< Per-Poll accept cap (flood starvation guard).
+	constexpr int c_MaxUdpPacketsPerPoll = 64; //!< Per-Poll UDP receive cap on host/client input loops.
+	constexpr uint64_t c_HostPostEndGraceUs = 3000000ULL; //!< Bounded post-End host service window while clients finish/close.
+	constexpr uint64_t c_PostEndRebroadcastIntervalUs = 50000ULL; //!< Post-End cached bundle rebroadcast cadence.
+	constexpr size_t c_PostEndRebroadcastWindow = 32; //!< Last cached bundles rebroadcast during post-End grace.
 
 	uint64_t NowUs() {
 		return NetProtocol::GetMonotonicTimeMicroseconds();
@@ -61,8 +71,13 @@ namespace {
 		return std::to_string(static_cast<int>(slot) + 1);
 	}
 
-	void NetLog(const std::string& message) {
+	void NetMessage(const std::string& message) {
 		std::cerr << "NET: " << message << std::endl;
+		RTE::NetLog::Instance().Log(0, "net_message", "detail=" + RTE::NetLog::SanitizeValue(message, 200));
+	}
+
+	uint32_t BundleCacheBytes(const NetProtocol::InputBundle& bundle) {
+		return static_cast<uint32_t>(NetProtocol::c_InputBundleHeaderBytes + static_cast<size_t>(NetProtocol::GetInputBundleFrameCount(bundle)) * PlayerInputFrame::c_SerializedSize);
 	}
 
 	std::string FormatIPv4(uint32_t networkOrderAddress) {
@@ -152,6 +167,11 @@ namespace RTE {
 			size_t LastBroadcastFailureSent = 0;
 			bool LobbyRejectedAdmission = false; //!< Peer accepted only to emit a typed handshake reject (Full/ShuttingDown).
 			bool RemoveRequested = false; //!< Per-peer protocol violation/close requested; erased after the PollHost message loop.
+			NetProtocol::TokenBucketRateLimiter InputUdpLimiter{NetProtocol::c_InputUdpRateBurst, NetProtocol::c_InputUdpRatePerSecond};
+			NetProtocol::TokenBucketRateLimiter NackLimiter{NetProtocol::c_NackRateBurst, NetProtocol::c_NackRatePerSecond};
+			NetProtocol::TokenBucketRateLimiter OrderRequestLimiter{NetProtocol::c_OrderRequestRateBurst, NetProtocol::c_OrderRequestRatePerSecond};
+			uint32_t LastOrderRequestSequence = 0;
+			bool LoggedRateLimit = false;
 		};
 
 		struct PendingTick {
@@ -181,9 +201,74 @@ namespace RTE {
 		std::vector<HostPeer> Clients;
 		std::map<uint32_t, PendingTick> PendingByTick;
 		std::map<uint32_t, NetProtocol::InputBundle> HostReadyBundles;
-		std::map<uint32_t, NetProtocol::InputBundle> RebroadcastBundles; //!< Last ~8 built bundles, resent periodically for UDP loss recovery.
+		std::map<uint32_t, NetProtocol::InputBundle> RebroadcastBundles; //!< Bounded NACK/recovery cache (<=120 ticks / <=100 KiB).
+		size_t RebroadcastCacheBytes = 0;
 		uint64_t LastRebroadcastUs = 0;
 		uint32_t NextHostBundleTick = 0;
+
+		// Phase 7 tick-barriered orders / deterministic AI takeover.
+		struct PendingOrder {
+			bool IsSlotControl = false;
+			uint32_t Sequence = 0;
+			uint32_t EffectiveTick = 0;
+			uint8_t Slot = 0;
+			uint8_t Mode = 0; //!< SlotControlMode or MatchControlAction.
+			uint8_t Reason = 0;
+			uint16_t AckMask = 0; //!< Remote peer slots that acknowledged.
+			uint16_t RequiredMask = 0; //!< Remote peer slots that must acknowledge.
+			uint64_t IssuedUs = 0;
+			bool TimeoutLogged = false;
+		};
+		std::vector<PendingOrder> HostPendingOrders;
+		struct ClientPendingOrder {
+			bool IsSlotControl = false;
+			uint32_t Sequence = 0;
+			uint32_t EffectiveTick = 0;
+			uint8_t Slot = 0;
+			uint8_t Mode = 0;
+		};
+		std::vector<ClientPendingOrder> ClientPendingOrders;
+		std::set<uint32_t> SeenHostOrders; //!< Bounded idempotency history (UI log/orders).
+		uint32_t NextOrderSequence = 1;
+		uint32_t NextClientRequestSequence = 1;
+		uint16_t AiControlledMask = 0;
+		uint16_t SurrenderedMask = 0;
+		bool Paused = false;
+		uint8_t PauseSourceSlot = 0;
+		uint32_t PauseEffectiveTick = 0;
+		bool MatchEnded = false;
+		uint32_t EndEffectiveTick = 0;
+		uint16_t HostGracePendingMask = 0;
+		uint32_t GraceTakeovers = 0;
+		uint32_t NackRequests = 0;
+		uint32_t NackRetransmits = 0;
+		uint32_t RateLimitedMessages = 0;
+		uint64_t LastClientNackUs = 0;
+		NetProtocol::TokenBucketRateLimiter ClientNackLimiter{NetProtocol::c_NackRateBurst, NetProtocol::c_NackRatePerSecond};
+		NetProtocol::TokenBucketRateLimiter ClientOrderRequestLimiter{NetProtocol::c_OrderRequestRateBurst, NetProtocol::c_OrderRequestRatePerSecond};
+
+		// Phase 7 input log recording/replay state.
+		std::string InputLogPath;
+		std::ofstream InputLogFile;
+		std::vector<uint8_t> InputLogPending;
+		bool InputLogRecording = false;
+		bool InputLogFailed = false;
+		uint32_t InputLogRecords = 0;
+		uint64_t InputLogBytes = 0;
+		uint32_t InputLogTicks = 0;
+		bool ReplayActive = false;
+		bool ReplayMismatch = false;
+		bool ReplayFinished = false;
+		std::string ReplayError;
+		std::map<uint32_t, NetProtocol::InputBundle> ReplayBundles;
+		std::map<uint32_t, uint64_t> ReplayExpectedChecksums;
+		std::vector<ClientPendingOrder> ReplaySlotOrders;
+		bool ReplayHasEndRecord = false;
+		NetProtocol::InputLogEndRecord ReplayEndRecord;
+		uint32_t ReplayLastBundleTick = 0;
+		bool ReplayHasBundle = false;
+		uint64_t ReplayFinalHashChecked = 0;
+		bool ReplayFinalHashMatched = false;
 
 		// Lockstep input teardown state (restores the pre-match input frame source).
 		bool LockstepModeActive = false;
@@ -218,6 +303,7 @@ namespace RTE {
 		bool EverEstablished = false;
 		uint64_t LobbyDeadlineUs = 0;
 		uint64_t HostConfigSentUs = 0;
+		uint64_t HostRttWaitStartUs = 0; //!< Bounded start-time RTT sample wait window start (0 = not waiting).
 
 		bool MatchRunning = false;
 		bool MatchStarted = false;
@@ -285,6 +371,10 @@ namespace RTE {
 		uint32_t BundlesSent = 0;
 		uint32_t BundlesReceived = 0;
 		uint32_t BundlesRejected = 0;
+		uint64_t BytesSent = 0;
+		uint64_t BytesReceived = 0;
+		uint32_t MaxUdpPacketBytesSent = 0; //!< Observed largest UDP input-lane datagram sent (host metrics).
+		uint32_t MaxBundlePayloadBytesSent = 0; //!< Observed largest input bundle payload sent (host metrics).
 
 		// One-shot diagnostics (bounded log output).
 		bool LoggedHostBuiltBundle = false;
@@ -368,6 +458,7 @@ namespace RTE {
 		}
 
 		void StopLobbyAndReset() {
+			StopInputLogRecordingInternal();
 			if (Started) {
 				const uint64_t nowUs = NowUs();
 				const std::string detail = SessionMode == Mode::Host ? "host left lobby" : "client left lobby";
@@ -509,8 +600,10 @@ namespace RTE {
 		void InitHostLobbyRoster() {
 			LobbyStateMessage = NetProtocol::LobbyRosterStateMessage();
 			LobbyStateMessage.Revision = 1;
-			LobbyStateMessage.MaxPlayers = std::clamp<uint8_t>(Config.Slots, 2, NetProtocol::c_MaxPlayers);
-			LobbyStateMessage.TotalSlots = LobbyStateMessage.MaxPlayers;
+			// TotalSlots = logical slots (2..16); MaxPlayers = desired human peers incl. host (2..TotalSlots).
+			// Phase 6 GUI hosts keep legacy behavior (TotalSlots unset -> MaxPlayers == Slots).
+			LobbyStateMessage.TotalSlots = std::clamp<uint8_t>(Config.Slots, 2, NetProtocol::c_MaxPlayers);
+			LobbyStateMessage.MaxPlayers = std::clamp<uint8_t>(Config.Humans, 2, LobbyStateMessage.TotalSlots);
 			LobbyStateMessage.ActivityType = Config.ActivityType.empty() ? "NetGameActivity" : Config.ActivityType;
 			LobbyStateMessage.ActivityName = Config.ActivityName.empty() ? "Net Test" : Config.ActivityName;
 			LobbyStateMessage.ScenarioName = Config.ScenarioName.empty() ? "Net Test Arena" : Config.ScenarioName;
@@ -593,6 +686,7 @@ namespace RTE {
 			++LobbyStateMessage.Revision;
 			BuildLobbyFlags();
 			BroadcastLobbyRoster();
+			RTE::NetLog::Instance().LogFields(0, "lobby_roster", {{"action", "join"}, {"slot", std::to_string(peer.Slot)}, {"revision", std::to_string(LobbyStateMessage.Revision)}});
 		}
 
 		void OnLobbyPeerLeft(uint8_t slot) {
@@ -619,6 +713,7 @@ namespace RTE {
 			++LobbyStateMessage.Revision;
 			BuildLobbyFlags();
 			BroadcastLobbyRoster();
+			RTE::NetLog::Instance().LogFields(0, "lobby_roster", {{"action", "leave"}, {"slot", std::to_string(slot)}, {"revision", std::to_string(LobbyStateMessage.Revision)}});
 		}
 
 		bool SendLobbyErrorToPeer(HostPeer& peer, NetProtocol::LobbyErrorReason reason, const std::string& detail) {
@@ -981,7 +1076,12 @@ namespace RTE {
 				return;
 			}
 			const uint64_t nowUs = NowUs();
-			if (peer.Slot >= NetProtocol::c_MaxPlayers || !ChatLimiters[peer.Slot].Consume(nowUs, 1)) {
+			if (peer.Slot >= NetProtocol::c_MaxPlayers) {
+				return;
+			}
+			if (!ChatLimiters[peer.Slot].Consume(nowUs, 1)) {
+				++RateLimitedMessages;
+				RTE::NetLog::Instance().LogFields(NextSimTick, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "chat"}});
 				return;
 			}
 			const NetProtocol::LobbyRosterEntry* entry = FindLobbyEntry(peer.Slot);
@@ -1010,6 +1110,10 @@ namespace RTE {
 			return ClientConnection->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::LobbyClientUpdate), payload);
 		}
 
+		void LogState(const char* side, const char* state) {
+			RTE::NetLog::Instance().LogFields(NextSimTick, "state", {{"side", side}, {"state", state}});
+		}
+
 		void SetFatal(const std::string& detail) {
 			const bool firstFailure = !FatalError;
 			HostDiscoveryLockRequested = false;
@@ -1018,6 +1122,7 @@ namespace RTE {
 			if (firstFailure) {
 				FatalError = true;
 				ErrorDetail = detail;
+				RTE::NetLog::Instance().LogFields(NextSimTick, "error", {{"kind", "fatal"}, {"detail", detail}});
 				if (Config.LobbyMode) {
 					LobbyUiState = LobbyState::Error;
 					LobbyErrorDetail = detail;
@@ -1079,10 +1184,45 @@ namespace RTE {
 			NextSimTick = 0;
 			CompletedSimTicks = 0;
 			NextHostBundleTick = 0;
+			HostRttWaitStartUs = 0;
 			PendingByTick.clear();
 			HostReadyBundles.clear();
 			RebroadcastBundles.clear();
+			RebroadcastCacheBytes = 0;
 			LastRebroadcastUs = 0;
+			HostPendingOrders.clear();
+			ClientPendingOrders.clear();
+			SeenHostOrders.clear();
+			NextOrderSequence = 1;
+			NextClientRequestSequence = 1;
+			AiControlledMask = 0;
+			SurrenderedMask = 0;
+			Paused = false;
+			PauseSourceSlot = 0;
+			PauseEffectiveTick = 0;
+			MatchEnded = false;
+			EndEffectiveTick = 0;
+			HostGracePendingMask = 0;
+			GraceTakeovers = 0;
+			NackRequests = 0;
+			NackRetransmits = 0;
+			RateLimitedMessages = 0;
+			LastClientNackUs = 0;
+			ClientNackLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_NackRateBurst, NetProtocol::c_NackRatePerSecond);
+			ClientOrderRequestLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_OrderRequestRateBurst, NetProtocol::c_OrderRequestRatePerSecond);
+			ReplayBundles.clear();
+			ReplayExpectedChecksums.clear();
+			ReplaySlotOrders.clear();
+			ReplayHasEndRecord = false;
+			ReplayEndRecord = NetProtocol::InputLogEndRecord();
+			ReplayLastBundleTick = 0;
+			ReplayHasBundle = false;
+			ReplayFinalHashChecked = 0;
+			ReplayFinalHashMatched = false;
+			ReplayFinished = false;
+			ReplayMismatch = false;
+			ReplayActive = false;
+			ReplayError.clear();
 			ReceivedBundles.clear();
 			SentFrames.clear();
 			HostChecksums.clear();
@@ -1101,6 +1241,10 @@ namespace RTE {
 			BundlesSent = 0;
 			BundlesReceived = 0;
 			BundlesRejected = 0;
+			BytesSent = 0;
+			BytesReceived = 0;
+			MaxUdpPacketBytesSent = 0;
+			MaxBundlePayloadBytesSent = 0;
 			LoggedHostBuiltBundle = false;
 			LoggedHostUdpFallbackPeer = false;
 			LoggedClientHostUdp = false;
@@ -1122,6 +1266,928 @@ namespace RTE {
 			LastChecksumTick = 0;
 			HasHighestReceivedBundleTick = false;
 			HighestReceivedBundleTick = 0;
+		}
+
+		// ---- Phase 7 input log, replay, order barrier and AI takeover helpers ---------------------------
+
+		void UpdateRosterSlotControl(uint8_t slot, uint8_t mode) {
+			// Slot 0 (host) stays human; SlotControlOrder slot 0 is rejected by the protocol helpers too.
+			if (slot == 0 || slot >= NetProtocol::c_MaxPlayers || slot >= TotalSlots || mode >= static_cast<uint8_t>(NetProtocol::SlotControlMode::Count)) {
+				return;
+			}
+			const bool human = mode == static_cast<uint8_t>(NetProtocol::SlotControlMode::Human);
+			NetRosterEntry& entry = Roster[slot];
+			entry.Slot = slot;
+			entry.Active = true;
+			entry.Human = human;
+			entry.ControlMode = mode;
+			if (!human) {
+				entry.Remote = false;
+				std::string aiName;
+				if (!NetProtocol::NormalizePlayerName("AI " + std::to_string(static_cast<int>(slot) + 1), aiName) || aiName.empty()) {
+					aiName = "AI";
+				}
+				entry.PlayerName = aiName;
+				AiControlledMask |= static_cast<uint16_t>(1U << slot);
+			} else {
+				entry.Remote = true;
+				AiControlledMask &= static_cast<uint16_t>(~(1U << slot));
+			}
+			for (NetProtocol::RosterEntry& configEntry: StartConfig.Roster) {
+				if (configEntry.Slot != slot) {
+					continue;
+				}
+				configEntry.Active = true;
+				configEntry.Human = human;
+				if (!human) {
+					configEntry.Remote = false;
+					configEntry.PlayerName = entry.PlayerName;
+				} else {
+					configEntry.Remote = true;
+				}
+			}
+			// Host slot 0 is invariant human; never synthesize a human bit that disagrees with StartConfig.Roster.
+			HumanMask = NetProtocol::GetHumanSlotMask(StartConfig.Roster);
+		}
+
+		uint16_t ComputeRequiredOrderAckMask() const {
+			uint16_t mask = 0;
+			for (const HostPeer& peer: Clients) {
+				if (!peer.RemoveRequested && peer.Slot < NetProtocol::c_MaxPlayers && peer.Conn && peer.Conn->IsEstablished() && !peer.LobbyRejectedAdmission) {
+					mask |= static_cast<uint16_t>(1U << peer.Slot);
+				}
+			}
+			return mask;
+		}
+
+		void BroadcastSlotControlOrder(const NetProtocol::SlotControlOrderMessage& order) {
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeSlotControlOrderPayload(order, payload)) {
+				return;
+			}
+			for (HostPeer& peer: Clients) {
+				if (peer.Conn && peer.Conn->IsEstablished() && !peer.LobbyRejectedAdmission) {
+					peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::SlotControlOrder), payload);
+				}
+			}
+		}
+
+		void BroadcastMatchControlOrder(const NetProtocol::MatchControlOrderMessage& order) {
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeMatchControlOrderPayload(order, payload)) {
+				return;
+			}
+			for (HostPeer& peer: Clients) {
+				if (peer.Conn && peer.Conn->IsEstablished() && !peer.LobbyRejectedAdmission) {
+					peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlOrder), payload);
+				}
+			}
+		}
+
+		bool HostIssueSlotControlOrder(uint8_t slot, uint8_t mode, uint8_t reason, uint32_t effectiveTick) {
+			if (SessionMode != Mode::Host || !MatchRunning || MatchEnded || slot == 0 || slot >= NetProtocol::c_MaxPlayers || slot >= TotalSlots) {
+				return false;
+			}
+			if (mode >= static_cast<uint8_t>(NetProtocol::SlotControlMode::Count) || reason >= static_cast<uint8_t>(NetProtocol::SlotControlReason::Count)) {
+				return false;
+			}
+			if (HostPendingOrders.size() >= NetProtocol::c_MaxPendingOrders) {
+				return false;
+			}
+			NetProtocol::SlotControlOrderMessage message;
+			message.EffectiveTick = effectiveTick;
+			message.Slot = slot;
+			message.Mode = mode;
+			message.Reason = reason;
+			message.Reserved = 0;
+			message.OrderSequence = NextOrderSequence++;
+			if (message.OrderSequence == 0) {
+				message.OrderSequence = NextOrderSequence++;
+			}
+			PendingOrder pending;
+			pending.IsSlotControl = true;
+			pending.Sequence = message.OrderSequence;
+			pending.EffectiveTick = effectiveTick;
+			pending.Slot = slot;
+			pending.Mode = mode;
+			pending.Reason = reason;
+			pending.RequiredMask = ComputeRequiredOrderAckMask();
+			pending.AckMask = 0;
+			pending.IssuedUs = NowUs();
+			HostPendingOrders.push_back(pending);
+			BroadcastSlotControlOrder(message);
+			RTE::NetLog::Instance().LogFields(effectiveTick, "order_issued", {{"kind", "slot"}, {"slot", std::to_string(slot)}, {"mode", NetProtocol::SlotControlModeName(static_cast<NetProtocol::SlotControlMode>(mode))}, {"reason", std::to_string(reason)}, {"seq", std::to_string(message.OrderSequence)}, {"required", std::to_string(pending.RequiredMask)}});
+			return true;
+		}
+
+		bool HostIssueMatchControlOrder(uint8_t action, uint8_t sourceSlot) {
+			if (SessionMode != Mode::Host || !MatchRunning || MatchEnded || action >= static_cast<uint8_t>(NetProtocol::MatchControlAction::Count) || sourceSlot >= NetProtocol::c_MaxPlayers) {
+				return false;
+			}
+			if (HostPendingOrders.size() >= NetProtocol::c_MaxPendingOrders) {
+				return false;
+			}
+			const auto actionEnum = static_cast<NetProtocol::MatchControlAction>(action);
+			if (actionEnum == NetProtocol::MatchControlAction::Pause && (Paused || HasPendingMatchAction(action))) {
+				return false;
+			}
+			if (actionEnum == NetProtocol::MatchControlAction::Resume && (!Paused || HasPendingMatchAction(action))) {
+				return false;
+			}
+			if (actionEnum == NetProtocol::MatchControlAction::Surrender && (SurrenderedMask & static_cast<uint16_t>(1U << sourceSlot)) != 0) {
+				return false;
+			}
+			uint32_t effectiveTick = NextSimTick;
+			const uint32_t skewMargin = std::max<uint32_t>(DelayTicks, NetProtocol::c_OrderEffectiveTickMarginTicks);
+			if (actionEnum == NetProtocol::MatchControlAction::Pause) {
+				effectiveTick = (Waiting || Paused) ? NextSimTick : NetProtocol::ComputeOrderEffectiveTick(std::max(NextSimTick, NextHostBundleTick), skewMargin);
+			} else if (actionEnum == NetProtocol::MatchControlAction::End) {
+				effectiveTick = (Paused || Waiting) ? NextSimTick : NetProtocol::ComputeOrderEffectiveTick(std::max(NextSimTick, NextHostBundleTick), skewMargin);
+			}
+			if (!Paused && !NetProtocol::IsOrderEffectiveTickInWindow(effectiveTick, NextSimTick)) {
+				effectiveTick = NextSimTick;
+			}
+			NetProtocol::MatchControlOrderMessage message;
+			message.EffectiveTick = effectiveTick;
+			message.Action = action;
+			message.SourceSlot = sourceSlot;
+			message.Reserved = 0;
+			message.Reserved2 = 0;
+			message.OrderSequence = NextOrderSequence++;
+			if (message.OrderSequence == 0) {
+				message.OrderSequence = NextOrderSequence++;
+			}
+			PendingOrder pending;
+			pending.IsSlotControl = false;
+			pending.Sequence = message.OrderSequence;
+			pending.EffectiveTick = effectiveTick;
+			pending.Slot = sourceSlot;
+			pending.Mode = action;
+			pending.RequiredMask = ComputeRequiredOrderAckMask();
+			pending.AckMask = 0;
+			pending.IssuedUs = NowUs();
+			HostPendingOrders.push_back(pending);
+			BroadcastMatchControlOrder(message);
+			RTE::NetLog::Instance().LogFields(effectiveTick, "order_issued", {{"kind", "match"}, {"action", NetProtocol::MatchControlActionName(actionEnum)}, {"source", std::to_string(sourceSlot)}, {"seq", std::to_string(message.OrderSequence)}, {"required", std::to_string(pending.RequiredMask)}});
+			return true;
+		}
+
+		bool HasPendingMatchAction(uint8_t action) const {
+			for (const PendingOrder& pending: HostPendingOrders) {
+				if (!pending.IsSlotControl && pending.Mode == action) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void ApplyHostOrder(const PendingOrder& pending) {
+			if (pending.IsSlotControl) {
+				const auto mode = static_cast<NetProtocol::SlotControlMode>(pending.Mode);
+				UpdateRosterSlotControl(pending.Slot, pending.Mode);
+				if (pending.Reason == static_cast<uint8_t>(NetProtocol::SlotControlReason::GraceTimeout)) {
+					++GraceTakeovers;
+				}
+				RTE::NetLog::Instance().LogFields(NextSimTick, "slot_control", {{"slot", std::to_string(pending.Slot)}, {"mode", NetProtocol::SlotControlModeName(mode)}, {"reason", std::to_string(pending.Reason)}, {"humanMask", std::to_string(HumanMask)}});
+				std::vector<uint8_t> payload;
+				NetProtocol::SlotControlOrderMessage order;
+				order.EffectiveTick = pending.EffectiveTick;
+				order.Slot = pending.Slot;
+				order.Mode = pending.Mode;
+				order.Reason = pending.Reason;
+				order.OrderSequence = pending.Sequence;
+				if (NetProtocol::EncodeSlotControlOrderPayload(order, payload)) {
+					AppendInputLogRecord(NetProtocol::InputLogRecordType::SlotControlOrder, payload);
+				}
+				return;
+			}
+			const auto action = static_cast<NetProtocol::MatchControlAction>(pending.Mode);
+			bool recordOrder = true;
+			bool endAction = false;
+			switch (action) {
+				case NetProtocol::MatchControlAction::Pause:
+					Paused = true;
+					PauseSourceSlot = pending.Slot;
+					PauseEffectiveTick = pending.EffectiveTick;
+					RTE::NetLog::Instance().LogFields(pending.EffectiveTick, "pause", {{"source", std::to_string(pending.Slot)}, {"seq", std::to_string(pending.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::Resume:
+					Paused = false;
+					RTE::NetLog::Instance().LogFields(pending.EffectiveTick, "resume", {{"source", std::to_string(pending.Slot)}, {"seq", std::to_string(pending.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::Surrender:
+					if (pending.Slot < NetProtocol::c_MaxPlayers) {
+						SurrenderedMask |= static_cast<uint16_t>(1U << pending.Slot);
+					}
+					RTE::NetLog::Instance().LogFields(pending.EffectiveTick, "surrender", {{"slot", std::to_string(pending.Slot)}, {"seq", std::to_string(pending.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::End:
+					MatchEnded = true;
+					EndEffectiveTick = pending.EffectiveTick;
+					MatchRunning = false;
+					Paused = false;
+					TickInProgress = false;
+					Waiting = false;
+					WaitingSlotMask = 0;
+					RTE::NetLog::Instance().LogFields(pending.EffectiveTick, "match_end", {{"source", std::to_string(pending.Slot)}, {"seq", std::to_string(pending.Sequence)}});
+					endAction = true;
+					break;
+				default:
+					break;
+			}
+			if (recordOrder) {
+				std::vector<uint8_t> payload;
+				NetProtocol::MatchControlOrderMessage order;
+				order.EffectiveTick = pending.EffectiveTick;
+				order.Action = pending.Mode;
+				order.SourceSlot = pending.Slot;
+				order.OrderSequence = pending.Sequence;
+				if (NetProtocol::EncodeMatchControlOrderPayload(order, payload)) {
+					AppendInputLogRecord(NetProtocol::InputLogRecordType::MatchControlOrder, payload);
+				}
+			}
+			if (endAction) {
+				StopInputLogRecordingInternal();
+			}
+		}
+
+		void ApplyHostPendingOrders(uint64_t nowUs) {
+			const uint16_t connectedMask = ComputeRequiredOrderAckMask();
+			for (auto it = HostPendingOrders.begin(); it != HostPendingOrders.end();) {
+				it->RequiredMask = static_cast<uint16_t>(it->RequiredMask & connectedMask);
+				const uint64_t elapsedUs = nowUs >= it->IssuedUs ? nowUs - it->IssuedUs : 0ULL;
+				const NetProtocol::OrderBarrierDecision barrier = NetProtocol::EvaluateOrderBarrier(it->AckMask, it->RequiredMask, elapsedUs, NetProtocol::c_OrderBarrierTimeoutMs);
+				if (barrier == NetProtocol::OrderBarrierDecision::Timeout) {
+					// Never proceed while a required peer has not acked: the host would change HumanMask while a
+					// slow peer still uses the old one. Drop non-acking connected peers from the barrier; the
+					// order applies on a later poll only after the remaining required peers have acked.
+					const uint16_t missing = static_cast<uint16_t>(it->RequiredMask & static_cast<uint16_t>(~it->AckMask));
+					if (!it->TimeoutLogged) {
+						it->TimeoutLogged = true;
+						RTE::NetLog::Instance().LogFields(it->EffectiveTick, "order_barrier_timeout", {{"seq", std::to_string(it->Sequence)}, {"acked", std::to_string(it->AckMask)}, {"required", std::to_string(it->RequiredMask)}, {"missing", std::to_string(missing)}});
+					}
+					for (HostPeer& peer: Clients) {
+						if (peer.Slot < NetProtocol::c_MaxPlayers && (missing & static_cast<uint16_t>(1U << peer.Slot)) != 0) {
+							RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "order barrier timeout");
+						}
+					}
+					++it;
+					continue;
+				}
+				if (barrier == NetProtocol::OrderBarrierDecision::Apply && NextSimTick >= it->EffectiveTick) {
+					const PendingOrder pending = *it;
+					it = HostPendingOrders.erase(it);
+					ApplyHostOrder(pending);
+					if (!MatchRunning) {
+						break;
+					}
+					continue;
+				}
+				++it;
+			}
+		}
+
+		bool IsHostTickBlockedByPendingOrder(uint32_t tick) const {
+			for (const PendingOrder& pending: HostPendingOrders) {
+				if (tick >= pending.EffectiveTick) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void ApplyClientOrder(const ClientPendingOrder& order) {
+			if (order.IsSlotControl) {
+				UpdateRosterSlotControl(order.Slot, order.Mode);
+				RTE::NetLog::Instance().LogFields(order.EffectiveTick, "slot_control", {{"slot", std::to_string(order.Slot)}, {"mode", NetProtocol::SlotControlModeName(static_cast<NetProtocol::SlotControlMode>(order.Mode))}, {"seq", std::to_string(order.Sequence)}, {"humanMask", std::to_string(HumanMask)}});
+				return;
+			}
+			const auto action = static_cast<NetProtocol::MatchControlAction>(order.Mode);
+			switch (action) {
+				case NetProtocol::MatchControlAction::Pause:
+					Paused = true;
+					PauseSourceSlot = order.Slot;
+					PauseEffectiveTick = order.EffectiveTick;
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "pause", {{"source", std::to_string(order.Slot)}, {"seq", std::to_string(order.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::Resume:
+					Paused = false;
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "resume", {{"source", std::to_string(order.Slot)}, {"seq", std::to_string(order.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::Surrender:
+					if (order.Slot < NetProtocol::c_MaxPlayers) {
+						SurrenderedMask |= static_cast<uint16_t>(1U << order.Slot);
+					}
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "surrender", {{"slot", std::to_string(order.Slot)}, {"seq", std::to_string(order.Sequence)}});
+					break;
+				case NetProtocol::MatchControlAction::End:
+					MatchEnded = true;
+					EndEffectiveTick = order.EffectiveTick;
+					MatchRunning = false;
+					Paused = false;
+					TickInProgress = false;
+					Waiting = false;
+					WaitingSlotMask = 0;
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "match_end", {{"source", std::to_string(order.Slot)}, {"seq", std::to_string(order.Sequence)}});
+					break;
+				default:
+					break;
+			}
+		}
+
+		void ApplyClientOrdersDue() {
+			if (SessionMode != Mode::Client || ClientPendingOrders.empty()) {
+				return;
+			}
+			for (auto it = ClientPendingOrders.begin(); it != ClientPendingOrders.end();) {
+				if (NextSimTick >= it->EffectiveTick) {
+					const ClientPendingOrder order = *it;
+					it = ClientPendingOrders.erase(it);
+					ApplyClientOrder(order);
+					if (MatchEnded) {
+						break;
+					}
+					continue;
+				}
+				++it;
+			}
+		}
+
+		bool ClientHasQueuedEndOrder() const {
+			if (MatchEnded) {
+				return true;
+			}
+			for (const ClientPendingOrder& order: ClientPendingOrders) {
+				if (!order.IsSlotControl && order.Mode == static_cast<uint8_t>(NetProtocol::MatchControlAction::End)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/// A received (queued) End order is a clean terminal even if the host closed the TCP connection before the
+		/// client reached its effective tick; apply it now instead of misclassifying the close as host loss.
+		void ApplyClientQueuedEndNow() {
+			if (MatchEnded) {
+				return;
+			}
+			for (auto it = ClientPendingOrders.begin(); it != ClientPendingOrders.end(); ++it) {
+				if (!it->IsSlotControl && it->Mode == static_cast<uint8_t>(NetProtocol::MatchControlAction::End)) {
+					const ClientPendingOrder order = *it;
+					ClientPendingOrders.erase(it);
+					ApplyClientOrder(order);
+					return;
+				}
+			}
+		}
+
+		void ApplyReplaySlotOrdersDue() {
+			for (auto it = ReplaySlotOrders.begin(); it != ReplaySlotOrders.end();) {
+				if (NextSimTick >= it->EffectiveTick) {
+					const ClientPendingOrder order = *it;
+					it = ReplaySlotOrders.erase(it);
+					UpdateRosterSlotControl(order.Slot, order.Mode);
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "slot_control", {{"slot", std::to_string(order.Slot)}, {"mode", NetProtocol::SlotControlModeName(static_cast<NetProtocol::SlotControlMode>(order.Mode))}, {"seq", std::to_string(order.Sequence)}, {"replay", "1"}});
+					continue;
+				}
+				++it;
+			}
+		}
+
+		void SendOrderAckToHost(const NetProtocol::OrderAckMessage& ack) {
+			if (SessionMode != Mode::Client || !ClientConnection || !ClientConnection->IsEstablished()) {
+				return;
+			}
+			std::vector<uint8_t> payload;
+			if (NetProtocol::EncodeOrderAckPayload(ack, payload)) {
+				ClientConnection->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::OrderAck), payload);
+			}
+		}
+
+		bool HandleHostOrderAck(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::OrderAckMessage ack;
+			if (!NetProtocol::DecodeOrderAckPayload(AsBytes(payload), ack) || ack.Slot != peer.Slot) {
+				RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "invalid OrderAck");
+				return false;
+			}
+			for (PendingOrder& pending: HostPendingOrders) {
+				if (pending.Sequence != ack.OrderSequence) {
+					continue;
+				}
+				const bool kindMatches = (ack.Kind == static_cast<uint8_t>(NetProtocol::OrderKind::SlotControl)) == pending.IsSlotControl;
+				if (kindMatches) {
+					pending.AckMask |= static_cast<uint16_t>(1U << peer.Slot);
+					RTE::NetLog::Instance().LogFields(pending.EffectiveTick, "order_ack", {{"seq", std::to_string(pending.Sequence)}, {"slot", std::to_string(peer.Slot)}});
+				}
+				break;
+			}
+			(void)nowUs;
+			return true;
+		}
+
+		bool HandleHostBundleNack(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::BundleNackMessage nack;
+			if (!NetProtocol::DecodeBundleNackPayload(AsBytes(payload), nack) || nack.Slot != peer.Slot) {
+				RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "invalid BundleNack");
+				return false;
+			}
+			if (!peer.NackLimiter.Consume(nowUs, 1)) {
+				++RateLimitedMessages;
+				if (!peer.LoggedRateLimit) {
+					peer.LoggedRateLimit = true;
+					RTE::NetLog::Instance().LogFields(NextSimTick, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "nack"}});
+				}
+				return true;
+			}
+			for (uint32_t tick = nack.FirstTick; tick <= nack.LastTick; ++tick) {
+				auto it = RebroadcastBundles.find(tick);
+				if (it != RebroadcastBundles.end()) {
+					if (SendBundleToPeer(peer, it->second)) {
+						++NackRetransmits;
+					}
+				}
+				if (tick == nack.LastTick) {
+					break;
+				}
+			}
+			RTE::NetLog::Instance().LogFields(NextSimTick, "nack_retransmit", {{"slot", std::to_string(peer.Slot)}, {"first", std::to_string(nack.FirstTick)}, {"last", std::to_string(nack.LastTick)}});
+			return true;
+		}
+
+		bool SendBundleToPeer(HostPeer& peer, const NetProtocol::InputBundle& bundle) {
+			if (!peer.Conn || !peer.Conn->IsEstablished() || !peer.UdpPeer.IsValid()) {
+				return false;
+			}
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeInputBundlePayload(bundle, payload)) {
+				return false;
+			}
+			std::vector<uint8_t> packet;
+			if (!NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), peer.Conn->GetSessionToken(), payload.data(), payload.size(), packet)) {
+				return false;
+			}
+			MaxUdpPacketBytesSent = std::max(MaxUdpPacketBytesSent, static_cast<uint32_t>(packet.size()));
+			MaxBundlePayloadBytesSent = std::max(MaxBundlePayloadBytesSent, static_cast<uint32_t>(payload.size()));
+			size_t sent = 0;
+			const NetSocket::IoStatus status = UdpSocket.SendTo(packet.data(), packet.size(), peer.UdpPeer, sent);
+			if (status == NetSocket::IoStatus::Ok && sent == packet.size()) {
+				BytesSent += packet.size();
+				return true;
+			}
+			return false;
+		}
+
+		void SendClientBundleNack(uint64_t nowUs) {
+			if (SessionMode != Mode::Client || !ClientConnection || !ClientConnection->IsEstablished() || !MatchRunning || Paused || MatchEnded) {
+				return;
+			}
+			if (!ClientNackLimiter.Consume(nowUs, 1)) {
+				++RateLimitedMessages;
+				return;
+			}
+			NetProtocol::BundleNackMessage nack;
+			nack.FirstTick = NextSimTick;
+			const uint32_t span = static_cast<uint32_t>(DelayTicks) + 2;
+			nack.LastTick = NextSimTick + span;
+			nack.Slot = LocalSlot;
+			nack.Reserved = 0;
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeBundleNackPayload(nack, payload)) {
+				return;
+			}
+			if (ClientConnection->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::BundleNack), payload)) {
+				LastClientNackUs = nowUs;
+				++NackRequests;
+				RTE::NetLog::Instance().LogFields(NextSimTick, "nack_request", {{"first", std::to_string(nack.FirstTick)}, {"last", std::to_string(nack.LastTick)}});
+			}
+		}
+
+		void FlushInputLogChunk() {
+			if (InputLogPending.empty() || !InputLogRecording) {
+				return;
+			}
+			std::vector<uint8_t> compressed;
+			const bool canCompress = NetProtocol::CompressInputLogChunkRle(InputLogPending.data(), InputLogPending.size(), compressed) && compressed.size() < InputLogPending.size();
+			const std::vector<uint8_t>& stored = canCompress ? compressed : InputLogPending;
+			std::vector<uint8_t> header;
+			if (!NetProtocol::EncodeInputLogChunkHeader(canCompress, static_cast<uint32_t>(InputLogPending.size()), static_cast<uint32_t>(stored.size()), header)) {
+				InputLogFailed = true;
+				return;
+			}
+			if (InputLogBytes + header.size() + stored.size() > NetProtocol::c_InputLogMaxFileBytes) {
+				InputLogFailed = true;
+				RTE::NetLog::Instance().Log(NextSimTick, "input_log_limit", "reason=max_file_bytes");
+				return;
+			}
+			if (!InputLogFile.is_open()) {
+				InputLogFailed = true;
+				return;
+			}
+			InputLogFile.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+			InputLogFile.write(reinterpret_cast<const char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+			if (!InputLogFile) {
+				InputLogFailed = true;
+				return;
+			}
+			InputLogBytes += header.size() + stored.size();
+			InputLogPending.clear();
+		}
+
+		void AppendInputLogRecord(NetProtocol::InputLogRecordType type, const std::vector<uint8_t>& payload) {
+			if (!InputLogRecording || InputLogFailed) {
+				return;
+			}
+			// Reserve one record slot for the terminating End record so a full log stays parseable within the cap.
+			if (InputLogRecords >= NetProtocol::c_MaxInputLogRecords - 1) {
+				InputLogFailed = true;
+				RTE::NetLog::Instance().Log(NextSimTick, "input_log_limit", "reason=max_records");
+				return;
+			}
+			std::vector<uint8_t> record;
+			if (!NetProtocol::EncodeInputLogRecord(type, payload.data(), payload.size(), record)) {
+				return;
+			}
+			if (record.size() > NetProtocol::c_InputLogMaxChunkUncompressedBytes) {
+				return;
+			}
+			if (!InputLogPending.empty() && InputLogPending.size() + record.size() > NetProtocol::c_InputLogMaxChunkUncompressedBytes) {
+				FlushInputLogChunk();
+				if (InputLogFailed) {
+					return;
+				}
+			}
+			InputLogPending.insert(InputLogPending.end(), record.begin(), record.end());
+			++InputLogRecords;
+		}
+
+		bool StartInputLogRecordingInternal(const std::string& path) {
+			StopInputLogRecordingInternal();
+			if (path.empty() || !HasStartConfig) {
+				return false;
+			}
+			InputLogPath = path;
+			InputLogFile.open(path, std::ios::out | std::ios::trunc | std::ios::binary);
+			if (!InputLogFile.is_open()) {
+				InputLogPath.clear();
+				return false;
+			}
+			NetProtocol::InputLogHeader header;
+			header.StartConfig = StartConfig;
+			header.TotalTicks = 0;
+			std::vector<uint8_t> headerBytes;
+			if (!NetProtocol::EncodeInputLogHeader(header, headerBytes) || headerBytes.size() > NetProtocol::c_InputLogMaxFileBytes) {
+				InputLogFile.close();
+				InputLogPath.clear();
+				return false;
+			}
+			InputLogFile.write(reinterpret_cast<const char*>(headerBytes.data()), static_cast<std::streamsize>(headerBytes.size()));
+			if (!InputLogFile) {
+				InputLogFile.close();
+				InputLogPath.clear();
+				return false;
+			}
+			InputLogPending.clear();
+			InputLogRecording = true;
+			InputLogFailed = false;
+			InputLogRecords = 0;
+			InputLogBytes = headerBytes.size();
+			InputLogTicks = 0;
+			RTE::NetLog::Instance().LogFields(NextSimTick, "input_log_start", {{"bytes", std::to_string(headerBytes.size())}});
+			return true;
+		}
+
+		void StopInputLogRecordingInternal() {
+			if (!InputLogRecording && !InputLogFile.is_open()) {
+				return;
+			}
+			if (InputLogRecording && InputLogRecords < NetProtocol::c_MaxInputLogRecords) {
+				// Best-effort terminating End record (also for a partial log stopped at an I/O/limit failure) so
+				// parsers see an explicit final tick/hash; the write is bounded by the same file-size cap.
+				NetProtocol::InputLogEndRecord endRecord;
+				endRecord.FinalTick = CompletedSimTicks;
+				endRecord.FinalHash = DeterminismChecker::ComputeSimStateHash(true);
+				std::vector<uint8_t> payload;
+				std::vector<uint8_t> record;
+				if (NetProtocol::EncodeInputLogEndRecord(endRecord, payload) && NetProtocol::EncodeInputLogRecord(NetProtocol::InputLogRecordType::End, payload.data(), payload.size(), record) && record.size() <= NetProtocol::c_InputLogMaxChunkUncompressedBytes) {
+					if (!InputLogPending.empty() && InputLogPending.size() + record.size() > NetProtocol::c_InputLogMaxChunkUncompressedBytes) {
+						FlushInputLogChunk();
+					}
+					if (InputLogPending.size() + record.size() <= NetProtocol::c_InputLogMaxChunkUncompressedBytes) {
+						InputLogPending.insert(InputLogPending.end(), record.begin(), record.end());
+						++InputLogRecords;
+						const bool wasFailed = InputLogFailed;
+						InputLogFailed = false; // allow the terminating End chunk to flush if the byte budget permits
+						FlushInputLogChunk();
+						InputLogFailed = InputLogFailed || wasFailed;
+					}
+				}
+			}
+			if (InputLogFile.is_open()) {
+				InputLogFile.flush();
+				InputLogFile.close();
+			}
+			if (InputLogRecording) {
+				RTE::NetLog::Instance().LogFields(CompletedSimTicks, "input_log_stop", {{"records", std::to_string(InputLogRecords)}, {"bytes", std::to_string(InputLogBytes)}, {"failed", InputLogFailed ? "1" : "0"}});
+			}
+			InputLogRecording = false;
+			InputLogPending.clear();
+		}
+
+		void ApplyStartConfigToRoster(const NetProtocol::StartConfigMessage& config) {
+			StartConfig = config;
+			TotalSlots = config.TotalSlots;
+			DelayTicks = config.DelayTicks;
+			HumanMask = NetProtocol::GetHumanSlotMask(config.Roster);
+			for (uint8_t slot = 0; slot < NetProtocol::c_MaxPlayers; ++slot) {
+				Roster[slot] = NetRosterEntry();
+			}
+			bool haveHuman = false;
+			for (const NetProtocol::RosterEntry& entry: config.Roster) {
+				if (entry.Slot >= NetProtocol::c_MaxPlayers) {
+					continue;
+				}
+				NetRosterEntry& out = Roster[entry.Slot];
+				out.Slot = entry.Slot;
+				out.Active = entry.Active;
+				out.Human = entry.Human;
+				out.Remote = entry.Remote;
+				out.Team = entry.Team;
+				out.ColorIndex = entry.ColorIndex;
+				out.ControlMode = entry.Human ? static_cast<uint8_t>(NetProtocol::SlotControlMode::Human) : static_cast<uint8_t>(NetProtocol::SlotControlMode::AI);
+				out.PlayerName = entry.PlayerName;
+				if (entry.Human) {
+					haveHuman = true;
+				}
+			}
+			DesiredHumans = 0;
+			for (const NetProtocol::RosterEntry& entry: config.Roster) {
+				if (entry.Active && entry.Human) {
+					++DesiredHumans;
+				}
+			}
+			(void)haveHuman;
+		}
+
+		bool ParseInputLogFile(const std::string& path, NetProtocol::InputLogHeader& outHeader, std::string& outError) {
+			outError.clear();
+			std::ifstream file(path, std::ios::in | std::ios::binary);
+			if (!file) {
+				outError = "failed to open input log";
+				return false;
+			}
+			file.seekg(0, std::ios::end);
+			const std::streamoff size = file.tellg();
+			if (size == 0) {
+				outError = "empty input log";
+				return false;
+			}
+			if (size < 0 || static_cast<uint64_t>(size) > NetProtocol::c_InputLogMaxFileBytes) {
+				outError = "input log size invalid or exceeds bound";
+				return false;
+			}
+			file.seekg(0, std::ios::beg);
+			std::vector<uint8_t> data(static_cast<size_t>(size));
+			if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))) {
+				outError = "failed to read input log";
+				return false;
+			}
+			size_t offset = 0;
+			size_t consumed = 0;
+			if (!NetProtocol::DecodeInputLogHeader(std::span<const uint8_t>(data.data(), data.size()), outHeader, consumed)) {
+				outError = "invalid input log header";
+				return false;
+			}
+			offset = consumed;
+			ReplayBundles.clear();
+			ReplayExpectedChecksums.clear();
+			ReplaySlotOrders.clear();
+			ReplayHasEndRecord = false;
+			ReplayEndRecord = NetProtocol::InputLogEndRecord();
+			ReplayHasBundle = false;
+			ReplayLastBundleTick = 0;
+			size_t recordCount = 0;
+			while (offset < data.size()) {
+				if (offset + NetProtocol::c_InputLogChunkHeaderBytes > data.size()) {
+					outError = "truncated input log chunk header";
+					return false;
+				}
+				bool compressed = false;
+				uint32_t uncompressedSize = 0;
+				uint32_t storedSize = 0;
+				if (!NetProtocol::DecodeInputLogChunkHeader(std::span<const uint8_t>(data.data() + offset, data.size() - offset), compressed, uncompressedSize, storedSize)) {
+					outError = "invalid input log chunk header";
+					return false;
+				}
+				offset += NetProtocol::c_InputLogChunkHeaderBytes;
+				if (storedSize > data.size() - offset) {
+					outError = "truncated input log chunk payload";
+					return false;
+				}
+				std::vector<uint8_t> chunk;
+				if (compressed) {
+					if (!NetProtocol::DecompressInputLogChunkRle(std::span<const uint8_t>(data.data() + offset, storedSize), uncompressedSize, chunk)) {
+						outError = "invalid compressed input log chunk";
+						return false;
+					}
+				} else {
+					if (storedSize != uncompressedSize) {
+						outError = "input log chunk size mismatch";
+						return false;
+					}
+					chunk.assign(data.data() + offset, data.data() + offset + storedSize);
+				}
+				offset += storedSize;
+				size_t pos = 0;
+				while (pos < chunk.size()) {
+					uint8_t recordType = 0;
+					uint16_t payloadLength = 0;
+					size_t headerBytes = 0;
+					if (!NetProtocol::DecodeInputLogRecordHeader(std::span<const uint8_t>(chunk.data() + pos, chunk.size() - pos), recordType, payloadLength, headerBytes) || pos + headerBytes + payloadLength > chunk.size()) {
+						outError = "invalid input log record";
+						return false;
+					}
+					const std::span<const uint8_t> payloadSpan(chunk.data() + pos + headerBytes, payloadLength);
+					pos += headerBytes + payloadLength;
+					++recordCount;
+					if (recordCount > NetProtocol::c_MaxInputLogRecords) {
+						outError = "input log record count exceeds bound";
+						return false;
+					}
+					switch (static_cast<NetProtocol::InputLogRecordType>(recordType)) {
+						case NetProtocol::InputLogRecordType::OrderedBundle: {
+							NetProtocol::InputBundle bundle;
+							if (!NetProtocol::DecodeInputBundlePayload(payloadSpan, bundle)) {
+								outError = "invalid ordered bundle record";
+								return false;
+							}
+							ReplayBundles[bundle.Tick] = bundle;
+							if (!ReplayHasBundle || bundle.Tick > ReplayLastBundleTick) {
+								ReplayLastBundleTick = bundle.Tick;
+								ReplayHasBundle = true;
+							}
+							break;
+						}
+						case NetProtocol::InputLogRecordType::SlotControlOrder: {
+							NetProtocol::SlotControlOrderMessage order;
+							if (!NetProtocol::DecodeSlotControlOrderPayload(payloadSpan, order)) {
+								outError = "invalid slot control order record";
+								return false;
+							}
+							ClientPendingOrder pending;
+							pending.IsSlotControl = true;
+							pending.Sequence = order.OrderSequence;
+							pending.EffectiveTick = order.EffectiveTick;
+							pending.Slot = order.Slot;
+							pending.Mode = order.Mode;
+							ReplaySlotOrders.push_back(pending);
+							break;
+						}
+						case NetProtocol::InputLogRecordType::MatchControlOrder: {
+							NetProtocol::MatchControlOrderMessage order;
+							if (!NetProtocol::DecodeMatchControlOrderPayload(payloadSpan, order)) {
+								outError = "invalid match control order record";
+								return false;
+							}
+							break;
+						}
+						case NetProtocol::InputLogRecordType::Checksum: {
+							NetProtocol::InputLogChecksumRecord checksum;
+							if (!NetProtocol::DecodeInputLogChecksumRecord(payloadSpan, checksum)) {
+								outError = "invalid checksum record";
+								return false;
+							}
+							ReplayExpectedChecksums[checksum.Tick] = checksum.Hash;
+							break;
+						}
+						case NetProtocol::InputLogRecordType::End: {
+							NetProtocol::InputLogEndRecord endRecord;
+							if (!NetProtocol::DecodeInputLogEndRecord(payloadSpan, endRecord)) {
+								outError = "invalid end record";
+								return false;
+							}
+							ReplayHasEndRecord = true;
+							ReplayEndRecord = endRecord;
+							break;
+						}
+						default:
+							outError = "unknown input log record type";
+							return false;
+					}
+				}
+			}
+			if (!ReplayHasEndRecord) {
+				outError = "input log missing end record";
+				return false;
+			}
+			// EndRecord.FinalTick is authoritative: truncate any pipelined bundles recorded at/after it so replay
+			// runs exactly FinalTick ticks (recording may have stopped without an End order, e.g. -sim-updates N).
+			const uint32_t finalTick = ReplayEndRecord.FinalTick;
+			for (auto it = ReplayBundles.lower_bound(finalTick); it != ReplayBundles.end();) {
+				it = ReplayBundles.erase(it);
+			}
+			ReplayHasBundle = !ReplayBundles.empty();
+			ReplayLastBundleTick = ReplayHasBundle ? ReplayBundles.rbegin()->first : 0;
+			std::stable_sort(ReplaySlotOrders.begin(), ReplaySlotOrders.end(), [](const ClientPendingOrder& left, const ClientPendingOrder& right) { return left.EffectiveTick < right.EffectiveTick; });
+			return true;
+		}
+
+		void FailReplay(const std::string& detail) {
+			if (!ReplayMismatch) {
+				ReplayMismatch = true;
+				ReplayError = detail;
+				FatalError = true;
+				ErrorDetail = detail;
+				RTE::NetLog::Instance().LogFields(NextSimTick, "replay_mismatch", {{"detail", detail}});
+			}
+			ReplayFinished = true;
+			MatchRunning = false;
+			MatchEnded = true;
+			TickInProgress = false;
+			Waiting = false;
+			WaitingSlotMask = 0;
+		}
+
+		void FinishReplayTick() {
+			if (!ReplayActive || ReplayFinished) {
+				return;
+			}
+			// EndRecord.FinalTick is authoritative: replay stops exactly at FinalTick (recorded bundles at or
+			// after FinalTick were truncated by ParseInputLogFile).
+			const uint32_t finalTick = ReplayEndRecord.FinalTick;
+			if (NextSimTick < finalTick) {
+				return;
+			}
+			if (NextSimTick > finalTick) {
+				FailReplay("replay exceeded recorded final tick: expected=" + std::to_string(finalTick) + " actual=" + std::to_string(NextSimTick));
+				return;
+			}
+			const uint64_t finalHash = DeterminismChecker::ComputeSimStateHash(true);
+			ReplayFinalHashChecked = finalHash;
+			const bool hashMatches = ReplayHasEndRecord && ReplayEndRecord.FinalHash == finalHash && ReplayEndRecord.FinalTick == NextSimTick;
+			ReplayFinalHashMatched = hashMatches;
+			ReplayFinished = true;
+			MatchRunning = false;
+			MatchEnded = true;
+			TickInProgress = false;
+			if (!hashMatches) {
+				FailReplay("replay final hash mismatch: expected tick=" + std::to_string(ReplayEndRecord.FinalTick) + " hash=" + std::to_string(ReplayEndRecord.FinalHash) + " actual tick=" + std::to_string(NextSimTick) + " hash=" + std::to_string(finalHash));
+				return;
+			}
+			RTE::NetLog::Instance().LogFields(NextSimTick, "replay_end", {{"tick", std::to_string(NextSimTick)}, {"hash", std::to_string(finalHash)}});
+		}
+
+		bool StartReplayInternal(const std::string& path, std::string& outError) {
+			if (Started || Configured) {
+				StopLobbyAndReset();
+			}
+			NetProtocol::InputLogHeader header;
+			// Reset first (clears replay maps), then parse the log into those maps.
+			NetLaunchConfig replayConfig = NetLaunchConfig();
+			replayConfig.Enabled = true;
+			replayConfig.Mode = static_cast<uint8_t>(Mode::Replay);
+			Config = replayConfig;
+			SessionMode = Mode::Replay;
+			Configured = true;
+			Started = true;
+			ShuttingDown = false;
+			ResetForStart();
+			if (!ParseInputLogFile(path, header, outError)) {
+				Configured = false;
+				Started = false;
+				SessionMode = Mode::Offline;
+				return false;
+			}
+			Config.Enabled = true;
+			Config.Mode = static_cast<uint8_t>(Mode::Replay);
+			Config.Port = NetProtocol::c_DefaultPort;
+			Config.Slots = header.StartConfig.TotalSlots;
+			Config.Humans = 2;
+			Config.PlayerName = "Replay";
+			Config.ActivityType = header.StartConfig.ActivityType;
+			Config.ActivityName = header.StartConfig.ActivityName;
+			Config.ScenarioName = header.StartConfig.ScenarioName;
+			Config.LobbyMode = false;
+			Config.DedicatedHost = false;
+			Config.InputLogPath.clear();
+			ApplyStartConfigToRoster(header.StartConfig);
+			LocalSlot = 0;
+			HasStartConfig = true;
+			if (!SimConfig::FreezeForMatch(header.StartConfig.MatchSimConfig)) {
+				outError = "failed to freeze replay SimConfig";
+				Configured = false;
+				Started = false;
+				SessionMode = Mode::Offline;
+				return false;
+			}
+			ReplayActive = true;
+			ReplayMismatch = false;
+			ReplayFinished = false;
+			ReplayError.clear();
+			StartMatchCommon(false, 0, header.StartConfig.DelayTicks, HumanMask);
+			SessionMode = Mode::Replay;
+			ApplyReplaySlotOrdersDue();
+			RTE::NetLog::Instance().LogFields(0, "replay_start", {{"slots", std::to_string(TotalSlots)}, {"delay", std::to_string(static_cast<int>(DelayTicks))}, {"bundles", std::to_string(ReplayBundles.size())}});
+			return true;
 		}
 
 		void StartHost() {
@@ -1149,7 +2215,9 @@ namespace RTE {
 			SessionState = NetProtocol::SessionState::Idle;
 			AdvanceSessionTo(SessionState, NetProtocol::SessionState::WaitingForConfig);
 			Started = true;
-			NetLog("host started on port " + std::to_string(Config.Port));
+			NetMessage("host started on port " + std::to_string(Config.Port));
+			RTE::NetLog::Instance().LogFields(0, "host_start", {{"port", std::to_string(Config.Port)}, {"mode", Config.DedicatedHost ? "dedicated" : "direct"}, {"lobby", Config.LobbyMode ? "1" : "0"}, {"slots", std::to_string(Config.Slots)}, {"humans", std::to_string(Config.Humans)}, {"mapper", "placeholder"}});
+			LogState("host", "WaitingForConfig");
 		}
 
 		void StartClient() {
@@ -1171,7 +2239,9 @@ namespace RTE {
 			NextConnectAttemptUs = 0;
 			SessionState = NetProtocol::SessionState::Idle;
 			Started = true;
-			NetLog("client started for " + Config.JoinHostPort + ":" + std::to_string(Config.Port));
+			NetMessage("client started for " + Config.JoinHostPort + ":" + std::to_string(Config.Port));
+			RTE::NetLog::Instance().LogFields(0, "client_start", {{"port", std::to_string(Config.Port)}, {"lobby", Config.LobbyMode ? "1" : "0"}});
+			LogState("client", "Connecting");
 		}
 
 		void AddRosterEntry(NetProtocol::RosterEntry& out, uint8_t slot, bool active, bool human, bool remote, uint8_t team, uint8_t color, const std::string& name) {
@@ -1189,6 +2259,33 @@ namespace RTE {
 				}
 			}
 			out.PlayerName = normalized;
+		}
+
+		bool HostRttSamplesReady() const {
+			for (const HostPeer& peer: Clients) {
+				if (IsPeerStartParticipant(peer) && (!peer.Conn || !peer.Conn->HasRttSample())) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/// Bounded wait for at least one RTT/jitter sample from every start participant before computing D.
+		/// Returns true when ready or when the bounded window expires (documented fallback: no sample -> LAN D=2).
+		bool HostWaitForRttSamples(uint64_t nowUs) {
+			if (HostRttSamplesReady()) {
+				HostRttWaitStartUs = 0;
+				return true;
+			}
+			if (HostRttWaitStartUs == 0) {
+				HostRttWaitStartUs = nowUs;
+			}
+			if (nowUs >= HostRttWaitStartUs && nowUs - HostRttWaitStartUs >= NetProtocol::c_HostRttSampleWaitMs * 1000ULL) {
+				HostRttWaitStartUs = 0;
+				RTE::NetLog::Instance().LogFields(NextSimTick, "rtt_sample_timeout", {{"waitedMs", std::to_string(NetProtocol::c_HostRttSampleWaitMs)}});
+				return true;
+			}
+			return false;
 		}
 
 		bool BuildHostRosterAndConfig() {
@@ -1243,7 +2340,8 @@ namespace RTE {
 			uint32_t maxJitter = 0;
 			bool anySample = false;
 			for (const HostPeer& peer: Clients) {
-				if (peer.Conn && peer.Conn->HasRttSample()) {
+				// Only established non-rejected start participants contribute RTT/jitter to D.
+				if (IsPeerStartParticipant(peer) && peer.Conn && peer.Conn->HasRttSample()) {
 					anySample = true;
 					maxRtt = std::max(maxRtt, peer.Conn->GetRttMicroseconds());
 					maxJitter = std::max(maxJitter, peer.Conn->GetJitterMicroseconds());
@@ -1310,6 +2408,9 @@ namespace RTE {
 				Roster[slot] = NetRosterEntry();
 			}
 			for (const NetProtocol::RosterEntry& entry: StartConfig.Roster) {
+				if (entry.Slot >= NetProtocol::c_MaxPlayers) {
+					continue;
+				}
 				NetRosterEntry& out = Roster[entry.Slot];
 				out.Slot = entry.Slot;
 				out.Active = entry.Active;
@@ -1317,6 +2418,7 @@ namespace RTE {
 				out.Remote = entry.Remote;
 				out.Team = entry.Team;
 				out.ColorIndex = entry.ColorIndex;
+				out.ControlMode = entry.Human ? static_cast<uint8_t>(NetProtocol::SlotControlMode::Human) : static_cast<uint8_t>(NetProtocol::SlotControlMode::AI);
 				out.PlayerName = entry.PlayerName;
 			}
 			return true;
@@ -1346,6 +2448,8 @@ namespace RTE {
 			HostConfigSent = true;
 			HostConfigSentUs = NowUs();
 			AdvanceSessionTo(SessionState, NetProtocol::SessionState::ConfigAck);
+			RTE::NetLog::Instance().LogFields(0, "start_config", {{"slots", std::to_string(StartConfig.TotalSlots)}, {"humans", std::to_string(static_cast<int>(DesiredHumans))}, {"delay", std::to_string(static_cast<int>(StartConfig.DelayTicks))}, {"seed", std::to_string(StartConfig.Seed)}, {"activity", StartConfig.ActivityType + "/" + StartConfig.ActivityName}, {"scenario", StartConfig.ScenarioName}});
+			LogState("host", "ConfigAck");
 			if (Config.LobbyMode) {
 				LobbyStateMessage.Started = true;
 				++LobbyStateMessage.Revision;
@@ -1355,7 +2459,7 @@ namespace RTE {
 				LobbyFailure = LobbyFailureReason::None;
 				LobbyErrorDetail.clear();
 			}
-			NetLog("host sent StartConfig");
+			NetMessage("host sent StartConfig");
 			return true;
 		}
 
@@ -1389,7 +2493,8 @@ namespace RTE {
 				}
 			}
 			HostStartAckSent = true;
-			NetLog("host sent StartAck");
+			LogState("host", "StartAck");
+			NetMessage("host sent StartAck");
 			return true;
 		}
 
@@ -1458,7 +2563,8 @@ namespace RTE {
 			HostReportedWaitMask = 0;
 			HostReportedWaitTick = 0;
 			AdvanceSessionTo(SessionState, NetProtocol::SessionState::Started);
-			NetLog(std::string(hostSide ? "host" : "client") + " StartMatchCommon startTick=" + std::to_string(startTick) + " delay=" + std::to_string(static_cast<int>(delay)) + " humanMask=" + std::to_string(activeHumanMask));
+			LogState(hostSide ? "host" : "client", "Started");
+			NetMessage(std::string(hostSide ? "host" : "client") + " StartMatchCommon startTick=" + std::to_string(startTick) + " delay=" + std::to_string(static_cast<int>(delay)) + " humanMask=" + std::to_string(activeHumanMask));
 			PriorInputFrameSource = g_UInputMan.GetInputFrameSource();
 			LockstepModeActive = true;
 			// Enable hardware-capture mode before switching frame source so SDL gamepads stay open for local capture.
@@ -1470,6 +2576,12 @@ namespace RTE {
 			if (hostSide) {
 				NextHostBundleTick = startTick;
 				PrefillHostTicks(startTick, delay);
+				if (!Config.InputLogPath.empty()) {
+					if (!StartInputLogRecordingInternal(Config.InputLogPath)) {
+						SetFatal("failed to start input log recording");
+						return;
+					}
+				}
 				TryBuildHostBundles();
 			}
 		}
@@ -1485,7 +2597,7 @@ namespace RTE {
 					if (!peer.LoggedBroadcastSkip) {
 						peer.LoggedBroadcastSkip = true;
 						const char* reason = !peer.Conn ? "noConn" : (!peer.Conn->IsEstablished() ? "notEstablished" : "invalidUdpPeer");
-						NetLog("host broadcast skip tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " reason=" + reason);
+						NetMessage("host broadcast skip tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " reason=" + reason);
 					}
 					continue;
 				}
@@ -1493,23 +2605,25 @@ namespace RTE {
 				if (!NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), peer.Conn->GetSessionToken(), payload.data(), payload.size(), packet)) {
 					if (!peer.LoggedBroadcastEncodeFail) {
 						peer.LoggedBroadcastEncodeFail = true;
-						NetLog("host broadcast encodeFail tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " bytes=" + std::to_string(payload.size()));
+						NetMessage("host broadcast encodeFail tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " bytes=" + std::to_string(payload.size()));
 					}
 					continue;
 				}
+				MaxUdpPacketBytesSent = std::max(MaxUdpPacketBytesSent, static_cast<uint32_t>(packet.size()));
+				MaxBundlePayloadBytesSent = std::max(MaxBundlePayloadBytesSent, static_cast<uint32_t>(payload.size()));
 				size_t sent = 0;
 				const NetSocket::IoStatus status = UdpSocket.SendTo(packet.data(), packet.size(), peer.UdpPeer, sent);
 				const bool failed = status != NetSocket::IoStatus::Ok || sent != packet.size();
 				const bool firstAttempt = !peer.LoggedBroadcastAttempt;
 				peer.LoggedBroadcastAttempt = true;
 				if (firstAttempt) {
-					NetLog("host broadcast tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " bytes=" + std::to_string(packet.size()) + " status=" + IoStatusName(status) + " sent=" + std::to_string(sent));
+					NetMessage("host broadcast tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " bytes=" + std::to_string(packet.size()) + " status=" + IoStatusName(status) + " sent=" + std::to_string(sent));
 				}
 				if (failed) {
 					const int statusCode = static_cast<int>(status);
 					if (!peer.HasLoggedBroadcastFailure || peer.LastBroadcastFailureStatus != statusCode || peer.LastBroadcastFailureSent != sent) {
 						if (!firstAttempt) {
-							NetLog("host broadcast failure tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " status=" + IoStatusName(status) + " sent=" + std::to_string(sent));
+							NetMessage("host broadcast failure tick=" + std::to_string(bundle.Tick) + " slot=" + FormatSlot(peer.Slot) + " status=" + IoStatusName(status) + " sent=" + std::to_string(sent));
 						}
 						peer.HasLoggedBroadcastFailure = true;
 						peer.LastBroadcastFailureStatus = statusCode;
@@ -1517,15 +2631,19 @@ namespace RTE {
 					}
 				} else {
 					++BundlesSent;
+					BytesSent += packet.size();
 				}
 			}
 		}
 
 		void TryBuildHostBundles() {
-			if (!MatchRunning || DesyncPaused || FatalError || SessionMode != Mode::Host || HumanMask == 0) {
+			if (!MatchRunning || DesyncPaused || FatalError || MatchEnded || Paused || SessionMode != Mode::Host || HumanMask == 0) {
 				return;
 			}
 			for (;;) {
+				if (IsHostTickBlockedByPendingOrder(NextHostBundleTick)) {
+					return;
+				}
 				auto it = PendingByTick.find(NextHostBundleTick);
 				if (it == PendingByTick.end()) {
 					return;
@@ -1545,16 +2663,31 @@ namespace RTE {
 				}
 				if (!LoggedHostBuiltBundle) {
 					LoggedHostBuiltBundle = true;
-					NetLog("host built bundle tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)) + " frames=" + std::to_string(static_cast<unsigned>(NetProtocol::GetInputBundleFrameCount(bundle))));
+					NetMessage("host built bundle tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)) + " frames=" + std::to_string(static_cast<unsigned>(NetProtocol::GetInputBundleFrameCount(bundle))));
 				}
 				const uint32_t builtTick = NextHostBundleTick;
 				HostReadyBundles[builtTick] = bundle;
 				RebroadcastBundles[builtTick] = bundle;
+				RebroadcastCacheBytes += BundleCacheBytes(bundle);
+				if (InputLogRecording) {
+					std::vector<uint8_t> logPayload;
+					if (NetProtocol::EncodeInputBundlePayload(bundle, logPayload)) {
+						AppendInputLogRecord(NetProtocol::InputLogRecordType::OrderedBundle, logPayload);
+					}
+				}
 				BroadcastBundle(bundle);
 				PendingByTick.erase(it);
 				++NextHostBundleTick;
-				// Bound the resend cache to the last ~8 built ticks (never re-adds consumed ticks to HostReadyBundles).
-				while (!RebroadcastBundles.empty() && RebroadcastBundles.begin()->first + 8 < NextHostBundleTick) {
+				++InputLogTicks;
+				// Bound the NACK/resend cache to 120 ticks and 100 KiB (never re-adds consumed ticks to HostReadyBundles).
+				while (!RebroadcastBundles.empty()) {
+					const bool tooOld = static_cast<uint64_t>(RebroadcastBundles.begin()->first) + NetProtocol::c_MaxBundleCacheTicks < static_cast<uint64_t>(NextHostBundleTick);
+					const bool tooBig = RebroadcastCacheBytes > NetProtocol::c_MaxBundleCacheBytes && RebroadcastBundles.size() > 1;
+					if (!tooOld && !tooBig) {
+						break;
+					}
+					const size_t removedBytes = BundleCacheBytes(RebroadcastBundles.begin()->second);
+					RebroadcastCacheBytes = removedBytes <= RebroadcastCacheBytes ? RebroadcastCacheBytes - removedBytes : 0;
 					RebroadcastBundles.erase(RebroadcastBundles.begin());
 				}
 				// A fatal/desync raised while broadcasting must stop building further ticks immediately.
@@ -1588,6 +2721,34 @@ namespace RTE {
 			}
 		}
 
+		/// Bounded post-End convergence: keep servicing the last cached bundles after the host applied an
+		/// End order so lagging clients can advance to the End tick instead of failing on a missing bundle.
+		void ServicePostEndHost(uint64_t nowUs) {
+			if (!MatchEnded || FatalError || DesyncPaused || SessionMode != Mode::Host) {
+				return;
+			}
+			if (nowUs < LastRebroadcastUs || nowUs - LastRebroadcastUs < c_PostEndRebroadcastIntervalUs) {
+				return;
+			}
+			bool anyEstablishedPeer = false;
+			for (HostPeer& peer: Clients) {
+				if (peer.Conn && peer.Conn->IsEstablished() && peer.UdpPeer.IsValid()) {
+					anyEstablishedPeer = true;
+					break;
+				}
+			}
+			if (!anyEstablishedPeer || RebroadcastBundles.empty()) {
+				return;
+			}
+			LastRebroadcastUs = nowUs;
+			size_t skip = RebroadcastBundles.size() > c_PostEndRebroadcastWindow ? RebroadcastBundles.size() - c_PostEndRebroadcastWindow : 0;
+			auto it = RebroadcastBundles.begin();
+			std::advance(it, static_cast<std::ptrdiff_t>(skip));
+			for (; it != RebroadcastBundles.end(); ++it) {
+				BroadcastBundle(it->second);
+			}
+		}
+
 		void SendTickWaitToClients(uint32_t tick, uint16_t mask) {
 			if (SessionMode != Mode::Host) {
 				return;
@@ -1610,7 +2771,13 @@ namespace RTE {
 		}
 
 		void UpdateHostWaiting(uint64_t nowUs) {
-			if (!MatchRunning || DesyncPaused || TickInProgress || SessionMode != Mode::Host) {
+			if (!MatchRunning || DesyncPaused || MatchEnded || Paused || TickInProgress || SessionMode != Mode::Host) {
+				Waiting = false;
+				WaitingSlotMask = 0;
+				return;
+			}
+			ApplyHostPendingOrders(nowUs);
+			if (Paused || MatchEnded || !MatchRunning) {
 				Waiting = false;
 				WaitingSlotMask = 0;
 				return;
@@ -1658,12 +2825,40 @@ namespace RTE {
 				SendTickWaitToClients(NextSimTick, missing);
 			}
 			if (nowUs >= WaitStartUs && nowUs - WaitStartUs > static_cast<uint64_t>(NetProtocol::c_MaxStallWaitMs) * 1000ULL) {
+				if (!StallDeadlineExceeded) {
+					RTE::NetLog::Instance().LogFields(NextSimTick, "stall", {{"mask", std::to_string(static_cast<unsigned>(missing))}, {"elapsedMs", std::to_string((nowUs - WaitStartUs) / 1000ULL)}});
+				}
 				StallDeadlineExceeded = true;
+			}
+			// Deterministic grace timeout: convert missing remote human slots to AI via reliable SlotControlOrder.
+			if (nowUs >= WaitStartUs && nowUs - WaitStartUs > NetProtocol::c_GraceTimeoutMs * 1000ULL && missing != 0) {
+				const uint16_t candidateMask = static_cast<uint16_t>(missing & static_cast<uint16_t>(~(1U << LocalSlot)) & ~HostGracePendingMask);
+				for (uint8_t slot = 1; slot < NetProtocol::c_MaxPlayers; ++slot) {
+					const uint16_t bit = static_cast<uint16_t>(1U << slot);
+					if ((candidateMask & bit) == 0 || (HumanMask & bit) == 0) {
+						continue;
+					}
+					bool pendingSameSlot = false;
+					for (const PendingOrder& pending: HostPendingOrders) {
+						if (pending.IsSlotControl && pending.Slot == slot) {
+							pendingSameSlot = true;
+							break;
+						}
+					}
+					if (pendingSameSlot) {
+						continue;
+					}
+					if (HostIssueSlotControlOrder(slot, static_cast<uint8_t>(NetProtocol::SlotControlMode::AI), static_cast<uint8_t>(NetProtocol::SlotControlReason::GraceTimeout), NextHostBundleTick)) {
+						HostGracePendingMask |= bit;
+						RTE::NetLog::Instance().LogFields(NextHostBundleTick, "grace_timeout", {{"slot", std::to_string(slot)}, {"tick", std::to_string(NextHostBundleTick)}});
+					}
+					break; // One takeover order per grace expiry; later slots follow on subsequent polls.
+				}
 			}
 		}
 
 		void UpdateClientWaiting(uint64_t nowUs) {
-			if (!MatchRunning || DesyncPaused || TickInProgress || SessionMode != Mode::Client) {
+			if (!MatchRunning || DesyncPaused || MatchEnded || Paused || TickInProgress || SessionMode != Mode::Client) {
 				Waiting = false;
 				WaitingSlotMask = 0;
 				return;
@@ -1685,11 +2880,18 @@ namespace RTE {
 			if (nowUs >= WaitStartUs && nowUs - WaitStartUs > static_cast<uint64_t>(NetProtocol::c_MaxStallWaitMs) * 1000ULL) {
 				StallDeadlineExceeded = true;
 			}
+			// Rate-limited NACK for missing ordered bundles (host retransmits cached bundles over UDP).
+			if (nowUs >= WaitStartUs && nowUs - WaitStartUs >= 150000ULL && (LastClientNackUs == 0 || nowUs < LastClientNackUs || nowUs - LastClientNackUs >= 200000ULL)) {
+				SendClientBundleNack(nowUs);
+			}
 		}
 
 		void SendClientFrameToHost(uint32_t tick, const PlayerInputFrame& frame, uint64_t nowUs) {
 			if (SessionMode != Mode::Client || !ClientConnection || !ClientConnection->IsEstablished() || !UdpBound || !HostUdpAddressValid) {
 				return;
+			}
+			if (LocalSlot >= NetProtocol::c_MaxPlayers || (HumanMask & static_cast<uint16_t>(1U << LocalSlot)) == 0) {
+				return; // The local slot was taken over by a deterministic SlotControlOrder; stop contributing frames.
 			}
 			NetProtocol::InputBundle bundle;
 			bundle.Tick = tick;
@@ -1704,7 +2906,10 @@ namespace RTE {
 				return;
 			}
 			size_t sent = 0;
-			UdpSocket.SendTo(packet.data(), packet.size(), HostUdpAddress, sent);
+			const NetSocket::IoStatus sendStatus = UdpSocket.SendTo(packet.data(), packet.size(), HostUdpAddress, sent);
+			if (sendStatus == NetSocket::IoStatus::Ok && sent == packet.size()) {
+				BytesSent += packet.size();
+			}
 			SentClientFrame stored;
 			stored.Frame = frame;
 			stored.LastSentUs = nowUs;
@@ -1714,6 +2919,10 @@ namespace RTE {
 		void ResendClientFrames(uint64_t nowUs) {
 			if (SessionMode != Mode::Client || !MatchRunning || DesyncPaused) {
 				return;
+			}
+			if (LocalSlot >= NetProtocol::c_MaxPlayers || (HumanMask & static_cast<uint16_t>(1U << LocalSlot)) == 0) {
+				SentFrames.clear();
+				return; // The local slot was taken over by a deterministic SlotControlOrder; never resend stale frames.
 			}
 			for (auto it = SentFrames.begin(); it != SentFrames.end();) {
 				if (it->first < NextSimTick || (HasHighestReceivedBundleTick && it->first <= HighestReceivedBundleTick)) {
@@ -1733,7 +2942,10 @@ namespace RTE {
 						std::vector<uint8_t> packet;
 						if (NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), ClientConnection->GetSessionToken(), payload.data(), payload.size(), packet)) {
 							size_t sent = 0;
-							UdpSocket.SendTo(packet.data(), packet.size(), HostUdpAddress, sent);
+							const NetSocket::IoStatus resendStatus = UdpSocket.SendTo(packet.data(), packet.size(), HostUdpAddress, sent);
+							if (resendStatus == NetSocket::IoStatus::Ok && sent == packet.size()) {
+								BytesSent += packet.size();
+							}
 						}
 					}
 					it->second.LastSentUs = nowUs;
@@ -1772,10 +2984,10 @@ namespace RTE {
 					}
 					if (!peer.LoggedUdpPeer) {
 						peer.LoggedUdpPeer = true;
-						NetLog("host peer slot " + FormatSlot(peer.Slot) + " udpPeer " + FormatAddress(peer.UdpPeer) + " tcpIp " + FormatIPv4(peer.TcpPeer.IPv4NetworkOrder));
+						NetMessage("host peer slot " + FormatSlot(peer.Slot) + " udpPeer " + FormatAddress(peer.UdpPeer) + " tcpIp " + FormatIPv4(peer.TcpPeer.IPv4NetworkOrder));
 					}
 					peer.Ready = true;
-					NetLog("host received StartReady slot " + FormatSlot(peer.Slot));
+					NetMessage("host received StartReady slot " + FormatSlot(peer.Slot));
 					return;
 				}
 				case NetProtocol::MessageType::ChecksumReport: {
@@ -1822,6 +3034,39 @@ namespace RTE {
 					TriggerDesync(notice, true);
 					return;
 				}
+				case NetProtocol::MessageType::BundleNack: {
+					HandleHostBundleNack(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::OrderAck: {
+					HandleHostOrderAck(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::MatchControlRequest: {
+					NetProtocol::MatchControlRequestMessage request;
+					if (!NetProtocol::DecodeMatchControlRequestPayload(bytes, request) || request.Slot != peer.Slot) {
+						RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "invalid MatchControlRequest");
+						return;
+					}
+					const uint64_t nowUs = NowUs();
+					if (!peer.OrderRequestLimiter.Consume(nowUs, 1)) {
+						++RateLimitedMessages;
+						if (!peer.LoggedRateLimit) {
+							peer.LoggedRateLimit = true;
+							RTE::NetLog::Instance().LogFields(NextSimTick, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "match_request"}});
+						}
+						return;
+					}
+					if (request.ClientSequence == peer.LastOrderRequestSequence) {
+						return; // Idempotent duplicate request.
+					}
+					peer.LastOrderRequestSequence = request.ClientSequence;
+					if (!MatchRunning || (Paused && request.Action == static_cast<uint8_t>(NetProtocol::MatchControlAction::Pause))) {
+						return;
+					}
+					HostIssueMatchControlOrder(request.Action, peer.Slot);
+					return;
+				}
 				case NetProtocol::MessageType::LobbyClientUpdate: {
 					if (!Config.LobbyMode) {
 						RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "unexpected LobbyClientUpdate");
@@ -1832,6 +3077,8 @@ namespace RTE {
 						return;
 					}
 					if (!LobbyUpdateLimiters[peer.Slot].Consume(NowUs(), 1)) {
+						++RateLimitedMessages;
+						RTE::NetLog::Instance().LogFields(NextSimTick, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "lobby_update"}});
 						return; // Excess updates are ignored without a roster broadcast or error amplification.
 					}
 					NetProtocol::LobbyClientUpdateMessage update;
@@ -1877,6 +3124,8 @@ namespace RTE {
 				case NetProtocol::MessageType::StartAck:
 				case NetProtocol::MessageType::DesyncPause:
 				case NetProtocol::MessageType::TickWait:
+				case NetProtocol::MessageType::SlotControlOrder:
+				case NetProtocol::MessageType::MatchControlOrder:
 				default:
 					RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "unexpected control message from client");
 					return;
@@ -1916,6 +3165,7 @@ namespace RTE {
 				return;
 			}
 			++ChecksumMismatches;
+			RTE::NetLog::Instance().LogFields(checksumTick, "checksum_mismatch", {{"slot", std::to_string(slot)}, {"hostHash", std::to_string(hostHash)}, {"peerHash", std::to_string(peerHash)}});
 			NetProtocol::DesyncNotice notice;
 			const NetProtocol::DesyncAction action = NetProtocol::EvaluateDesyncPause(checksumTick, hostHash, LocalSlot, slot, peerHash, DesyncPaused, notice);
 			if (action == NetProtocol::DesyncAction::Pause) {
@@ -2025,7 +3275,7 @@ namespace RTE {
 					}
 					StartConfig = config;
 					HasStartConfig = true;
-					NetLog("client received StartConfig");
+					NetMessage("client received StartConfig");
 					TotalSlots = config.TotalSlots;
 					DelayTicks = config.DelayTicks;
 					HumanMask = NetProtocol::GetHumanSlotMask(config.Roster);
@@ -2033,6 +3283,9 @@ namespace RTE {
 						Roster[slot] = NetRosterEntry();
 					}
 					for (const NetProtocol::RosterEntry& entry: config.Roster) {
+						if (entry.Slot >= NetProtocol::c_MaxPlayers) {
+							continue;
+						}
 						NetRosterEntry& out = Roster[entry.Slot];
 						out.Slot = entry.Slot;
 						out.Active = entry.Active;
@@ -2040,8 +3293,11 @@ namespace RTE {
 						out.Remote = entry.Remote;
 						out.Team = entry.Team;
 						out.ColorIndex = entry.ColorIndex;
+						out.ControlMode = entry.Human ? static_cast<uint8_t>(NetProtocol::SlotControlMode::Human) : static_cast<uint8_t>(NetProtocol::SlotControlMode::AI);
 						out.PlayerName = entry.PlayerName;
 					}
+					RTE::NetLog::Instance().LogFields(0, "start_config", {{"slots", std::to_string(config.TotalSlots)}, {"delay", std::to_string(static_cast<int>(config.DelayTicks))}, {"seed", std::to_string(config.Seed)}, {"activity", config.ActivityType + "/" + config.ActivityName}, {"scenario", config.ScenarioName}});
+					LogState("client", "ConfigAck");
 					if (!SimConfig::FreezeForMatch(config.MatchSimConfig)) {
 						SetFatal("failed to freeze host SimConfig");
 						return;
@@ -2056,7 +3312,7 @@ namespace RTE {
 						return;
 					}
 					AdvanceSessionTo(SessionState, NetProtocol::SessionState::Ready);
-					NetLog("client sent StartReady");
+					NetMessage("client sent StartReady");
 					return;
 				}
 				case NetProtocol::MessageType::StartAck: {
@@ -2073,7 +3329,7 @@ namespace RTE {
 						SetFatal("StartAck does not match StartConfig");
 						return;
 					}
-					NetLog("client received StartAck");
+					NetMessage("client received StartAck");
 					StartMatchCommon(false, ack.StartTick, ack.DelayTicks, ack.ActiveHumanMask);
 					return;
 				}
@@ -2105,9 +3361,95 @@ namespace RTE {
 					}
 					return;
 				}
+				case NetProtocol::MessageType::SlotControlOrder: {
+					NetProtocol::SlotControlOrderMessage order;
+					if (!NetProtocol::DecodeSlotControlOrderPayload(bytes, order)) {
+						SetFatal("invalid SlotControlOrder from host");
+						return;
+					}
+					if (!NetProtocol::IsOrderEffectiveTickInWindow(order.EffectiveTick, NextSimTick)) {
+						// Explicit late/out-of-window policy: ignore without acking so the host barrier times out
+						// and drops this peer instead of applying a roster change it cannot mirror.
+						RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_rejected", {{"kind", "slot"}, {"seq", std::to_string(order.OrderSequence)}, {"reason", order.EffectiveTick < NextSimTick ? "late" : "window"}});
+						return;
+					}
+					NetProtocol::OrderAckMessage ack;
+					ack.OrderSequence = order.OrderSequence;
+					ack.Kind = static_cast<uint8_t>(NetProtocol::OrderKind::SlotControl);
+					ack.Slot = LocalSlot;
+					ack.Reserved = 0;
+					if (SeenHostOrders.find(order.OrderSequence) != SeenHostOrders.end()) {
+						if (SessionMode == Mode::Client) {
+							SendOrderAckToHost(ack);
+						}
+						return;
+					}
+					if (ClientPendingOrders.size() >= NetProtocol::c_MaxPendingOrders) {
+						RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_rejected", {{"kind", "slot"}, {"seq", std::to_string(order.OrderSequence)}, {"reason", "cap"}});
+						return;
+					}
+					SeenHostOrders.insert(order.OrderSequence);
+					while (SeenHostOrders.size() > NetProtocol::c_OrderHistoryCount) {
+						SeenHostOrders.erase(SeenHostOrders.begin());
+					}
+					if (SessionMode == Mode::Client) {
+						SendOrderAckToHost(ack);
+					}
+					ClientPendingOrder pending;
+					pending.IsSlotControl = true;
+					pending.Sequence = order.OrderSequence;
+					pending.EffectiveTick = order.EffectiveTick;
+					pending.Slot = order.Slot;
+					pending.Mode = order.Mode;
+					ClientPendingOrders.push_back(pending);
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_received", {{"kind", "slot"}, {"slot", std::to_string(order.Slot)}, {"seq", std::to_string(order.OrderSequence)}});
+					return;
+				}
+				case NetProtocol::MessageType::MatchControlOrder: {
+					NetProtocol::MatchControlOrderMessage order;
+					if (!NetProtocol::DecodeMatchControlOrderPayload(bytes, order)) {
+						SetFatal("invalid MatchControlOrder from host");
+						return;
+					}
+					if (!NetProtocol::IsOrderEffectiveTickInWindow(order.EffectiveTick, NextSimTick)) {
+						RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_rejected", {{"kind", "match"}, {"seq", std::to_string(order.OrderSequence)}, {"reason", order.EffectiveTick < NextSimTick ? "late" : "window"}});
+						return;
+					}
+					NetProtocol::OrderAckMessage ack;
+					ack.OrderSequence = order.OrderSequence;
+					ack.Kind = static_cast<uint8_t>(NetProtocol::OrderKind::MatchControl);
+					ack.Slot = LocalSlot;
+					ack.Reserved = 0;
+					if (SeenHostOrders.find(order.OrderSequence) != SeenHostOrders.end()) {
+						if (SessionMode == Mode::Client) {
+							SendOrderAckToHost(ack);
+						}
+						return;
+					}
+					if (ClientPendingOrders.size() >= NetProtocol::c_MaxPendingOrders) {
+						RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_rejected", {{"kind", "match"}, {"seq", std::to_string(order.OrderSequence)}, {"reason", "cap"}});
+						return;
+					}
+					SeenHostOrders.insert(order.OrderSequence);
+					while (SeenHostOrders.size() > NetProtocol::c_OrderHistoryCount) {
+						SeenHostOrders.erase(SeenHostOrders.begin());
+					}
+					if (SessionMode == Mode::Client) {
+						SendOrderAckToHost(ack);
+					}
+					ClientPendingOrder pending;
+					pending.IsSlotControl = false;
+					pending.Sequence = order.OrderSequence;
+					pending.EffectiveTick = order.EffectiveTick;
+					pending.Slot = order.SourceSlot;
+					pending.Mode = order.Action;
+					ClientPendingOrders.push_back(pending);
+					RTE::NetLog::Instance().LogFields(order.EffectiveTick, "order_received", {{"kind", "match"}, {"action", NetProtocol::MatchControlActionName(static_cast<NetProtocol::MatchControlAction>(order.Action))}, {"seq", std::to_string(order.OrderSequence)}});
+					return;
+				}
 				case NetProtocol::MessageType::LobbyRoster: {
 					if (!Config.LobbyMode) {
-						SetFatal("unexpected control message from host");
+						// Dedicated lobby hosts send LobbyRoster to direct-IP clients too; ignore safely.
 						return;
 					}
 					NetProtocol::LobbyRosterStateMessage roster;
@@ -2158,7 +3500,7 @@ namespace RTE {
 				}
 				case NetProtocol::MessageType::ChatMessage: {
 					if (!Config.LobbyMode) {
-						SetFatal("unexpected control message from host");
+						// Ignore chat relayed by a dedicated lobby host to a direct-IP client.
 						return;
 					}
 					NetProtocol::ChatMessage message;
@@ -2174,6 +3516,9 @@ namespace RTE {
 				case NetProtocol::MessageType::StartReady:
 				case NetProtocol::MessageType::ChecksumReport:
 				case NetProtocol::MessageType::DesyncReport:
+				case NetProtocol::MessageType::BundleNack:
+				case NetProtocol::MessageType::MatchControlRequest:
+				case NetProtocol::MessageType::OrderAck:
 				default:
 					SetFatal("unexpected control message from host");
 					return;
@@ -2186,7 +3531,7 @@ namespace RTE {
 			// loop below so OnLobbyPeerLeft runs; Phase 5 pre-start closed established peers are dropped here.
 			for (auto it = Clients.begin(); it != Clients.end();) {
 				const bool closed = !it->Conn || IsClosedConnectionState(it->Conn->GetState());
-				const bool eraseEarly = closed && (!it->Established || it->LobbyRejectedAdmission || (!Config.LobbyMode && !HostConfigSent && !MatchStarted));
+				const bool eraseEarly = closed && (!it->Established || it->LobbyRejectedAdmission || (!Config.LobbyMode && !HostConfigSent && !MatchStarted) || MatchEnded);
 				if (eraseEarly) {
 					if (Config.LobbyMode && it->Conn && it->Conn->HasReject()) {
 						++RejectedJoins;
@@ -2196,9 +3541,9 @@ namespace RTE {
 					++it;
 				}
 			}
-			// Accept new TCP connections while expected human peers remain (never accept during fatal/desync).
-			if (!FatalError && !DesyncPaused) {
-				for (;;) {
+			// Accept new TCP connections while expected human peers remain (never accept during fatal/desync/after End).
+			if (!FatalError && !DesyncPaused && !MatchEnded) {
+				for (int acceptCount = 0; acceptCount < c_MaxHostAcceptsPerPoll; ++acceptCount) {
 					NetAddress peerAddress;
 					std::unique_ptr<NetSocket> accepted = ListenSocket.Accept(&peerAddress);
 					if (!accepted) {
@@ -2225,15 +3570,18 @@ namespace RTE {
 								++lobbyClientCount;
 							}
 						}
-						policy.MaxPlayers = std::clamp<uint8_t>(Config.Slots, 2, NetProtocol::c_MaxPlayers);
+						policy.MaxPlayers = std::clamp<uint8_t>(LobbyStateMessage.MaxPlayers, 2, NetProtocol::c_MaxPlayers);
 						policy.CurrentPlayerCount = static_cast<uint8_t>(1 + lobbyClientCount);
 						policy.DeferActivitySelection = true;
 						policy.PasswordRequired = !LobbyPassword.empty();
 						if (HostConfigSent || MatchStarted) {
+							// Typed late-join reject: accepted only to emit HandshakeReject(ShuttingDown); no slot
+							// is assigned and the peer is never added to the roster or start participants.
 							policy.ForcedReject = NetProtocol::HandshakeRejectReason::ShuttingDown;
 							rejectAdmission = true;
 						} else {
-							for (uint8_t candidate = 1; candidate < policy.MaxPlayers && candidate < NetProtocol::c_MaxPlayers; ++candidate) {
+							const uint8_t totalSlots = std::clamp<uint8_t>(LobbyStateMessage.TotalSlots, 2, NetProtocol::c_MaxPlayers);
+							for (uint8_t candidate = 1; candidate < totalSlots && candidate < NetProtocol::c_MaxPlayers; ++candidate) {
 								bool used = false;
 								for (const HostPeer& existing: Clients) {
 									if (!existing.LobbyRejectedAdmission && existing.Slot == candidate) {
@@ -2252,6 +3600,12 @@ namespace RTE {
 							}
 						}
 					} else {
+						if (HostConfigSent || MatchStarted) {
+							// Never admit a late hot-join (e.g. into a slot freed by peer removal) once the start
+							// barrier has begun or the match is running; expected Phase 5 clients connected earlier.
+							accepted->Close();
+							continue;
+						}
 						if (Clients.size() >= static_cast<size_t>(DesiredHumans - 1)) {
 							accepted->Close();
 							continue;
@@ -2302,7 +3656,9 @@ namespace RTE {
 					if (peer.Conn->IsEstablished()) {
 						const bool justEstablished = !peer.Established;
 						if (justEstablished) {
-							NetLog("host handshake established slot " + FormatSlot(peer.Slot));
+							NetMessage("host handshake established slot " + FormatSlot(peer.Slot));
+							RTE::NetLog::Instance().LogFields(0, "handshake", {{"side", "host"}, {"slot", std::to_string(peer.Slot)}, {"peer", FormatAddress(peer.TcpPeer)}});
+							LogState("host", "Established");
 						}
 						peer.Established = true;
 						EverEstablished = true;
@@ -2313,7 +3669,7 @@ namespace RTE {
 							if (HostConfigSent || LobbyStateMessage.Started) {
 								// A pending handshake completed after the host requested the start barrier: never add it to
 								// the roster/participants; reject it cleanly with a typed LobbyError and remove it.
-								NetLog("host rejecting late lobby join slot " + FormatSlot(peer.Slot) + " after start requested");
+								NetMessage("host rejecting late lobby join slot " + FormatSlot(peer.Slot) + " after start requested");
 								RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::AlreadyStarted, "match start already requested");
 								if (peer.Conn) {
 									peer.Conn->UpdateAt(nowUs);
@@ -2342,7 +3698,8 @@ namespace RTE {
 						peer.Conn->UpdateAt(nowUs);
 						peer.Conn->Close();
 					}
-					NetLog("host removed peer slot " + FormatSlot(removedSlot) + " after protocol violation/disconnect request");
+					NetMessage("host removed peer slot " + FormatSlot(removedSlot) + " after protocol violation/disconnect request");
+					RTE::NetLog::Instance().LogFields(NextSimTick, "disconnect", {{"slot", std::to_string(removedSlot)}, {"reason", "protocol_or_request"}});
 					if (wasEstablished && Config.LobbyMode && HostConfigSent && !MatchStarted && IsLobbyRosterStartParticipantSlot(removedSlot)) {
 						// A removed start participant fails the pending barrier visibly; FailLobbyStart clears
 						// HostConfigSent so later closed/removed peers in this loop skip a duplicate failure.
@@ -2355,7 +3712,7 @@ namespace RTE {
 					continue;
 				}
 				const bool closed = !peer.Conn || IsClosedConnectionState(peer.Conn->GetState());
-				if (closed && (!peer.Established || peer.LobbyRejectedAdmission || !MatchStarted)) {
+				if (closed && (!peer.Established || peer.LobbyRejectedAdmission || !MatchStarted || MatchEnded)) {
 					// Lobby phase (!HostConfigSent): a closed peer (established or not) is simply removed and its slot freed.
 					// Once StartConfig has been sent (start barrier begun):
 					// - Phase 5 CLI mode keeps the fatal disconnect semantics.
@@ -2374,7 +3731,8 @@ namespace RTE {
 						}
 					}
 					if (peer.Established && !peer.LobbyRejectedAdmission) {
-						NetLog("host removed closed lobby peer slot " + FormatSlot(peer.Slot));
+						NetMessage("host removed closed lobby peer slot " + FormatSlot(peer.Slot));
+						RTE::NetLog::Instance().LogFields(NextSimTick, "disconnect", {{"slot", std::to_string(peer.Slot)}, {"reason", "closed"}});
 						if (Config.LobbyMode) {
 							OnLobbyPeerLeft(peer.Slot);
 						}
@@ -2390,10 +3748,35 @@ namespace RTE {
 			if (FatalError || DesyncPaused) {
 				return;
 			}
+			if (MatchEnded) {
+				ServicePostEndHost(nowUs);
+				return;
+			}
+
+			ApplyHostPendingOrders(nowUs);
+			if (FatalError || DesyncPaused || MatchEnded) {
+				return;
+			}
+			if (Config.DedicatedHost && Config.AutoStart && Config.LobbyMode && !HostConfigSent && !LobbyStateMessage.Started && !LobbyStartRequested) {
+				int remoteHumans = 0;
+				for (const NetProtocol::LobbyRosterEntry& entry: LobbyStateMessage.Roster) {
+					if (entry.Active && entry.Human && entry.Remote && !entry.Spectator) {
+						++remoteHumans;
+					}
+				}
+				const int needed = std::max(1, static_cast<int>(LobbyStateMessage.MaxPlayers) - 1);
+				if (remoteHumans >= needed) {
+					LobbyStartRequested = true;
+					RTE::NetLog::Instance().LogFields(0, "autostart", {{"remoteHumans", std::to_string(remoteHumans)}, {"needed", std::to_string(needed)}});
+				}
+			}
 
 			if (!HostConfigSent) {
 				if (Config.LobbyMode) {
 					if (LobbyStartRequested) {
+						if (!HostWaitForRttSamples(nowUs)) {
+							return;
+						}
 						LobbyStartRequested = false;
 						if (!BuildHostRosterAndConfig()) {
 							LobbyFailure = LobbyFailureReason::StartFailed;
@@ -2417,11 +3800,16 @@ namespace RTE {
 							allReady = false;
 						}
 					}
-					if (allReady && !BuildHostRosterAndConfig()) {
-						return;
-					}
-					if (allReady && !SendStartConfigToPeers()) {
-						return;
+					if (allReady) {
+						if (!HostWaitForRttSamples(nowUs)) {
+							return;
+						}
+						if (!BuildHostRosterAndConfig()) {
+							return;
+						}
+						if (!SendStartConfigToPeers()) {
+							return;
+						}
 					}
 				}
 			}
@@ -2472,10 +3860,9 @@ namespace RTE {
 		}
 
 		void ProcessHostUdp(uint64_t nowUs) {
-			(void)nowUs;
 			// Receive client single-slot UDP bundles and LAN discovery queries on the shared host UDP socket.
 			uint8_t buffer[2048];
-			for (;;) {
+			for (int packetIndex = 0; packetIndex < c_MaxUdpPacketsPerPoll; ++packetIndex) {
 				NetAddress source;
 				size_t received = 0;
 				const NetSocket::IoStatus status = UdpSocket.ReceiveFrom(buffer, sizeof(buffer), source, received);
@@ -2524,9 +3911,19 @@ namespace RTE {
 					matchedPeer->UdpPeer = source;
 					if (!LoggedHostUdpFallbackPeer) {
 						LoggedHostUdpFallbackPeer = true;
-						NetLog("host peer slot " + FormatSlot(matchedPeer->Slot) + " udpPeer " + FormatAddress(matchedPeer->UdpPeer) + " fromSource");
+						NetMessage("host peer slot " + FormatSlot(matchedPeer->Slot) + " udpPeer " + FormatAddress(matchedPeer->UdpPeer) + " fromSource");
 					}
 				}
+				if (!matchedPeer->InputUdpLimiter.Consume(nowUs, 1)) {
+					++BundlesRejected;
+					++RateLimitedMessages;
+					if (!matchedPeer->LoggedRateLimit) {
+						matchedPeer->LoggedRateLimit = true;
+						RTE::NetLog::Instance().LogFields(NextSimTick, "rate_limit", {{"slot", std::to_string(matchedPeer->Slot)}, {"kind", "input_udp"}});
+					}
+					continue;
+				}
+				BytesReceived += received;
 				NetProtocol::InputBundle bundle;
 				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(payloadPtr, payloadSize), bundle)) {
 					++BundlesRejected;
@@ -2592,14 +3989,16 @@ namespace RTE {
 				HostUdpAddressValid = HostUdpAddress.IsValid();
 				if (!LoggedClientHostUdp) {
 					LoggedClientHostUdp = true;
-					NetLog("client hostUdp " + FormatAddress(HostUdpAddress) + " localUdpPort=" + std::to_string(LocalUdpPort));
+					NetMessage("client hostUdp " + FormatAddress(HostUdpAddress) + " localUdpPort=" + std::to_string(LocalUdpPort));
 				}
 				if (!HostUdpAddressValid) {
 					SetFatal("host UDP endpoint is invalid");
 					return;
 				}
 				AdvanceSessionTo(SessionState, NetProtocol::SessionState::WaitingForConfig);
-				NetLog("client handshake established slot " + FormatSlot(LocalSlot));
+				NetMessage("client handshake established slot " + FormatSlot(LocalSlot));
+				RTE::NetLog::Instance().LogFields(0, "handshake", {{"side", "client"}, {"slot", std::to_string(LocalSlot)}});
+				LogState("client", "WaitingForConfig");
 			}
 
 			uint16_t messageType = 0;
@@ -2610,10 +4009,27 @@ namespace RTE {
 				}
 			}
 
+			// Apply due tick-barrier orders before classifying a closed connection; a received End order is a
+			// clean terminal (never HostLost) even if it arrived in the same read as Disconnect.
+			ApplyClientOrdersDue();
 			const NetConnection::State state = ClientConnection->GetState();
 			if (IsClosedConnectionState(state)) {
 				if (FatalError) {
 					// A fatal/desync path initiated the close; keep its error/overlay classification.
+					return;
+				}
+				if (ClientHasQueuedEndOrder()) {
+					if (!MatchEnded) {
+						ApplyClientQueuedEndNow();
+					}
+					if (!MatchEnded) {
+						const uint32_t endTick = NextSimTick;
+						MatchEnded = true;
+						EndEffectiveTick = endTick;
+						MatchRunning = false;
+						TickInProgress = false;
+						RTE::NetLog::Instance().LogFields(endTick, "match_end", {{"source", "host"}, {"reason", "closed_clean"}});
+					}
 					return;
 				}
 				if (ClientConnection->HasReject()) {
@@ -2644,6 +4060,9 @@ namespace RTE {
 			if (FatalError || DesyncPaused) {
 				return;
 			}
+			if (MatchEnded || !MatchRunning && MatchStarted) {
+				return;
+			}
 
 			if (!HasStartConfig) {
 				if (Config.LobbyMode) {
@@ -2662,7 +4081,7 @@ namespace RTE {
 
 			// Receive ordered bundles from host (may arrive before or after StartAck).
 			uint8_t buffer[2048];
-			for (;;) {
+			for (int packetIndex = 0; packetIndex < c_MaxUdpPacketsPerPoll; ++packetIndex) {
 				NetAddress source;
 				size_t received = 0;
 				const NetSocket::IoStatus status = UdpSocket.ReceiveFrom(buffer, sizeof(buffer), source, received);
@@ -2672,6 +4091,7 @@ namespace RTE {
 				if (status != NetSocket::IoStatus::Ok) {
 					break;
 				}
+				BytesReceived += received;
 				NetProtocol::UdpHeader header;
 				const uint8_t* payloadPtr = nullptr;
 				size_t payloadSize = 0;
@@ -2685,12 +4105,12 @@ namespace RTE {
 				const bool sourceMatch = decoded && source == HostUdpAddress;
 				if (!LoggedClientUdpRx) {
 					LoggedClientUdpRx = true;
-					NetLog("client udp rx bytes=" + std::to_string(received) + " source=" + FormatAddress(source) + " expectedHost=" + FormatAddress(HostUdpAddress) + " tokenMatch=" + (tokenMatch ? "1" : "0") + " typeOk=" + (typeOk ? "1" : "0"));
+					NetMessage("client udp rx bytes=" + std::to_string(received) + " source=" + FormatAddress(source) + " expectedHost=" + FormatAddress(HostUdpAddress) + " tokenMatch=" + (tokenMatch ? "1" : "0") + " typeOk=" + (typeOk ? "1" : "0"));
 				}
 				if (tooLarge) {
 					if (!LoggedClientRejectTooLarge) {
 						LoggedClientRejectTooLarge = true;
-						NetLog("client reject tooLarge bytes=" + std::to_string(received) + " limit=" + std::to_string(NetProtocol::c_MaxUdpPacketBytes));
+						NetMessage("client reject tooLarge bytes=" + std::to_string(received) + " limit=" + std::to_string(NetProtocol::c_MaxUdpPacketBytes));
 					}
 					++BundlesRejected;
 					continue;
@@ -2698,7 +4118,7 @@ namespace RTE {
 				if (!decoded) {
 					if (!LoggedClientRejectDecodeFail) {
 						LoggedClientRejectDecodeFail = true;
-						NetLog("client reject decodeFail bytes=" + std::to_string(received));
+						NetMessage("client reject decodeFail bytes=" + std::to_string(received));
 					}
 					++BundlesRejected;
 					continue;
@@ -2706,7 +4126,7 @@ namespace RTE {
 				if (!typeOk) {
 					if (!LoggedClientRejectTypeMismatch) {
 						LoggedClientRejectTypeMismatch = true;
-						NetLog("client reject typeMismatch type=" + std::to_string(header.Type));
+						NetMessage("client reject typeMismatch type=" + std::to_string(header.Type));
 					}
 					++BundlesRejected;
 					continue;
@@ -2714,7 +4134,7 @@ namespace RTE {
 				if (!tokenMatch || !sourceMatch) {
 					if (!LoggedClientRejectTokenOrSource) {
 						LoggedClientRejectTokenOrSource = true;
-						NetLog("client reject tokenOrSource tokenMatch=" + std::string(tokenMatch ? "1" : "0") + " sourceMatch=" + std::string(sourceMatch ? "1" : "0"));
+						NetMessage("client reject tokenOrSource tokenMatch=" + std::string(tokenMatch ? "1" : "0") + " sourceMatch=" + std::string(sourceMatch ? "1" : "0"));
 					}
 					++BundlesRejected;
 					continue;
@@ -2723,7 +4143,7 @@ namespace RTE {
 				if (!NetProtocol::DecodeInputBundlePayload(std::span<const uint8_t>(payloadPtr, payloadSize), bundle)) {
 					if (!LoggedClientRejectBundleDecode) {
 						LoggedClientRejectBundleDecode = true;
-						NetLog("client reject bundleDecode payloadBytes=" + std::to_string(payloadSize));
+						NetMessage("client reject bundleDecode payloadBytes=" + std::to_string(payloadSize));
 					}
 					++BundlesRejected;
 					continue;
@@ -2735,7 +4155,7 @@ namespace RTE {
 				if (bundle.Tick > NextSimTick + static_cast<uint32_t>(DelayTicks) + NetProtocol::c_MaxInputBundleLookaheadTicks) {
 					if (!LoggedClientRejectTickWindow) {
 						LoggedClientRejectTickWindow = true;
-						NetLog("client reject tickWindow tick=" + std::to_string(bundle.Tick) + " nextTick=" + std::to_string(NextSimTick) + " delay=" + std::to_string(static_cast<int>(DelayTicks)) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)));
+						NetMessage("client reject tickWindow tick=" + std::to_string(bundle.Tick) + " nextTick=" + std::to_string(NextSimTick) + " delay=" + std::to_string(static_cast<int>(DelayTicks)) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)));
 					}
 					++BundlesRejected;
 					continue;
@@ -2744,7 +4164,7 @@ namespace RTE {
 				if (!NetProtocol::ValidateOrderedBundleFromHost(bundle, HumanMask, bundle.Tick, reason)) {
 					if (!LoggedClientRejectNotOrdered) {
 						LoggedClientRejectNotOrdered = true;
-						NetLog("client reject notOrdered tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)) + " reason=" + NetProtocol::InputBundleRejectReasonName(reason));
+						NetMessage("client reject notOrdered tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)) + " reason=" + NetProtocol::InputBundleRejectReasonName(reason));
 					}
 					++BundlesRejected;
 					continue;
@@ -2752,7 +4172,7 @@ namespace RTE {
 				ReceivedBundles[bundle.Tick] = bundle;
 				if (!LoggedClientAcceptedBundle) {
 					LoggedClientAcceptedBundle = true;
-					NetLog("client accepted bundle tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)));
+					NetMessage("client accepted bundle tick=" + std::to_string(bundle.Tick) + " mask=" + std::to_string(static_cast<unsigned>(bundle.SlotMask)));
 				}
 				++BundlesReceived;
 				if (!HasHighestReceivedBundleTick || bundle.Tick > HighestReceivedBundleTick) {
@@ -2781,16 +4201,28 @@ namespace RTE {
 		}
 
 		const NetProtocol::InputBundle* GetReadyBundleForNextTick() const {
-			if (!MatchRunning || DesyncPaused || FatalError || HostLost || TickInProgress) {
+			if (!MatchRunning || DesyncPaused || FatalError || HostLost || TickInProgress || Paused || MatchEnded || ReplayFinished) {
 				return nullptr;
 			}
 			if (SessionMode == Mode::Host) {
+				if (IsHostTickBlockedByPendingOrder(NextSimTick)) {
+					return nullptr;
+				}
 				auto it = HostReadyBundles.find(NextSimTick);
 				return it == HostReadyBundles.end() ? nullptr : &it->second;
 			}
 			if (SessionMode == Mode::Client) {
+				for (const ClientPendingOrder& pending: ClientPendingOrders) {
+					if (NextSimTick >= pending.EffectiveTick) {
+						return nullptr;
+					}
+				}
 				auto it = ReceivedBundles.find(NextSimTick);
 				return it == ReceivedBundles.end() ? nullptr : &it->second;
+			}
+			if (SessionMode == Mode::Replay) {
+				auto it = ReplayBundles.find(NextSimTick);
+				return it == ReplayBundles.end() ? nullptr : &it->second;
 			}
 			return nullptr;
 		}
@@ -2838,6 +4270,10 @@ void MultiplayerMan::Start() {
 	if (!m_Impl->Configured || m_Impl->Started) {
 		return;
 	}
+	if (m_Impl->Config.RequireEncryption) {
+		m_Impl->SetFatal("encryption required (-require-encryption) is not supported until Phase 9");
+		return;
+	}
 	m_Impl->ResetForStart();
 	m_Impl->DesiredHumans = m_Impl->Config.Humans;
 	m_Impl->TotalSlots = m_Impl->Config.Slots;
@@ -2864,6 +4300,14 @@ void MultiplayerMan::Poll() {
 		m_Impl->PollHost(nowUs);
 	} else if (m_Impl->SessionMode == Mode::Client) {
 		m_Impl->PollClient(nowUs);
+	} else if (m_Impl->SessionMode == Mode::Replay) {
+		if (!m_Impl->ReplayFinished && !m_Impl->FatalError && m_Impl->MatchRunning) {
+			if (m_Impl->NextSimTick >= m_Impl->ReplayEndRecord.FinalTick) {
+				m_Impl->FinishReplayTick();
+			} else if (m_Impl->GetReadyBundleForNextTick() == nullptr) {
+				m_Impl->FailReplay("replay missing bundle at tick " + std::to_string(m_Impl->NextSimTick));
+			}
+		}
 	}
 }
 
@@ -2889,6 +4333,13 @@ bool MultiplayerMan::BeginSimTick() {
 	if (m_Impl->TickInProgress) {
 		return false;
 	}
+	if (m_Impl->SessionMode == Mode::Host) {
+		m_Impl->ApplyHostPendingOrders(NowUs());
+	} else if (m_Impl->SessionMode == Mode::Client) {
+		m_Impl->ApplyClientOrdersDue();
+	} else if (m_Impl->SessionMode == Mode::Replay) {
+		m_Impl->ApplyReplaySlotOrdersDue();
+	}
 	const NetProtocol::InputBundle* bundlePtr = m_Impl->GetReadyBundleForNextTick();
 	if (!bundlePtr) {
 		return false;
@@ -2899,6 +4350,9 @@ bool MultiplayerMan::BeginSimTick() {
 		m_Impl->HostReadyBundles.erase(tick);
 	} else if (m_Impl->SessionMode == Mode::Client) {
 		m_Impl->ReceivedBundles.erase(tick);
+	} else if (m_Impl->SessionMode == Mode::Replay) {
+		// Replay bundles stay in the map for deterministic sequential consumption; erase consumed tick.
+		m_Impl->ReplayBundles.erase(tick);
 	}
 	NetProtocol::InputBundleRejectReason reason = NetProtocol::InputBundleRejectReason::None;
 	if (!NetProtocol::ValidateOrderedBundleFromHost(bundle, m_Impl->HumanMask, tick, reason)) {
@@ -2911,7 +4365,7 @@ bool MultiplayerMan::BeginSimTick() {
 	}
 	if (!m_Impl->LoggedBeginSimTick) {
 		m_Impl->LoggedBeginSimTick = true;
-		NetLog(std::string(m_Impl->SessionMode == Mode::Host ? "host" : "client") + " beginSimTick tick=" + std::to_string(tick));
+		NetMessage(std::string(m_Impl->SessionMode == Mode::Host ? "host" : "client") + " beginSimTick tick=" + std::to_string(tick));
 	}
 	m_Impl->TickInProgress = true;
 	m_Impl->Waiting = false;
@@ -2919,19 +4373,24 @@ bool MultiplayerMan::BeginSimTick() {
 	m_Impl->StallDeadlineExceeded = false;
 
 	// Capture the local frame for tick T+D once per tick and pipeline it to the host.
+	// A slot taken over by deterministic AI/no-input no longer contributes local frames.
 	const uint32_t targetTick = tick + static_cast<uint32_t>(m_Impl->DelayTicks);
 	PlayerInputFrame localFrame;
-	m_Impl->CaptureLocalFrame(targetTick, localFrame);
 	const uint64_t nowUs = NowUs();
-	if (m_Impl->SessionMode == Mode::Host) {
-		Impl::PendingTick& pending = m_Impl->PendingByTick[targetTick];
-		if (!pending.Has[m_Impl->LocalSlot]) {
-			pending.Has[m_Impl->LocalSlot] = true;
-			pending.Frames[m_Impl->LocalSlot] = localFrame;
+	if (m_Impl->SessionMode != Mode::Replay && (m_Impl->HumanMask & static_cast<uint16_t>(1U << m_Impl->LocalSlot)) != 0) {
+		m_Impl->CaptureLocalFrame(targetTick, localFrame);
+		if (m_Impl->SessionMode == Mode::Host) {
+			Impl::PendingTick& pending = m_Impl->PendingByTick[targetTick];
+			if (!pending.Has[m_Impl->LocalSlot]) {
+				pending.Has[m_Impl->LocalSlot] = true;
+				pending.Frames[m_Impl->LocalSlot] = localFrame;
+			}
+			m_Impl->TryBuildHostBundles();
+		} else if (m_Impl->SessionMode == Mode::Client) {
+			m_Impl->SendClientFrameToHost(targetTick, localFrame, nowUs);
 		}
+	} else if (m_Impl->SessionMode == Mode::Host) {
 		m_Impl->TryBuildHostBundles();
-	} else if (m_Impl->SessionMode == Mode::Client) {
-		m_Impl->SendClientFrameToHost(targetTick, localFrame, nowUs);
 	}
 	return true;
 }
@@ -2942,12 +4401,23 @@ void MultiplayerMan::OnSimTickCompleted() {
 	}
 	const uint32_t completedTick = m_Impl->NextSimTick + 1;
 	const uint32_t checksumBoundary = completedTick;
+	bool replayChecksumMismatch = false;
+	std::string replayMismatchDetail;
 	if (checksumBoundary % NetProtocol::c_ChecksumIntervalTicks == 0) {
 		const uint64_t hash = DeterminismChecker::ComputeSimStateHash(true);
 		m_Impl->LastChecksumHash = hash;
 		m_Impl->LastChecksumTick = checksumBoundary;
 		if (m_Impl->SessionMode == Mode::Host) {
 			m_Impl->HandleHostChecksumComputed(checksumBoundary, hash);
+			if (m_Impl->InputLogRecording) {
+				NetProtocol::InputLogChecksumRecord record;
+				record.Tick = checksumBoundary;
+				record.Hash = hash;
+				std::vector<uint8_t> payload;
+				if (NetProtocol::EncodeInputLogChecksumRecord(record, payload)) {
+					m_Impl->AppendInputLogRecord(NetProtocol::InputLogRecordType::Checksum, payload);
+				}
+			}
 		} else if (m_Impl->SessionMode == Mode::Client && m_Impl->ClientConnection && m_Impl->ClientConnection->IsEstablished()) {
 			NetProtocol::ChecksumReportMessage report;
 			report.Tick = checksumBoundary;
@@ -2958,15 +4428,38 @@ void MultiplayerMan::OnSimTickCompleted() {
 			if (NetProtocol::EncodeChecksumReportPayload(report, payload)) {
 				m_Impl->ClientConnection->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ChecksumReport), payload);
 			}
+		} else if (m_Impl->SessionMode == Mode::Replay) {
+			auto expectedIt = m_Impl->ReplayExpectedChecksums.find(checksumBoundary);
+			if (expectedIt == m_Impl->ReplayExpectedChecksums.end()) {
+				replayChecksumMismatch = true;
+				replayMismatchDetail = "replay missing expected checksum at tick " + std::to_string(checksumBoundary);
+			} else if (expectedIt->second != hash) {
+				replayChecksumMismatch = true;
+				replayMismatchDetail = "replay checksum mismatch at tick " + std::to_string(checksumBoundary) + " expected=" + std::to_string(expectedIt->second) + " actual=" + std::to_string(hash);
+			}
+		}
+		if (m_Impl->SessionMode == Mode::Host || m_Impl->SessionMode == Mode::Client) {
+			// Periodic structured liveness/status marker (one per 60-tick checksum boundary; bounded by log rotation).
+			RTE::NetLog::Instance().LogFields(checksumBoundary, "state", {{"side", m_Impl->SessionMode == Mode::Host ? "host" : "client"}, {"state", "Running"}, {"tick", std::to_string(checksumBoundary)}});
 		}
 	}
 	m_Impl->TickInProgress = false;
 	m_Impl->NextSimTick = completedTick;
 	m_Impl->CompletedSimTicks = completedTick;
+	if (replayChecksumMismatch) {
+		m_Impl->FailReplay(replayMismatchDetail);
+		return;
+	}
 	if (m_Impl->SessionMode == Mode::Host) {
-		m_Impl->TryBuildHostBundles();
-	} else if (m_Impl->SessionMode == Mode::Client && m_Impl->MatchRunning) {
-		// The host has all frames up to any bundle we already received; resend pruning happens in Poll.
+		m_Impl->ApplyHostPendingOrders(NowUs());
+		if (m_Impl->MatchRunning && !m_Impl->MatchEnded && !m_Impl->Paused) {
+			m_Impl->TryBuildHostBundles();
+		}
+	} else if (m_Impl->SessionMode == Mode::Client) {
+		m_Impl->ApplyClientOrdersDue();
+	} else if (m_Impl->SessionMode == Mode::Replay) {
+		m_Impl->ApplyReplaySlotOrdersDue();
+		m_Impl->FinishReplayTick();
 	}
 }
 
@@ -3011,6 +4504,29 @@ MultiplayerMan::Status MultiplayerMan::GetStatus() const {
 		}
 	}
 	status.StallDeadlineExceeded = impl.StallDeadlineExceeded;
+	status.Paused = impl.Paused;
+	status.PauseSourceSlot = impl.PauseSourceSlot;
+	status.PauseEffectiveTick = impl.PauseEffectiveTick;
+	status.MatchEnded = impl.MatchEnded;
+	status.EndEffectiveTick = impl.EndEffectiveTick;
+	status.SurrenderedMask = impl.SurrenderedMask;
+	status.AiControlledMask = impl.AiControlledMask;
+	status.NackRequests = impl.NackRequests;
+	status.NackRetransmits = impl.NackRetransmits;
+	status.RateLimitedMessages = impl.RateLimitedMessages;
+	status.GraceTakeovers = impl.GraceTakeovers;
+	status.PendingOrders = static_cast<uint32_t>(impl.HostPendingOrders.size() + impl.ClientPendingOrders.size());
+	status.OrderBarrierWaiting = !impl.HostPendingOrders.empty() && !impl.MatchEnded;
+	status.InputLogRecording = impl.InputLogRecording;
+	status.InputLogRecords = impl.InputLogRecords;
+	status.InputLogBytes = impl.InputLogBytes;
+	status.ReplayActive = impl.ReplayActive;
+	status.ReplayMismatch = impl.ReplayMismatch;
+	status.ReplayTicks = impl.CompletedSimTicks;
+	status.DedicatedHost = impl.Config.DedicatedHost;
+	status.BytesSent = impl.BytesSent;
+	status.BytesReceived = impl.BytesReceived;
+	status.ReplayFinalHash = impl.ReplayFinalHashChecked;
 	if (impl.SessionMode == Mode::Host) {
 		for (const Impl::HostPeer& peer: impl.Clients) {
 			if (peer.Conn && peer.Conn->HasRttSample()) {
@@ -3038,6 +4554,12 @@ std::string MultiplayerMan::GetOverlayMessage() const {
 	}
 	if (status.FatalError) {
 		return "Network error: " + status.ErrorDetail;
+	}
+	if (status.MatchEnded) {
+		return "Match ended";
+	}
+	if (status.Paused) {
+		return "Paused by host order (slot " + FormatSlot(status.PauseSourceSlot) + " request)";
 	}
 	if (!status.MatchRunning) {
 		if (status.SessionMode == Mode::Host) {
@@ -3108,12 +4630,17 @@ bool MultiplayerMan::StartHostingLobby(const LobbyHostConfig& config) {
 	launch.Mode = static_cast<uint8_t>(Mode::Host);
 	launch.LobbyMode = true;
 	launch.Port = (config.Port >= 1) ? config.Port : NetProtocol::c_DefaultPort;
-	launch.Slots = std::clamp<uint8_t>(config.MaxPlayers, 2, NetProtocol::c_MaxPlayers);
-	launch.Humans = launch.Slots;
+	const uint8_t requestedSlots = config.TotalSlots != 0 ? config.TotalSlots : config.MaxPlayers;
+	launch.Slots = std::clamp<uint8_t>(requestedSlots, 2, NetProtocol::c_MaxPlayers);
+	launch.Humans = std::clamp<uint8_t>(config.MaxPlayers, 2, launch.Slots);
 	launch.PlayerName = config.HostName;
 	launch.ActivityType = config.ActivityType.empty() ? "NetGameActivity" : config.ActivityType;
 	launch.ActivityName = config.ActivityName.empty() ? "Net Test" : config.ActivityName;
 	launch.ScenarioName = config.ScenarioName.empty() ? "Net Test Arena" : config.ScenarioName;
+	launch.DedicatedHost = config.DedicatedHost;
+	launch.AutoStart = config.AutoStart;
+	launch.RequireEncryption = config.RequireEncryption;
+	launch.InputLogPath = config.InputLogPath;
 	Configure(launch);
 	impl.ResetLobbyState();
 	impl.LobbyPassword = config.Password;
@@ -3652,9 +5179,148 @@ const char* MultiplayerMan::LobbyFailureReasonText(LobbyFailureReason reason) {
 	}
 }
 
+bool MultiplayerMan::RequestMatchAction(MatchAction action) {
+	Impl& impl = *m_Impl;
+	const uint8_t actionValue = static_cast<uint8_t>(action);
+	if (actionValue >= static_cast<uint8_t>(NetProtocol::MatchControlAction::Count)) {
+		return false;
+	}
+	if (impl.SessionMode == Mode::Host) {
+		if (!impl.MatchRunning || impl.MatchEnded || impl.FatalError || impl.DesyncPaused) {
+			return false;
+		}
+		return impl.HostIssueMatchControlOrder(actionValue, impl.LocalSlot);
+	}
+	if (impl.SessionMode == Mode::Client) {
+		if (!impl.ClientConnection || !impl.ClientConnection->IsEstablished() || !impl.MatchRunning || impl.MatchEnded || impl.FatalError || impl.DesyncPaused) {
+			return false;
+		}
+		const uint64_t nowUs = NowUs();
+		if (!impl.ClientOrderRequestLimiter.Consume(nowUs, 1)) {
+			++impl.RateLimitedMessages;
+			return false;
+		}
+		NetProtocol::MatchControlRequestMessage request;
+		request.Action = actionValue;
+		request.Slot = impl.LocalSlot;
+		request.Reserved = 0;
+		request.ClientSequence = impl.NextClientRequestSequence++;
+		if (request.ClientSequence == 0) {
+			request.ClientSequence = impl.NextClientRequestSequence++;
+		}
+		std::vector<uint8_t> payload;
+		if (!NetProtocol::EncodeMatchControlRequestPayload(request, payload)) {
+			return false;
+		}
+		const bool sent = impl.ClientConnection->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::MatchControlRequest), payload);
+		if (sent) {
+			RTE::NetLog::Instance().LogFields(impl.NextSimTick, "order_request", {{"action", NetProtocol::MatchControlActionName(static_cast<NetProtocol::MatchControlAction>(actionValue))}, {"seq", std::to_string(request.ClientSequence)}});
+		}
+		return sent;
+	}
+	return false;
+}
+
+bool MultiplayerMan::IsMatchPaused() const {
+	return m_Impl->Paused;
+}
+
+bool MultiplayerMan::IsMatchEnded() const {
+	return m_Impl->MatchEnded;
+}
+
+uint16_t MultiplayerMan::GetAiControlledMask() const {
+	return m_Impl->AiControlledMask;
+}
+
+uint16_t MultiplayerMan::GetSurrenderedMask() const {
+	return m_Impl->SurrenderedMask;
+}
+
+bool MultiplayerMan::StartInputLogRecording(const std::string& path) {
+	Impl& impl = *m_Impl;
+	if (impl.SessionMode != Mode::Host || path.empty()) {
+		return false;
+	}
+	impl.Config.InputLogPath = path;
+	if (impl.MatchRunning && impl.HasStartConfig) {
+		return impl.StartInputLogRecordingInternal(path);
+	}
+	impl.InputLogPath = path;
+	return true;
+}
+
+void MultiplayerMan::StopInputLogRecording() {
+	if (!m_Impl) {
+		return;
+	}
+	m_Impl->StopInputLogRecordingInternal();
+}
+
+bool MultiplayerMan::StartReplay(const std::string& path, std::string& outError) {
+	if (!m_Impl) {
+		outError = "no multiplayer manager";
+		return false;
+	}
+	return m_Impl->StartReplayInternal(path, outError);
+}
+
+bool MultiplayerMan::ReadInputLogSeed(const std::string& path, uint32_t& outSeed, std::string& outError) {
+	outSeed = 0;
+	outError.clear();
+	std::ifstream file(path, std::ios::in | std::ios::binary);
+	if (!file) {
+		outError = "failed to open input log";
+		return false;
+	}
+	const size_t probeBytes = 65536;
+	std::vector<uint8_t> data(probeBytes);
+	file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+	const std::streamsize got = file.gcount();
+	if (got <= 0) {
+		outError = "empty input log";
+		return false;
+	}
+	data.resize(static_cast<size_t>(got));
+	NetProtocol::InputLogHeader header;
+	size_t consumed = 0;
+	if (!NetProtocol::DecodeInputLogHeader(std::span<const uint8_t>(data.data(), data.size()), header, consumed)) {
+		outError = "invalid input log header";
+		return false;
+	}
+	outSeed = header.StartConfig.Seed;
+	return true;
+}
+
+bool MultiplayerMan::IsReplayActive() const {
+	return m_Impl->ReplayActive;
+}
+
+bool MultiplayerMan::HasReplayMismatch() const {
+	return m_Impl->ReplayMismatch;
+}
+
+bool MultiplayerMan::IsReplayFinished() const {
+	return m_Impl->ReplayFinished;
+}
+
+std::string MultiplayerMan::GetReplayError() const {
+	if (m_Impl->ReplayError.empty()) {
+		return m_Impl->ErrorDetail;
+	}
+	return m_Impl->ReplayError;
+}
+
 void MultiplayerMan::Destroy() {
 	if (!m_Impl) {
 		return;
+	}
+	const bool networkedSession = m_Impl->SessionMode == Mode::Host || m_Impl->SessionMode == Mode::Client;
+	m_Impl->StopInputLogRecordingInternal();
+	if (networkedSession) {
+		// tx/rx bytes cover the UDP input lane only (TCP control traffic is not counted); max_* are observed
+		// wire sizes measured on the host path, distinct from the computed protocol maxima.
+		RTE::NetLog::Instance().LogFields(m_Impl->CompletedSimTicks, "net_metrics", {{"tx_bytes", std::to_string(m_Impl->BytesSent)}, {"rx_bytes", std::to_string(m_Impl->BytesReceived)}, {"bytes_scope", "udp_input_lane"}, {"ticks", std::to_string(m_Impl->CompletedSimTicks)}, {"bundles_sent", std::to_string(m_Impl->BundlesSent)}, {"bundles_received", std::to_string(m_Impl->BundlesReceived)}, {"nack_sent", std::to_string(m_Impl->NackRequests)}, {"nack_retransmits", std::to_string(m_Impl->NackRetransmits)}, {"rate_limited", std::to_string(m_Impl->RateLimitedMessages)}, {"grace_takeovers", std::to_string(m_Impl->GraceTakeovers)}, {"max_udp_sent_bytes", std::to_string(m_Impl->MaxUdpPacketBytesSent)}, {"max_bundle_payload_bytes", std::to_string(m_Impl->MaxBundlePayloadBytesSent)}});
 	}
 	m_Impl->HostDiscoveryLockRequested = false;
 	m_Impl->StopDiscoveryInternal();
@@ -3662,10 +5328,10 @@ void MultiplayerMan::Destroy() {
 	m_Impl->ZeroPassword();
 	m_Impl->ShuttingDown = true;
 	m_Impl->LeaveLockstepIfActive();
-	// Best-effort shutdown notice only when the match is not running (pre-match/fatal/desync). Normal
-	// completion leaves MatchRunning true until both peers exit at the same tick count, so no Disconnect
-	// is sent there (it could otherwise be classified as host loss before the final tick).
-	if (!m_Impl->MatchRunning) {
+	// Best-effort shutdown notice only when the session did not end via End. Normal completion leaves
+	// MatchRunning true so peers exit together, and a clean MatchEnded session keeps sockets in a bounded
+	// grace (clients apply End and close first) instead of sending Disconnect that could race the End order.
+	if (!m_Impl->MatchRunning && !m_Impl->MatchEnded) {
 		const uint64_t nowUs = NowUs();
 		const std::string detail = m_Impl->SessionMode == Mode::Host ? "host shutting down" : "client shutting down";
 		if (m_Impl->SessionMode == Mode::Host) {
@@ -3682,19 +5348,30 @@ void MultiplayerMan::Destroy() {
 	}
 	// Bounded graceful host wait: poll peers until clients close TCP after finishing, or the deadline expires.
 	if (m_Impl->Started && m_Impl->SessionMode == Mode::Host && !m_Impl->Clients.empty()) {
-		const uint64_t deadlineUs = NowUs() + 3000000ULL;
+		const uint64_t deadlineUs = NowUs() + c_HostPostEndGraceUs;
 		for (;;) {
-			bool anyPeerOpen = false;
 			const uint64_t nowUs = NowUs();
-			for (Impl::HostPeer& peer: m_Impl->Clients) {
-				if (peer.Conn) {
-					peer.Conn->UpdateAt(nowUs);
-					if (peer.Conn->IsEstablished() || peer.Conn->GetState() == NetConnection::State::Closing) {
-						anyPeerOpen = true;
+			if (m_Impl->MatchEnded && !m_Impl->FatalError && !m_Impl->DesyncPaused) {
+				// Post-End convergence: keep servicing NACK/resend/cached bundles and erase closed clients.
+				m_Impl->PollHost(nowUs);
+				if (m_Impl->Clients.empty()) {
+					break;
+				}
+			} else {
+				bool anyPeerOpen = false;
+				for (Impl::HostPeer& peer: m_Impl->Clients) {
+					if (peer.Conn) {
+						peer.Conn->UpdateAt(nowUs);
+						if (peer.Conn->IsEstablished() || peer.Conn->GetState() == NetConnection::State::Closing) {
+							anyPeerOpen = true;
+						}
 					}
 				}
+				if (!anyPeerOpen) {
+					break;
+				}
 			}
-			if (!anyPeerOpen || nowUs >= deadlineUs) {
+			if (nowUs >= deadlineUs) {
 				break;
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));

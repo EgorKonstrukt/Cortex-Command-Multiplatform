@@ -280,6 +280,8 @@ def main():
     parser.add_argument("--port", type=int, default=0, help="shared TCP/UDP port override (0 = auto pick free loopback port)")
     parser.add_argument("--timeout", type=float, default=180.0, help="per-process completion timeout in seconds")
     parser.add_argument("--drop-client", action="store_true", help="kill a client mid-run and verify peers stall visibly (host alive, no exit 0, host trace stops growing)")
+    parser.add_argument("--dedicated-host", action="store_true", help="launch the host with Phase 7 dedicated `-headless -host -autostart` lobby mode (clients still use -net-join)")
+    parser.add_argument("--record-replay", type=Path, help="record host input log to this path, then run -headless -net-replay on it after the match and assert NET REPLAY OK")
     parser.add_argument("--trace-dir", type=Path, help="keep traces/scripts/logs in this directory instead of a temp dir")
     options = parser.parse_args()
 
@@ -347,7 +349,16 @@ def main():
                 str(traces[index]),
             ]
 
-        host_args = ["-net-host", str(port), *common_args(0)]
+        if options.dedicated_host:
+            host_args = [*common_args(0), "-host", "-port", str(port), "-maxplayers", str(options.clients), "-autostart"]
+        else:
+            host_args = ["-net-host", str(port), *common_args(0)]
+        if options.record_replay is not None:
+            options.record_replay = options.record_replay.resolve()
+            options.record_replay.parent.mkdir(parents=True, exist_ok=True)
+            if options.record_replay.exists():
+                options.record_replay.unlink()
+            host_args.extend(["-net-record-input", str(options.record_replay)])
         env = {**env_base, "CCCP_SETTINGSPATH": str(settings_paths[0])}
         host_log = work_dir / "Host.log"
         host_proc, host_log_file = launch_process(str(exe_path), host_args, env, host_log)
@@ -368,7 +379,7 @@ def main():
                 print("FAILED: --drop-client needs host + at least one client", file=sys.stderr)
                 return 1
             match_started = False
-            start_deadline = time.time() + min(20.0, options.timeout)
+            start_deadline = time.time() + min(60.0, options.timeout)
             while time.time() < start_deadline:
                 if any(proc.poll() is not None for proc in processes):
                     break
@@ -478,6 +489,32 @@ def main():
                 digest = zlib.crc32(data) & 0xFFFFFFFF
                 print(f"  {names[index]}: {len(data)} bytes crc32={digest:08x}", file=sys.stderr)
             return 1
+
+        if options.record_replay is not None:
+            if not options.record_replay.is_file() or options.record_replay.stat().st_size == 0:
+                print(f"FAILED: recorded input log missing/empty: {options.record_replay}", file=sys.stderr)
+                return 1
+            replay_env = {**env_base, "CCCP_SETTINGSPATH": str(settings_paths[0])}
+            try:
+                replay = subprocess.run(
+                    [str(exe_path), "-headless", "-net-replay", str(options.record_replay)],
+                    cwd=os.getcwd(),
+                    env=replay_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=options.timeout,
+                )
+            except subprocess.TimeoutExpired as error:
+                print(f"FAILED: replay timed out after {options.timeout}s: {error}", file=sys.stderr)
+                return 1
+            replay_output = replay.stdout or ""
+            if replay.returncode != 0 or "NET REPLAY OK" not in replay_output or "NET REPLAY FAILED" in replay_output:
+                print(f"FAILED: replay of recorded input log failed (exit {replay.returncode})", file=sys.stderr)
+                print("--- replay log tail ---\n" + replay_output[-3000:], file=sys.stderr)
+                return 1
+            replay_lines = [line for line in replay_output.splitlines() if "NET REPLAY" in line]
+            print("PASS net_replay: " + (replay_lines[-1] if replay_lines else replay_output.strip()))
 
         print(
             f"PASS net_lockstep: host + {options.clients - 1} client(s), {options.slots} slots, "

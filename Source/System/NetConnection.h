@@ -129,6 +129,7 @@ namespace RTE {
 
 		bool IsActiveState() const { return m_State == State::Handshaking || m_State == State::Established; }
 		void ResetBuffers();
+		void ResetStreamBuffers();
 		void ResetSessionState();
 		void ClearSessionIdentity();
 		void ClearUdpEndpoint();
