@@ -1016,6 +1016,58 @@ namespace {
 				Check(first && second && third && !fourth && client->GetPendingSendBytes() == expectedPending, "send queue backpressure rejects frames beyond 256 KiB bound");
 			}
 		}
+		{
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+				Check(false, "inbound control queue byte bound rejects oversized queued match-control traffic");
+			} else {
+				const std::vector<uint8_t> payload(2000, 0x33);
+				const uint16_t type = static_cast<uint16_t>(NetProtocol::MessageType::StartConfig);
+				bool queuedAll = true;
+				for (int index = 0; index < 40; ++index) {
+					if (!client->SendControlMessage(type, payload)) {
+						queuedAll = false;
+						break;
+					}
+				}
+				bool hostProtocolError = false;
+				if (queuedAll) {
+					for (int iteration = 0; iteration < 100 && !hostProtocolError; ++iteration) {
+						client->Update();
+						host->Update();
+						hostProtocolError = host->GetState() == NetConnection::State::ProtocolError;
+					}
+				}
+				Check(queuedAll && hostProtocolError, "inbound control queue byte bound rejects oversized queued match-control traffic");
+			}
+		}
+		{
+			std::unique_ptr<NetConnection> client;
+			std::unique_ptr<NetConnection> host;
+			if (!EstablishConnectionPair(client, host, MakePolicy(), MakeRequest())) {
+				Check(false, "inbound control queue message count bound rejects more than 64 queued messages");
+			} else {
+				const std::vector<uint8_t> payload(6, 0);
+				const uint16_t type = static_cast<uint16_t>(NetProtocol::MessageType::TickWait);
+				bool queuedAll = true;
+				for (int index = 0; index < 65; ++index) {
+					if (!client->SendControlMessage(type, payload)) {
+						queuedAll = false;
+						break;
+					}
+				}
+				bool hostProtocolError = false;
+				if (queuedAll) {
+					for (int iteration = 0; iteration < 100 && !hostProtocolError; ++iteration) {
+						client->Update();
+						host->Update();
+						hostProtocolError = host->GetState() == NetConnection::State::ProtocolError;
+					}
+				}
+				Check(queuedAll && hostProtocolError, "inbound control queue message count bound rejects more than 64 queued messages");
+			}
+		}
 	}
 
 	void TestTimeoutAndRtt() {
@@ -1189,6 +1241,8 @@ namespace {
 		                                  },
 		                                  1000);
 		Check(rejected && client->GetPendingSendBytes() == 0 && host->GetPendingSendBytes() == 0, "handshake reject clears pending send bytes");
+		client->Close();
+		Check(client->HasReject() && client->GetRejectReason() == NetProtocol::HandshakeRejectReason::GameVersionMismatch && client->GetSessionToken() == 0 && client->GetAssignedSlot() == 0, "Close clears session identity while preserving reject diagnostics");
 
 		NetSocket listener;
 		const bool listenOk = listener.Listen(0, true);
@@ -1370,6 +1424,8 @@ namespace {
 		const NetConnection::UdpReceiveStatus hostTerminalPoll = host->PollUdp(hostTerminalType, hostTerminalPayload);
 		const bool terminalCleared = client->GetState() == NetConnection::State::Closed && hostDisconnected && !client->HasUdpEndpointBinding() && !host->HasUdpEndpointBinding() && !client->HasOutstandingPing() && !host->HasOutstandingPing() && clientTerminalPoll == NetConnection::UdpReceiveStatus::None && hostTerminalPoll == NetConnection::UdpReceiveStatus::None && clientTerminalPayload.empty() && hostTerminalPayload.empty() && !client->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload)) && !host->SendUdpMessage(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket), payload, sizeof(payload));
 		Check(terminalCleared, "terminal disconnect clears UDP endpoint binding and rejects UDP send/poll");
+		const bool identityCleared = client->GetSessionToken() == 0 && client->GetAssignedSlot() == 0 && client->GetUdpPort() == NetProtocol::c_DefaultPort && client->GetHostNonce() == 0 && host->GetSessionToken() == 0 && !client->HasUdpEndpointBinding() && !host->HasUdpEndpointBinding();
+		Check(identityCleared, "closed connection clears session identity (token/slot/udp port/host nonce)");
 	}
 
 	void TestFuzzVectors() {
@@ -1436,11 +1492,262 @@ namespace {
 		Check(connectionFuzzOk, "malformed loopback streams are handled without crash or hang");
 	}
 
+	void TestLockstepProtocol() {
+		PlayerInputFrame frame0;
+		frame0.SetElementHeld(0, true);
+		frame0.SetElementPressed(1, true);
+		frame0.SetAnalogMoveRaw(1234, -2345);
+		frame0.SetAnalogAimRaw(321, -432);
+		frame0.SetAnalogCursorRaw(11, -12);
+		frame0.SetMouseDeltaRaw(16, -32);
+		frame0.SetAbsoluteMousePositionRaw(100000, -200000);
+		frame0.SetMouseWheelRaw(7);
+		frame0.SetMouseButtonMasks(1, 1, 0);
+		frame0.SetModifiers(PlayerInputFrame::ModifierLShift | PlayerInputFrame::ModifierLCtrl);
+		frame0.SetDeviceClass(0);
+		frame0.SetDigitalAimSpeedRaw(256);
+		PlayerInputFrame frame1;
+		frame1.SetAnalogMoveRaw(-77, 88);
+		frame1.SetMouseButtonMasks(2, 0, 2);
+
+		NetProtocol::InputBundle bundle;
+		bundle.Tick = 5;
+		bundle.SlotMask = 0x0003;
+		bundle.Frames[0] = frame0;
+		bundle.Frames[1] = frame1;
+		std::vector<uint8_t> bundlePayload;
+		const bool bundleEncoded = NetProtocol::EncodeInputBundlePayload(bundle, bundlePayload);
+		NetProtocol::InputBundle decodedBundle;
+		const bool bundleRoundTrip = bundleEncoded && NetProtocol::DecodeInputBundlePayload(Bytes(bundlePayload), decodedBundle) && decodedBundle.Tick == 5 && decodedBundle.SlotMask == 0x0003 && decodedBundle.Frames[0] == frame0 && decodedBundle.Frames[1] == frame1 && bundlePayload.size() == NetProtocol::c_InputBundleHeaderBytes + 2 * PlayerInputFrame::c_SerializedSize;
+		Check(bundleRoundTrip && NetProtocol::GetInputBundleFrameCount(bundle) == 2 && bundlePayload.size() <= NetProtocol::c_MaxUdpPayloadBytes, "input bundle round-trips explicit PlayerInputFrame fields (48 bytes/frame, <=1200 bytes)");
+
+		std::vector<uint8_t> truncatedBundle = bundlePayload;
+		truncatedBundle.pop_back();
+		NetProtocol::InputBundle ignoredBundle;
+		Check(!NetProtocol::DecodeInputBundlePayload(Bytes(truncatedBundle), ignoredBundle), "input bundle decode rejects truncated payloads");
+		std::vector<uint8_t> trailingBundle = bundlePayload;
+		trailingBundle.push_back(0);
+		Check(!NetProtocol::DecodeInputBundlePayload(Bytes(trailingBundle), ignoredBundle), "input bundle decode rejects trailing bytes");
+		std::vector<uint8_t> badCountBundle = bundlePayload;
+		badCountBundle[6] = 3;
+		Check(!NetProtocol::DecodeInputBundlePayload(Bytes(badCountBundle), ignoredBundle), "input bundle decode rejects frameCount/mask mismatch");
+		std::vector<uint8_t> zeroMaskBundle = bundlePayload;
+		zeroMaskBundle[4] = 0;
+		zeroMaskBundle[5] = 0;
+		zeroMaskBundle[6] = 0;
+		Check(!NetProtocol::DecodeInputBundlePayload(Bytes(zeroMaskBundle), ignoredBundle), "input bundle decode rejects an empty slot mask");
+		const std::vector<uint8_t> oversizeBundle(NetProtocol::c_MaxUdpPayloadBytes + 1, 0);
+		Check(!NetProtocol::DecodeInputBundlePayload(Bytes(oversizeBundle), ignoredBundle), "input bundle decode rejects oversize payloads");
+
+		NetProtocol::InputBundle zeroMaskInput;
+		zeroMaskInput.Tick = 3;
+		zeroMaskInput.SlotMask = 0;
+		std::vector<uint8_t> unusedPayload;
+		NetProtocol::InputBundleRejectReason reason = NetProtocol::InputBundleRejectReason::None;
+		Check(!NetProtocol::EncodeInputBundlePayload(zeroMaskInput, unusedPayload) && !NetProtocol::ValidateInputBundleStructure(zeroMaskInput, reason) && reason == NetProtocol::InputBundleRejectReason::SlotMaskInvalid, "input bundle encode/structure rejects zero slot mask");
+
+		NetProtocol::InputBundle peerBundle;
+		peerBundle.Tick = 5;
+		peerBundle.SlotMask = 0x0002;
+		peerBundle.Frames[1] = frame1;
+		Check(NetProtocol::ValidateInputBundleFromPeer(peerBundle, 1, 0x0003, 0, 10, reason) && reason == NetProtocol::InputBundleRejectReason::None, "peer input bundle accepted for owned slot and valid tick window");
+		NetProtocol::InputBundle forgedBundle = peerBundle;
+		forgedBundle.SlotMask = 0x0003;
+		Check(!NetProtocol::ValidateInputBundleFromPeer(forgedBundle, 1, 0x0003, 0, 10, reason) && reason == NetProtocol::InputBundleRejectReason::SlotNotOwned, "forged multi-slot peer bundle is rejected as SlotNotOwned");
+		NetProtocol::InputBundle otherSlotBundle = peerBundle;
+		otherSlotBundle.SlotMask = 0x0001;
+		Check(!NetProtocol::ValidateInputBundleFromPeer(otherSlotBundle, 1, 0x0003, 0, 10, reason) && reason == NetProtocol::InputBundleRejectReason::SlotNotOwned, "peer bundle for another slot is rejected as SlotNotOwned");
+		NetProtocol::InputBundle lateBundle = peerBundle;
+		lateBundle.Tick = 4;
+		Check(!NetProtocol::ValidateInputBundleFromPeer(lateBundle, 1, 0x0003, 5, 10, reason) && reason == NetProtocol::InputBundleRejectReason::TickOutOfWindow, "late/duplicate peer bundle tick is rejected as TickOutOfWindow");
+		NetProtocol::InputBundle farBundle = peerBundle;
+		farBundle.Tick = 11;
+		Check(!NetProtocol::ValidateInputBundleFromPeer(farBundle, 1, 0x0003, 5, 10, reason) && reason == NetProtocol::InputBundleRejectReason::TickOutOfWindow, "future out-of-window peer bundle tick is rejected as TickOutOfWindow");
+		Check(!NetProtocol::ValidateInputBundleFromPeer(peerBundle, 1, 0x0001, 0, 10, reason) && reason == NetProtocol::InputBundleRejectReason::SlotNotOwned, "peer bundle for a non-human roster slot is rejected as SlotNotOwned");
+		Check(NetProtocol::IsTickInWindow(5, 5, 5) && !NetProtocol::IsTickInWindow(4, 5, 10) && !NetProtocol::IsTickInWindow(11, 5, 10), "tick window bounds are inclusive");
+
+		NetProtocol::InputBundle ordered;
+		ordered.Tick = 5;
+		ordered.SlotMask = 0x0003;
+		ordered.Frames[0] = frame0;
+		ordered.Frames[1] = frame1;
+		Check(NetProtocol::ValidateOrderedBundleFromHost(ordered, 0x0003, 5, reason) && reason == NetProtocol::InputBundleRejectReason::None, "ordered host bundle validates full human mask and expected tick");
+		NetProtocol::InputBundle missingSlot = ordered;
+		missingSlot.SlotMask = 0x0001;
+		Check(!NetProtocol::ValidateOrderedBundleFromHost(missingSlot, 0x0003, 5, reason) && reason == NetProtocol::InputBundleRejectReason::MissingHumanSlot, "ordered host bundle missing a human slot is rejected as MissingHumanSlot");
+		NetProtocol::InputBundle extraSlot = ordered;
+		extraSlot.SlotMask = 0x0007;
+		Check(!NetProtocol::ValidateOrderedBundleFromHost(extraSlot, 0x0003, 5, reason) && reason == NetProtocol::InputBundleRejectReason::SlotNotOwned, "ordered host bundle with an extra slot is rejected as SlotNotOwned");
+		NetProtocol::InputBundle wrongTick = ordered;
+		wrongTick.Tick = 6;
+		Check(!NetProtocol::ValidateOrderedBundleFromHost(wrongTick, 0x0003, 5, reason) && reason == NetProtocol::InputBundleRejectReason::TickOutOfWindow, "ordered host bundle for an unexpected tick is rejected as TickOutOfWindow");
+
+		const NetProtocol::DelayDecision noSample = NetProtocol::EvaluateInputDelay(0, 0, false);
+		const NetProtocol::DelayDecision lanBoundary = NetProtocol::EvaluateInputDelay(NetProtocol::c_LanMaxRttMicroseconds, NetProtocol::c_LanMaxJitterMicroseconds, true);
+		const NetProtocol::DelayDecision justUnderLanRtt = NetProtocol::EvaluateInputDelay(NetProtocol::c_LanMaxRttMicroseconds - 1, 0, true);
+		const NetProtocol::DelayDecision justOverLan = NetProtocol::EvaluateInputDelay(NetProtocol::c_LanMaxRttMicroseconds + 1, 0, true);
+		const NetProtocol::DelayDecision jitterOnlyOverLan = NetProtocol::EvaluateInputDelay(0, 20001, true);
+		const NetProtocol::DelayDecision maxInternet = NetProtocol::EvaluateInputDelay(224999, 0, true);
+		const NetProtocol::DelayDecision aboveCap = NetProtocol::EvaluateInputDelay(225000, 0, true);
+		const NetProtocol::DelayDecision huge = NetProtocol::EvaluateInputDelay(0xFFFFFFFFU, 0xFFFFFFFFU, true);
+		Check(noSample.Status == NetProtocol::DelayPolicyStatus::Ok && noSample.DelayTicks == 2, "D policy: no RTT sample defaults to LAN 2 ticks");
+		Check(lanBoundary.Status == NetProtocol::DelayPolicyStatus::Ok && lanBoundary.DelayTicks == 2, "D policy: LAN RTT/jitter boundary (30000,10000) uses 2 ticks");
+		Check(justUnderLanRtt.Status == NetProtocol::DelayPolicyStatus::Ok && justUnderLanRtt.DelayTicks == 2, "D policy: 29999 us RTT with zero jitter stays LAN 2 ticks");
+		Check(justOverLan.Status == NetProtocol::DelayPolicyStatus::Ok && justOverLan.DelayTicks == 5, "D policy: just over LAN threshold (30001,0) maps to 5 ticks");
+		Check(jitterOnlyOverLan.Status == NetProtocol::DelayPolicyStatus::Ok && jitterOnlyOverLan.DelayTicks == 4, "D policy: jitter-only 20001 us maps to internet minimum 4 ticks");
+		Check(maxInternet.Status == NetProtocol::DelayPolicyStatus::Ok && maxInternet.DelayTicks == 12, "D policy: 224999 us RTT+jitter maps to internet cap 12 ticks");
+		Check(aboveCap.Status == NetProtocol::DelayPolicyStatus::AboveCap && aboveCap.DelayTicks == 0, "D policy: 225000 us RTT+jitter is rejected as AboveCap");
+		Check(huge.Status == NetProtocol::DelayPolicyStatus::AboveCap && std::string(NetProtocol::DelayPolicyStatusName(huge.Status)) == "AboveCap", "D policy: extreme RTT/jitter saturates safely to AboveCap");
+
+		Check(NetProtocol::IsChecksumTickInWindow(60, 0) && NetProtocol::IsChecksumTickInWindow(60, 59) && !NetProtocol::IsChecksumTickInWindow(120, 59) && NetProtocol::IsChecksumTickInWindow(120, 60) && !NetProtocol::IsChecksumTickInWindow(180, 60), "checksum report window allows one boundary ahead and rejects far-future ticks");
+		Check(NetProtocol::IsChecksumTickInWindow(60, 180) && NetProtocol::IsChecksumTickInWindow(240, 180) && !NetProtocol::IsChecksumTickInWindow(60, 181) && NetProtocol::IsChecksumTickInWindow(120, 181) && !NetProtocol::IsChecksumTickInWindow(61, 180) && !NetProtocol::IsChecksumTickInWindow(0, 0), "checksum report window prunes boundaries older than two behind and rejects non-cadence ticks");
+
+		NetProtocol::ChecksumComparison comparison;
+		Check(NetProtocol::CompareChecksumReports(60, 1, 0xAAAABBBBULL, 0xAAAABBBBULL, comparison) && comparison.Match && comparison.Tick == 60 && comparison.Slot == 1, "checksum comparator accepts identical hashes");
+		Check(!NetProtocol::CompareChecksumReports(60, 1, 0xAAAABBBBULL, 0xAAAABBBBULL + 1, comparison) && !comparison.Match && comparison.HostHash == 0xAAAABBBBULL && comparison.PeerHash == 0xAAAABBBBULL + 1, "checksum comparator reports mismatch hashes");
+
+		NetProtocol::DesyncNotice notice;
+		Check(NetProtocol::EvaluateDesyncPause(60, 7, 0, 1, 7, false, notice) == NetProtocol::DesyncAction::None, "desync helper: equal hashes never pause");
+		Check(NetProtocol::EvaluateDesyncPause(60, 7, 0, 1, 8, false, notice) == NetProtocol::DesyncAction::Pause && notice.Tick == 60 && notice.ReporterSlot == 0 && notice.OffendingSlot == 1 && notice.HostHash == 7 && notice.PeerHash == 8, "desync helper: first mismatch fills DesyncPause notice");
+		Check(NetProtocol::EvaluateDesyncPause(60, 7, 0, 1, 8, true, notice) == NetProtocol::DesyncAction::AlreadyPaused, "desync helper: later mismatches stay paused without re-reporting");
+
+		NetProtocol::StartConfigMessage startConfig;
+		startConfig.DelayTicks = 2;
+		startConfig.TotalSlots = 2;
+		SimConfig simConfig;
+		simConfig.SeedOffset = 7;
+		simConfig.AIUpdateInterval = 2;
+		simConfig.NumberOfLuaStatesOverride = SimConfig::c_DeterministicLuaStateCount;
+		simConfig.ForceImmediatePathingRequestCompletion = 1;
+		simConfig.PathFinderGridNodeSize = 24;
+		simConfig.SimTickRateHz = SimConfig::c_FixedSimTickRateHz;
+		startConfig.MatchSimConfig = simConfig;
+		startConfig.Seed = simConfig.SeedOffset;
+		startConfig.ActivityType = "NetGameActivity";
+		startConfig.ActivityName = "Net Test";
+		startConfig.ScenarioName = "Net Test Arena";
+		NetProtocol::RosterEntry hostEntry;
+		hostEntry.Slot = 0;
+		hostEntry.Active = true;
+		hostEntry.Human = true;
+		hostEntry.Remote = false;
+		hostEntry.Team = 0;
+		hostEntry.ColorIndex = 0;
+		hostEntry.PlayerName = "Host";
+		NetProtocol::RosterEntry clientEntry;
+		clientEntry.Slot = 1;
+		clientEntry.Active = true;
+		clientEntry.Human = true;
+		clientEntry.Remote = true;
+		clientEntry.Team = 1;
+		clientEntry.ColorIndex = 1;
+		clientEntry.PlayerName = "Client";
+		startConfig.Roster = {hostEntry, clientEntry};
+		std::vector<uint8_t> startPayload;
+		NetProtocol::StartConfigMessage decodedStart;
+		const bool startRoundTrip = NetProtocol::EncodeStartConfigPayload(startConfig, startPayload) && NetProtocol::DecodeStartConfigPayload(Bytes(startPayload), decodedStart) && decodedStart.DelayTicks == 2 && decodedStart.TotalSlots == 2 && decodedStart.Seed == 7 && decodedStart.ActivityType == "NetGameActivity" && decodedStart.ActivityName == "Net Test" && decodedStart.ScenarioName == "Net Test Arena" && decodedStart.Roster.size() == 2 && decodedStart.Roster[1].Remote && decodedStart.Roster[1].PlayerName == "Client" && decodedStart.MatchSimConfig.AIUpdateInterval == 2 && NetProtocol::GetHumanSlotMask(decodedStart.Roster) == 0x0003;
+		Check(startRoundTrip, "StartConfig round-trips activity/scenario/seed/SimConfig/D/roster with human mask");
+		NetProtocol::StartConfigMessage badStartConfig = startConfig;
+		badStartConfig.Roster[1].Remote = true;
+		badStartConfig.Roster[1].Human = false;
+		std::vector<uint8_t> unusedStartPayload;
+		Check(!NetProtocol::EncodeStartConfigPayload(badStartConfig, unusedStartPayload), "StartConfig encode rejects remote non-human roster entries");
+		NetProtocol::StartConfigMessage badDelayConfig = startConfig;
+		badDelayConfig.DelayTicks = 13;
+		Check(!NetProtocol::EncodeStartConfigPayload(badDelayConfig, unusedStartPayload), "StartConfig encode rejects D above cap");
+		NetProtocol::StartConfigMessage badStartTickConfig = startConfig;
+		badStartTickConfig.MatchStartTick = 1;
+		Check(!NetProtocol::EncodeStartConfigPayload(badStartTickConfig, unusedStartPayload), "StartConfig encode rejects non-zero matchStartTick in Phase 5");
+		std::vector<uint8_t> badStartTickPayload = startPayload;
+		badStartTickPayload[66] = 1;
+		NetProtocol::StartConfigMessage ignoredDecodedStart;
+		Check(!NetProtocol::DecodeStartConfigPayload(Bytes(badStartTickPayload), ignoredDecodedStart), "StartConfig decode rejects non-zero matchStartTick in Phase 5");
+		NetProtocol::StartConfigMessage allAiConfig = startConfig;
+		allAiConfig.Roster[0].Human = false;
+		allAiConfig.Roster[0].Remote = false;
+		allAiConfig.Roster[1].Human = false;
+		allAiConfig.Roster[1].Remote = false;
+		Check(!NetProtocol::EncodeStartConfigPayload(allAiConfig, unusedStartPayload), "StartConfig encode rejects an all-AI roster (no active human)");
+
+		NetProtocol::StartReadyMessage ready;
+		ready.Slot = 1;
+		ready.UdpPort = 40000;
+		std::vector<uint8_t> readyPayload;
+		NetProtocol::StartReadyMessage decodedReady;
+		Check(NetProtocol::EncodeStartReadyPayload(ready, readyPayload) && NetProtocol::DecodeStartReadyPayload(Bytes(readyPayload), decodedReady) && decodedReady.Slot == 1 && decodedReady.UdpPort == 40000 && readyPayload.size() == 3, "StartReady round-trips slot and UDP port");
+		ready.UdpPort = 0;
+		Check(!NetProtocol::EncodeStartReadyPayload(ready, unusedStartPayload), "StartReady encode rejects zero UDP port");
+
+		NetProtocol::StartAckMessage ack;
+		ack.StartTick = 0;
+		ack.DelayTicks = 2;
+		ack.ActiveHumanMask = 0x0003;
+		std::vector<uint8_t> ackPayload;
+		NetProtocol::StartAckMessage decodedAck;
+		Check(NetProtocol::EncodeStartAckPayload(ack, ackPayload) && NetProtocol::DecodeStartAckPayload(Bytes(ackPayload), decodedAck) && decodedAck.StartTick == 0 && decodedAck.DelayTicks == 2 && decodedAck.ActiveHumanMask == 0x0003 && ackPayload.size() == 7, "StartAck round-trips start tick, D and active human mask");
+		ack.DelayTicks = 1;
+		Check(!NetProtocol::EncodeStartAckPayload(ack, unusedStartPayload), "StartAck encode rejects D below LAN minimum");
+
+		NetProtocol::ChecksumReportMessage report;
+		report.Tick = 60;
+		report.Slot = 1;
+		report.Reserved = 0;
+		report.Hash = 0x1122334455667788ULL;
+		std::vector<uint8_t> reportPayload;
+		NetProtocol::ChecksumReportMessage decodedReport;
+		Check(NetProtocol::EncodeChecksumReportPayload(report, reportPayload) && NetProtocol::DecodeChecksumReportPayload(Bytes(reportPayload), decodedReport) && decodedReport.Tick == 60 && decodedReport.Slot == 1 && decodedReport.Hash == report.Hash && reportPayload.size() == 14, "ChecksumReport round-trips tick/slot/64-bit hash");
+		report.Tick = 61;
+		Check(!NetProtocol::EncodeChecksumReportPayload(report, unusedStartPayload), "ChecksumReport encode rejects non-cadence tick");
+		report.Tick = 60;
+		std::vector<uint8_t> truncatedReport = reportPayload;
+		truncatedReport.pop_back();
+		Check(!NetProtocol::DecodeChecksumReportPayload(Bytes(truncatedReport), decodedReport), "ChecksumReport decode rejects truncated payload");
+		report.Reserved = 1;
+		Check(!NetProtocol::EncodeChecksumReportPayload(report, unusedStartPayload), "ChecksumReport encode rejects non-zero reserved");
+		report.Reserved = 0;
+		std::vector<uint8_t> badReservedReport = reportPayload;
+		badReservedReport[5] = 1;
+		Check(!NetProtocol::DecodeChecksumReportPayload(Bytes(badReservedReport), decodedReport), "ChecksumReport decode rejects non-zero reserved");
+
+		NetProtocol::DesyncNotice desync;
+		desync.Tick = 60;
+		desync.ReporterSlot = 0;
+		desync.OffendingSlot = 1;
+		desync.HostHash = 11;
+		desync.PeerHash = 22;
+		desync.Detail = "checksum mismatch";
+		std::vector<uint8_t> desyncPayload;
+		NetProtocol::DesyncNotice decodedDesync;
+		Check(NetProtocol::EncodeDesyncNoticePayload(desync, desyncPayload) && NetProtocol::DecodeDesyncNoticePayload(Bytes(desyncPayload), decodedDesync) && decodedDesync.Tick == 60 && decodedDesync.ReporterSlot == 0 && decodedDesync.OffendingSlot == 1 && decodedDesync.HostHash == 11 && decodedDesync.PeerHash == 22 && decodedDesync.Detail == "checksum mismatch", "DesyncReport/DesyncPause round-trip tick/slot/hashes/detail");
+		NetProtocol::DesyncNotice badDesync = desync;
+		badDesync.Tick = 61;
+		Check(!NetProtocol::EncodeDesyncNoticePayload(badDesync, unusedStartPayload), "DesyncNotice encode rejects non-cadence tick");
+		badDesync = desync;
+		badDesync.OffendingSlot = 16;
+		Check(!NetProtocol::EncodeDesyncNoticePayload(badDesync, unusedStartPayload), "DesyncNotice encode rejects slot >= 16");
+		std::vector<uint8_t> badDesyncTickPayload = desyncPayload;
+		badDesyncTickPayload[0] = 61;
+		Check(!NetProtocol::DecodeDesyncNoticePayload(Bytes(badDesyncTickPayload), decodedDesync), "DesyncNotice decode rejects non-cadence tick");
+		std::vector<uint8_t> badDesyncSlotPayload = desyncPayload;
+		badDesyncSlotPayload[5] = 16;
+		Check(!NetProtocol::DecodeDesyncNoticePayload(Bytes(badDesyncSlotPayload), decodedDesync), "DesyncNotice decode rejects slot >= 16");
+
+		NetProtocol::TickWaitMessage wait;
+		wait.Tick = 5;
+		wait.WaitingSlotMask = 0x0002;
+		std::vector<uint8_t> waitPayload;
+		NetProtocol::TickWaitMessage decodedWait;
+		Check(NetProtocol::EncodeTickWaitPayload(wait, waitPayload) && NetProtocol::DecodeTickWaitPayload(Bytes(waitPayload), decodedWait) && decodedWait.Tick == 5 && decodedWait.WaitingSlotMask == 0x0002 && waitPayload.size() == 6, "TickWait round-trips tick and waiting slot mask");
+
+		const bool knownNewTypes = NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::StartConfig)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::StartReady)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::StartAck)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::ChecksumReport)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::DesyncReport)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::DesyncPause)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::TickWait)) && NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::StartConfig)) && !NetProtocol::IsMatchControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::Ping)) && !NetProtocol::IsKnownMessageType(0x0400);
+		Check(knownNewTypes, "Phase 5 match-control message IDs are known and outside existing 0x0101-0x0203/0x0400 range");
+	}
+
 } // namespace
 
 bool NetSelfTest::Run() {
 	s_AllPassed = true;
-	std::cout << "[netselftest] Starting Phase 4 network self-test\n";
+	std::cout << "[netselftest] Starting Phase 4/5 network self-test\n";
 	if (!NetSocket::InitializeSockets()) {
 		Check(false, "socket runtime initializes");
 		std::cerr << "[netselftest] FAILED\n";
@@ -1459,6 +1766,7 @@ bool NetSelfTest::Run() {
 	TestConnectionReuseAfterReject();
 	TestUdpBinding();
 	TestFuzzVectors();
+	TestLockstepProtocol();
 	NetSocket::ShutdownSockets();
 	Check(!NetSocket::AreSocketsInitialized(), "socket runtime shuts down cleanly");
 	std::cout << "[netselftest] " << (s_AllPassed ? "ALL CHECKS PASSED" : "FAILED") << "\n";

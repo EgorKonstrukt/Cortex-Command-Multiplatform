@@ -18,6 +18,16 @@ namespace RTE {
 		m_SendBuffer.clear();
 		m_SendOffset = 0;
 		m_InboundQueue.clear();
+		m_InboundQueueBytes = 0;
+	}
+
+	void NetConnection::ClearSessionIdentity() {
+		// Session identity is cleared on close/terminal transitions; reject diagnostics remain readable.
+		m_AssignedSlot = 0;
+		m_SessionToken = 0;
+		m_UdpPort = NetProtocol::c_DefaultPort;
+		m_HostNonce = 0;
+		m_RemotePlayerName.clear();
 	}
 
 	void NetConnection::ClearUdpEndpoint() {
@@ -41,6 +51,7 @@ namespace RTE {
 		m_RejectReason = NetProtocol::HandshakeRejectReason::ProtocolError;
 		m_HasReject = false;
 		m_RejectDetail.clear();
+		m_RemotePlayerName.clear();
 		m_StateStartUs = 0;
 		m_LastReceiveUs = 0;
 		m_NextHeartbeatUs = 0;
@@ -148,6 +159,7 @@ namespace RTE {
 				CloseTcpSocket();
 				ResetBuffers();
 				ClearTransientState();
+				ClearSessionIdentity();
 				m_State = State::Closed;
 				return;
 			}
@@ -155,6 +167,7 @@ namespace RTE {
 				CloseTcpSocket();
 				ResetBuffers();
 				ClearTransientState();
+				ClearSessionIdentity();
 				m_State = State::Closed;
 			}
 			return;
@@ -162,6 +175,7 @@ namespace RTE {
 		if (!m_Socket || !m_Socket->IsValid()) {
 			ResetBuffers();
 			ClearTransientState();
+			ClearSessionIdentity();
 			m_State = State::Closed;
 			return;
 		}
@@ -197,8 +211,10 @@ namespace RTE {
 			return false;
 		}
 		outType = m_InboundQueue.front().Type;
+		const size_t payloadBytes = m_InboundQueue.front().Payload.size();
 		outPayload = std::move(m_InboundQueue.front().Payload);
 		m_InboundQueue.erase(m_InboundQueue.begin());
+		m_InboundQueueBytes = payloadBytes <= m_InboundQueueBytes ? m_InboundQueueBytes - payloadBytes : 0;
 		return true;
 	}
 
@@ -289,6 +305,7 @@ namespace RTE {
 			}
 			ResetBuffers();
 			ClearTransientState();
+			ClearSessionIdentity();
 			return;
 		}
 		if (m_SendOffset >= m_SendBuffer.size()) {
@@ -327,12 +344,14 @@ namespace RTE {
 				CloseTcpSocket();
 				ResetBuffers();
 				ClearTransientState();
+				ClearSessionIdentity();
 				m_State = State::Closed;
 				return false;
 			} else {
 				CloseTcpSocket();
 				ResetBuffers();
 				ClearTransientState();
+				ClearSessionIdentity();
 				m_State = State::ProtocolError;
 				return false;
 			}
@@ -388,9 +407,28 @@ namespace RTE {
 				return HandlePong(payload, payloadSize, nowUs);
 			case NetProtocol::MessageType::Disconnect:
 				return HandleDisconnect(payload, payloadSize, nowUs);
-			default:
+			default: {
+				if (NetProtocol::IsMatchControlMessageType(messageType)) {
+					if (m_State != State::Established) {
+						FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "match control before handshake", State::ProtocolError, nowUs);
+						return false;
+					}
+					if (m_InboundQueue.size() >= NetProtocol::c_MaxInboundQueuedMessages || payloadSize > NetProtocol::c_MaxInboundQueuedBytes || payloadSize > NetProtocol::c_MaxInboundQueuedBytes - m_InboundQueueBytes) {
+						FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "inbound control queue full", State::ProtocolError, nowUs);
+						return false;
+					}
+					QueuedMessage queued;
+					queued.Type = messageType;
+					if (payloadSize > 0) {
+						queued.Payload.assign(payload, payload + payloadSize);
+					}
+					m_InboundQueueBytes += payloadSize;
+					m_InboundQueue.push_back(std::move(queued));
+					return true;
+				}
 				FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "unknown message type", State::ProtocolError, nowUs);
 				return false;
+			}
 		}
 	}
 
@@ -408,6 +446,7 @@ namespace RTE {
 			FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "malformed handshake request", State::ProtocolError, nowUs);
 			return false;
 		}
+		m_RemotePlayerName = request.PlayerName;
 		NetProtocol::HandshakeRejectReason rejectReason = NetProtocol::HandshakeRejectReason::ProtocolError;
 		if (!NetProtocol::ValidateHandshakeRequest(request, m_AdmissionPolicy, rejectReason)) {
 			const std::string detail = std::string("handshake rejected: ") + NetProtocol::HandshakeRejectReasonName(rejectReason);
@@ -485,6 +524,7 @@ namespace RTE {
 		CloseTcpSocket();
 		ResetBuffers();
 		ClearTransientState();
+		ClearSessionIdentity();
 		return false;
 	}
 
@@ -558,6 +598,7 @@ namespace RTE {
 		CloseTcpSocket();
 		ResetBuffers();
 		ClearTransientState();
+		ClearSessionIdentity();
 		m_State = State::Closed;
 		return false;
 	}
@@ -568,6 +609,7 @@ namespace RTE {
 				CloseTcpSocket();
 				ResetBuffers();
 				ClearTransientState();
+				ClearSessionIdentity();
 				m_State = State::TimedOut;
 			}
 			return;
@@ -579,6 +621,7 @@ namespace RTE {
 			CloseTcpSocket();
 			ResetBuffers();
 			ClearTransientState();
+			ClearSessionIdentity();
 			m_State = State::TimedOut;
 			return;
 		}
@@ -603,6 +646,7 @@ namespace RTE {
 		if (!m_Socket || !m_Socket->IsValid()) {
 			ResetBuffers();
 			ClearTransientState();
+			ClearSessionIdentity();
 			return;
 		}
 		NetProtocol::HandshakeReject reject;
@@ -626,6 +670,7 @@ namespace RTE {
 		CloseTcpSocket();
 		ResetBuffers();
 		ClearTransientState();
+		ClearSessionIdentity();
 	}
 
 	void NetConnection::RequestDisconnect(uint8_t reason, const std::string& detail) {
@@ -650,6 +695,7 @@ namespace RTE {
 		if (GetPendingSendBytes() == 0) {
 			CloseTcpSocket();
 			ResetBuffers();
+			ClearSessionIdentity();
 			m_State = State::Closed;
 		}
 	}
@@ -663,6 +709,7 @@ namespace RTE {
 		m_LocalUdpPort = 0;
 		ClearTransientState();
 		ResetBuffers();
+		ClearSessionIdentity();
 		m_State = State::Closed;
 	}
 

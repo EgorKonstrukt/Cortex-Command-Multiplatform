@@ -84,6 +84,7 @@ namespace RTE {
 		NetProtocol::HandshakeRejectReason GetRejectReason() const { return m_RejectReason; }
 		bool HasReject() const { return m_HasReject; }
 		const std::string& GetRejectDetail() const { return m_RejectDetail; }
+		const std::string& GetRemotePlayerName() const { return m_RemotePlayerName; }
 		const NetAddress& GetRemoteAddress() const { return m_RemoteAddress; }
 		uint32_t GetRttMicroseconds() const { return m_RttMicroseconds; }
 		uint32_t GetJitterMicroseconds() const { return m_JitterMicroseconds; }
@@ -129,6 +130,7 @@ namespace RTE {
 		bool IsActiveState() const { return m_State == State::Handshaking || m_State == State::Established; }
 		void ResetBuffers();
 		void ResetSessionState();
+		void ClearSessionIdentity();
 		void ClearUdpEndpoint();
 		void ClearTransientState();
 		void CloseTcpSocket();
@@ -161,12 +163,14 @@ namespace RTE {
 		NetProtocol::HandshakeRejectReason m_RejectReason = NetProtocol::HandshakeRejectReason::ProtocolError;
 		bool m_HasReject = false;
 		std::string m_RejectDetail;
+		std::string m_RemotePlayerName; //!< Player name from an accepted handshake request (host side).
 
 		std::vector<uint8_t> m_ReceiveBuffer;
 		std::vector<uint8_t> m_SendBuffer;
 		size_t m_SendOffset = 0;
 		size_t m_MaxPendingSendBytes = NetProtocol::c_MaxSendQueueBytes;
 		std::vector<QueuedMessage> m_InboundQueue;
+		size_t m_InboundQueueBytes = 0;
 
 		uint64_t m_StateStartUs = 0;
 		uint64_t m_LastReceiveUs = 0;

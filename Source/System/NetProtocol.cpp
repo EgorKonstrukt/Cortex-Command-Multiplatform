@@ -466,6 +466,9 @@ namespace RTE {
 		}
 
 		bool IsKnownMessageType(uint16_t type) {
+			if (IsMatchControlMessageType(type)) {
+				return true;
+			}
 			switch (type) {
 				case static_cast<uint16_t>(MessageType::HandshakeRequest):
 				case static_cast<uint16_t>(MessageType::HandshakeResponse):
@@ -473,6 +476,21 @@ namespace RTE {
 				case static_cast<uint16_t>(MessageType::Ping):
 				case static_cast<uint16_t>(MessageType::Pong):
 				case static_cast<uint16_t>(MessageType::Disconnect):
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		bool IsMatchControlMessageType(uint16_t type) {
+			switch (static_cast<MessageType>(type)) {
+				case MessageType::StartConfig:
+				case MessageType::StartReady:
+				case MessageType::StartAck:
+				case MessageType::ChecksumReport:
+				case MessageType::DesyncReport:
+				case MessageType::DesyncPause:
+				case MessageType::TickWait:
 					return true;
 				default:
 					return false;
@@ -705,6 +723,512 @@ namespace RTE {
 
 		bool IsKnownUdpMessageType(uint16_t type) {
 			return type == static_cast<uint16_t>(UdpMessageType::InputPacket);
+		}
+
+		uint8_t GetInputBundleFrameCount(const InputBundle& bundle) {
+			uint8_t count = 0;
+			for (uint8_t bit = 0; bit < c_MaxPlayers; ++bit) {
+				if ((bundle.SlotMask & static_cast<uint16_t>(1U << bit)) != 0) {
+					++count;
+				}
+			}
+			return count;
+		}
+
+		bool EncodeInputBundlePayload(const InputBundle& bundle, std::vector<uint8_t>& outPayload) {
+			if ((bundle.SlotMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0 || bundle.SlotMask == 0) {
+				return false;
+			}
+			const uint8_t frameCount = GetInputBundleFrameCount(bundle);
+			if (frameCount == 0 || frameCount > c_MaxInputBundleFrames) {
+				return false;
+			}
+			const size_t payloadSize = c_InputBundleHeaderBytes + static_cast<size_t>(frameCount) * PlayerInputFrame::c_SerializedSize;
+			if (payloadSize > c_MaxUdpPayloadBytes || payloadSize > c_MaxInputBundleBytes) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(bundle.Tick) || !writer.WriteU16(bundle.SlotMask) || !writer.WriteU8(frameCount) || !writer.WriteU8(0)) {
+				return false;
+			}
+			for (uint8_t slot = 0; slot < c_MaxPlayers; ++slot) {
+				if ((bundle.SlotMask & static_cast<uint16_t>(1U << slot)) == 0) {
+					continue;
+				}
+				const std::vector<uint8_t> frameBytes = bundle.Frames[slot].Serialize();
+				if (frameBytes.size() != PlayerInputFrame::c_SerializedSize || !writer.WriteBytes(frameBytes.data(), frameBytes.size())) {
+					return false;
+				}
+			}
+			if (writer.GetSize() != payloadSize) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeInputBundlePayload(std::span<const uint8_t> payload, InputBundle& outBundle) {
+			if (payload.size() < c_InputBundleHeaderBytes || payload.size() > c_MaxUdpPayloadBytes || payload.size() > c_MaxInputBundleBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			InputBundle parsed;
+			uint8_t frameCount = 0;
+			uint8_t reserved = 0;
+			if (!reader.ReadU32(parsed.Tick) || !reader.ReadU16(parsed.SlotMask) || !reader.ReadU8(frameCount) || !reader.ReadU8(reserved)) {
+				return false;
+			}
+			if (reserved != 0 || parsed.SlotMask == 0 || (parsed.SlotMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				return false;
+			}
+			if (frameCount == 0 || frameCount > c_MaxInputBundleFrames || frameCount != GetInputBundleFrameCount(parsed)) {
+				return false;
+			}
+			const size_t expectedSize = c_InputBundleHeaderBytes + static_cast<size_t>(frameCount) * PlayerInputFrame::c_SerializedSize;
+			if (payload.size() != expectedSize || reader.Remaining() != static_cast<size_t>(frameCount) * PlayerInputFrame::c_SerializedSize) {
+				return false;
+			}
+			for (uint8_t slot = 0; slot < c_MaxPlayers; ++slot) {
+				if ((parsed.SlotMask & static_cast<uint16_t>(1U << slot)) == 0) {
+					continue;
+				}
+				uint8_t frameBytes[PlayerInputFrame::c_SerializedSize] = {};
+				if (!reader.ReadBytes(frameBytes, sizeof(frameBytes)) || !parsed.Frames[slot].Deserialize(frameBytes, sizeof(frameBytes))) {
+					return false;
+				}
+			}
+			if (!reader.ExpectEnd()) {
+				return false;
+			}
+			outBundle = parsed;
+			return true;
+		}
+
+		bool ValidateInputBundleStructure(const InputBundle& bundle, InputBundleRejectReason& outReason) {
+			if (bundle.SlotMask == 0 || (bundle.SlotMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				outReason = InputBundleRejectReason::SlotMaskInvalid;
+				return false;
+			}
+			const uint8_t frameCount = GetInputBundleFrameCount(bundle);
+			if (frameCount == 0 || frameCount > c_MaxInputBundleFrames) {
+				outReason = InputBundleRejectReason::FrameCountMismatch;
+				return false;
+			}
+			outReason = InputBundleRejectReason::None;
+			return true;
+		}
+
+		bool IsTickInWindow(uint32_t tick, uint32_t minTickInclusive, uint32_t maxTickInclusive) {
+			return minTickInclusive <= maxTickInclusive && tick >= minTickInclusive && tick <= maxTickInclusive;
+		}
+
+		bool ValidateInputBundleFromPeer(const InputBundle& bundle, uint8_t peerAssignedSlot, uint16_t rosterHumanMask, uint32_t minTickInclusive, uint32_t maxTickInclusive, InputBundleRejectReason& outReason) {
+			if (peerAssignedSlot >= c_MaxPlayers) {
+				outReason = InputBundleRejectReason::SlotNotOwned;
+				return false;
+			}
+			if (!ValidateInputBundleStructure(bundle, outReason)) {
+				return false;
+			}
+			const uint16_t ownedMask = static_cast<uint16_t>(1U << peerAssignedSlot);
+			if (bundle.SlotMask != ownedMask) {
+				outReason = InputBundleRejectReason::SlotNotOwned;
+				return false;
+			}
+			if ((rosterHumanMask & ownedMask) == 0) {
+				outReason = InputBundleRejectReason::SlotNotOwned;
+				return false;
+			}
+			if (!IsTickInWindow(bundle.Tick, minTickInclusive, maxTickInclusive)) {
+				outReason = InputBundleRejectReason::TickOutOfWindow;
+				return false;
+			}
+			outReason = InputBundleRejectReason::None;
+			return true;
+		}
+
+		bool ValidateOrderedBundleFromHost(const InputBundle& bundle, uint16_t expectedHumanMask, uint32_t expectedTick, InputBundleRejectReason& outReason) {
+			if (expectedHumanMask == 0 || (expectedHumanMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				outReason = InputBundleRejectReason::SlotMaskInvalid;
+				return false;
+			}
+			if (!ValidateInputBundleStructure(bundle, outReason)) {
+				return false;
+			}
+			if (bundle.SlotMask != expectedHumanMask) {
+				outReason = (bundle.SlotMask & static_cast<uint16_t>(~expectedHumanMask)) != 0 ? InputBundleRejectReason::SlotNotOwned : InputBundleRejectReason::MissingHumanSlot;
+				return false;
+			}
+			if (bundle.Tick != expectedTick) {
+				outReason = InputBundleRejectReason::TickOutOfWindow;
+				return false;
+			}
+			outReason = InputBundleRejectReason::None;
+			return true;
+		}
+
+		const char* InputBundleRejectReasonName(InputBundleRejectReason reason) {
+			switch (reason) {
+				case InputBundleRejectReason::None:
+					return "None";
+				case InputBundleRejectReason::Malformed:
+					return "Malformed";
+				case InputBundleRejectReason::Oversize:
+					return "Oversize";
+				case InputBundleRejectReason::FrameCountMismatch:
+					return "FrameCountMismatch";
+				case InputBundleRejectReason::SlotMaskInvalid:
+					return "SlotMaskInvalid";
+				case InputBundleRejectReason::SlotNotOwned:
+					return "SlotNotOwned";
+				case InputBundleRejectReason::TickOutOfWindow:
+					return "TickOutOfWindow";
+				case InputBundleRejectReason::DuplicateSlot:
+					return "DuplicateSlot";
+				case InputBundleRejectReason::MissingHumanSlot:
+					return "MissingHumanSlot";
+				default:
+					return "Unknown";
+			}
+		}
+
+		uint16_t GetHumanSlotMask(const std::vector<RosterEntry>& roster) {
+			uint16_t mask = 0;
+			for (const RosterEntry& entry: roster) {
+				if (entry.Slot < c_MaxPlayers && entry.Active && entry.Human) {
+					mask |= static_cast<uint16_t>(1U << entry.Slot);
+				}
+			}
+			return mask;
+		}
+
+		DelayDecision EvaluateInputDelay(uint32_t rttMicroseconds, uint32_t jitterMicroseconds, bool hasRttSample) {
+			DelayDecision decision;
+			if (!hasRttSample) {
+				decision.DelayTicks = c_LanInputDelayTicks;
+				decision.Status = DelayPolicyStatus::Ok;
+				return decision;
+			}
+			if (rttMicroseconds <= c_LanMaxRttMicroseconds && jitterMicroseconds <= c_LanMaxJitterMicroseconds) {
+				decision.DelayTicks = c_LanInputDelayTicks;
+				decision.Status = DelayPolicyStatus::Ok;
+				return decision;
+			}
+			const uint64_t sum = static_cast<uint64_t>(rttMicroseconds) + static_cast<uint64_t>(jitterMicroseconds);
+			const uint64_t extra = sum / static_cast<uint64_t>(c_DelayRttJitterQuantumMicroseconds);
+			const uint64_t ticks = static_cast<uint64_t>(c_InternetMinInputDelayTicks) + extra;
+			if (ticks > static_cast<uint64_t>(c_InternetMaxInputDelayTicks)) {
+				decision.DelayTicks = 0;
+				decision.Status = DelayPolicyStatus::AboveCap;
+				return decision;
+			}
+			decision.DelayTicks = static_cast<uint8_t>(ticks < c_InternetMinInputDelayTicks ? c_InternetMinInputDelayTicks : ticks);
+			decision.Status = DelayPolicyStatus::Ok;
+			return decision;
+		}
+
+		const char* DelayPolicyStatusName(DelayPolicyStatus status) {
+			switch (status) {
+				case DelayPolicyStatus::Ok:
+					return "Ok";
+				case DelayPolicyStatus::AboveCap:
+					return "AboveCap";
+				default:
+					return "Unknown";
+			}
+		}
+
+		namespace {
+			bool ValidateRoster(const std::vector<RosterEntry>& roster, uint8_t totalSlots) {
+				if (totalSlots < 2 || totalSlots > c_MaxPlayers || roster.size() != totalSlots) {
+					return false;
+				}
+				uint16_t seen = 0;
+				for (const RosterEntry& entry: roster) {
+					if (entry.Slot >= totalSlots) {
+						return false;
+					}
+					const uint16_t bit = static_cast<uint16_t>(1U << entry.Slot);
+					if ((seen & bit) != 0) {
+						return false;
+					}
+					seen |= bit;
+					if (entry.Remote && !entry.Human) {
+						return false;
+					}
+					if (entry.Human && !entry.Active) {
+						return false;
+					}
+					if (entry.Team >= c_MaxPlayers || entry.ColorIndex >= c_MaxPlayers) {
+						return false;
+					}
+					std::string normalized;
+					if (!NormalizePlayerName(entry.PlayerName, normalized) || normalized != entry.PlayerName) {
+						return false;
+					}
+				}
+				if (GetHumanSlotMask(roster) == 0) {
+					return false;
+				}
+				return seen == static_cast<uint16_t>((totalSlots == 16) ? 0xFFFFU : ((1U << totalSlots) - 1U));
+			}
+		} // namespace
+
+		bool EncodeStartConfigPayload(const StartConfigMessage& config, std::vector<uint8_t>& outPayload) {
+			if (config.Magic != c_ProtocolMagic || config.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (config.DelayTicks < c_LanInputDelayTicks || config.DelayTicks > c_MaxInputDelayTicks) {
+				return false;
+			}
+			if (!ValidateRoster(config.Roster, config.TotalSlots)) {
+				return false;
+			}
+			if (!config.MatchSimConfig.Validate()) {
+				return false;
+			}
+			if (config.Seed != config.MatchSimConfig.SeedOffset || config.MatchStartTick != 0) {
+				return false;
+			}
+			const std::vector<uint8_t> simConfigBytes = config.MatchSimConfig.Encode();
+			if (simConfigBytes.size() != SimConfig::c_EncodedSize) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(config.Magic) || !writer.WriteU16(config.ProtocolVersion) || !writer.WriteU8(config.DelayTicks) || !writer.WriteU8(config.TotalSlots) || !writer.WriteU32(config.Seed) || !writer.WriteBytes(simConfigBytes.data(), simConfigBytes.size()) || !writer.WriteDigest(config.ModManifestDigest) || !writer.WriteU32(config.MatchStartTick) || !writer.WriteString(config.ActivityType, c_MaxActivityNameBytes) || !writer.WriteString(config.ActivityName, c_MaxActivityNameBytes) || !writer.WriteString(config.ScenarioName, c_MaxScenarioNameBytes) || !writer.WriteU8(static_cast<uint8_t>(config.Roster.size()))) {
+				return false;
+			}
+			for (const RosterEntry& entry: config.Roster) {
+				uint8_t flags = 0;
+				if (entry.Active) {
+					flags |= 0x01;
+				}
+				if (entry.Human) {
+					flags |= 0x02;
+				}
+				if (entry.Remote) {
+					flags |= 0x04;
+				}
+				if (!writer.WriteU8(entry.Slot) || !writer.WriteU8(flags) || !writer.WriteU8(entry.Team) || !writer.WriteU8(entry.ColorIndex) || !writer.WriteString(entry.PlayerName, c_MaxPlayerNameBytes)) {
+					return false;
+				}
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeStartConfigPayload(std::span<const uint8_t> payload, StartConfigMessage& outConfig) {
+			NetReader reader(payload);
+			StartConfigMessage parsed;
+			uint8_t simConfigBytes[SimConfig::c_EncodedSize] = {};
+			uint8_t rosterCount = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (!reader.ReadU8(parsed.DelayTicks) || parsed.DelayTicks < c_LanInputDelayTicks || parsed.DelayTicks > c_MaxInputDelayTicks) {
+				return false;
+			}
+			if (!reader.ReadU8(parsed.TotalSlots) || parsed.TotalSlots < 2 || parsed.TotalSlots > c_MaxPlayers) {
+				return false;
+			}
+			if (!reader.ReadU32(parsed.Seed) || !reader.ReadBytes(simConfigBytes, sizeof(simConfigBytes))) {
+				return false;
+			}
+			if (!parsed.MatchSimConfig.Decode(simConfigBytes, sizeof(simConfigBytes)) || parsed.Seed != parsed.MatchSimConfig.SeedOffset) {
+				return false;
+			}
+			if (!reader.ReadDigest(parsed.ModManifestDigest) || !reader.ReadU32(parsed.MatchStartTick) || !reader.ReadString(parsed.ActivityType, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ActivityName, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ScenarioName, c_MaxScenarioNameBytes) || !reader.ReadU8(rosterCount) || rosterCount != parsed.TotalSlots) {
+				return false;
+			}
+			if (parsed.MatchStartTick != 0) {
+				return false;
+			}
+			parsed.Roster.clear();
+			parsed.Roster.reserve(rosterCount);
+			for (uint8_t index = 0; index < rosterCount; ++index) {
+				RosterEntry entry;
+				uint8_t flags = 0;
+				if (!reader.ReadU8(entry.Slot) || !reader.ReadU8(flags) || !reader.ReadU8(entry.Team) || !reader.ReadU8(entry.ColorIndex) || !reader.ReadString(entry.PlayerName, c_MaxPlayerNameBytes)) {
+					return false;
+				}
+				if (flags > 0x07) {
+					return false;
+				}
+				entry.Active = (flags & 0x01) != 0;
+				entry.Human = (flags & 0x02) != 0;
+				entry.Remote = (flags & 0x04) != 0;
+				parsed.Roster.push_back(std::move(entry));
+			}
+			if (!reader.ExpectEnd() || !ValidateRoster(parsed.Roster, parsed.TotalSlots)) {
+				return false;
+			}
+			outConfig = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeStartReadyPayload(const StartReadyMessage& ready, std::vector<uint8_t>& outPayload) {
+			if (ready.Slot >= c_MaxPlayers || ready.UdpPort == 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU8(ready.Slot) || !writer.WriteU16(ready.UdpPort)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeStartReadyPayload(std::span<const uint8_t> payload, StartReadyMessage& outReady) {
+			NetReader reader(payload);
+			StartReadyMessage parsed;
+			if (!reader.ReadU8(parsed.Slot) || !reader.ReadU16(parsed.UdpPort) || parsed.Slot >= c_MaxPlayers || parsed.UdpPort == 0 || !reader.ExpectEnd()) {
+				return false;
+			}
+			outReady = parsed;
+			return true;
+		}
+
+		bool EncodeStartAckPayload(const StartAckMessage& ack, std::vector<uint8_t>& outPayload) {
+			if (ack.DelayTicks < c_LanInputDelayTicks || ack.DelayTicks > c_MaxInputDelayTicks || ack.ActiveHumanMask == 0 || (ack.ActiveHumanMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(ack.StartTick) || !writer.WriteU8(ack.DelayTicks) || !writer.WriteU16(ack.ActiveHumanMask)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeStartAckPayload(std::span<const uint8_t> payload, StartAckMessage& outAck) {
+			NetReader reader(payload);
+			StartAckMessage parsed;
+			if (!reader.ReadU32(parsed.StartTick) || !reader.ReadU8(parsed.DelayTicks) || !reader.ReadU16(parsed.ActiveHumanMask) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.DelayTicks < c_LanInputDelayTicks || parsed.DelayTicks > c_MaxInputDelayTicks || parsed.ActiveHumanMask == 0 || (parsed.ActiveHumanMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				return false;
+			}
+			outAck = parsed;
+			return true;
+		}
+
+		bool EncodeChecksumReportPayload(const ChecksumReportMessage& report, std::vector<uint8_t>& outPayload) {
+			if (report.Slot >= c_MaxPlayers || report.Reserved != 0 || report.Tick == 0 || (report.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(report.Tick) || !writer.WriteU8(report.Slot) || !writer.WriteU8(report.Reserved) || !writer.WriteU64(report.Hash)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeChecksumReportPayload(std::span<const uint8_t> payload, ChecksumReportMessage& outReport) {
+			NetReader reader(payload);
+			ChecksumReportMessage parsed;
+			if (!reader.ReadU32(parsed.Tick) || !reader.ReadU8(parsed.Slot) || !reader.ReadU8(parsed.Reserved) || !reader.ReadU64(parsed.Hash) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.Slot >= c_MaxPlayers || parsed.Reserved != 0 || parsed.Tick == 0 || (parsed.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			outReport = parsed;
+			return true;
+		}
+
+		bool EncodeDesyncNoticePayload(const DesyncNotice& notice, std::vector<uint8_t>& outPayload) {
+			if (notice.ReporterSlot >= c_MaxPlayers || notice.OffendingSlot >= c_MaxPlayers || notice.Tick == 0 || (notice.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(notice.Tick) || !writer.WriteU8(notice.ReporterSlot) || !writer.WriteU8(notice.OffendingSlot) || !writer.WriteU64(notice.HostHash) || !writer.WriteU64(notice.PeerHash) || !writer.WriteString(notice.Detail, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeDesyncNoticePayload(std::span<const uint8_t> payload, DesyncNotice& outNotice) {
+			NetReader reader(payload);
+			DesyncNotice parsed;
+			if (!reader.ReadU32(parsed.Tick) || !reader.ReadU8(parsed.ReporterSlot) || !reader.ReadU8(parsed.OffendingSlot) || !reader.ReadU64(parsed.HostHash) || !reader.ReadU64(parsed.PeerHash) || !reader.ReadString(parsed.Detail, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.ReporterSlot >= c_MaxPlayers || parsed.OffendingSlot >= c_MaxPlayers || parsed.Tick == 0 || (parsed.Tick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			outNotice = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeTickWaitPayload(const TickWaitMessage& wait, std::vector<uint8_t>& outPayload) {
+			if ((wait.WaitingSlotMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(wait.Tick) || !writer.WriteU16(wait.WaitingSlotMask)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeTickWaitPayload(std::span<const uint8_t> payload, TickWaitMessage& outWait) {
+			NetReader reader(payload);
+			TickWaitMessage parsed;
+			if (!reader.ReadU32(parsed.Tick) || !reader.ReadU16(parsed.WaitingSlotMask) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if ((parsed.WaitingSlotMask & static_cast<uint16_t>(~c_ValidSlotMask)) != 0) {
+				return false;
+			}
+			outWait = parsed;
+			return true;
+		}
+
+		bool IsChecksumTickInWindow(uint32_t checksumTick, uint32_t completedSimTicks) {
+			if (checksumTick == 0 || (checksumTick % c_ChecksumIntervalTicks) != 0) {
+				return false;
+			}
+			// Accept one boundary ahead (while the host completes it) and up to two boundaries behind:
+			// [max(60, completedSimTicks - 120), completedSimTicks + 60].
+			const uint64_t backWindow = completedSimTicks > 2 * c_ChecksumIntervalTicks ? static_cast<uint64_t>(completedSimTicks - 2 * c_ChecksumIntervalTicks) : 0ULL;
+			const uint64_t windowMin = std::max<uint64_t>(c_ChecksumIntervalTicks, backWindow);
+			const uint64_t windowMax = static_cast<uint64_t>(completedSimTicks) + c_ChecksumIntervalTicks;
+			return static_cast<uint64_t>(checksumTick) >= windowMin && static_cast<uint64_t>(checksumTick) <= windowMax;
+		}
+
+		bool CompareChecksumReports(uint32_t checksumTick, uint8_t peerSlot, uint64_t hostHash, uint64_t peerHash, ChecksumComparison& outComparison) {
+			outComparison.Tick = checksumTick;
+			outComparison.Slot = peerSlot;
+			outComparison.HostHash = hostHash;
+			outComparison.PeerHash = peerHash;
+			outComparison.Match = hostHash == peerHash;
+			return outComparison.Match;
+		}
+
+		DesyncAction EvaluateDesyncPause(uint32_t checksumTick, uint64_t hostHash, uint8_t hostSlot, uint8_t peerSlot, uint64_t peerHash, bool alreadyDesynced, DesyncNotice& outNotice) {
+			if (hostHash == peerHash) {
+				return DesyncAction::None;
+			}
+			if (alreadyDesynced) {
+				return DesyncAction::AlreadyPaused;
+			}
+			outNotice.Tick = checksumTick;
+			outNotice.ReporterSlot = hostSlot < c_MaxPlayers ? hostSlot : 0;
+			outNotice.OffendingSlot = peerSlot < c_MaxPlayers ? peerSlot : 0;
+			outNotice.HostHash = hostHash;
+			outNotice.PeerHash = peerHash;
+			outNotice.Detail = "checksum mismatch";
+			return DesyncAction::Pause;
 		}
 
 	} // namespace NetProtocol

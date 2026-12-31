@@ -411,6 +411,15 @@ PieSlice* PieMenu::RemovePieSlice(const PieSlice* pieSliceToRemove) {
 					m_ActiveSubPieMenu = nullptr;
 				}
 			}
+			if (m_HoveredPieSlice == removedPieSlice) {
+				m_HoveredPieSlice = nullptr;
+			}
+			if (m_ActivatedPieSlice == removedPieSlice) {
+				m_ActivatedPieSlice = nullptr;
+			}
+			if (m_AlreadyActivatedPieSlice == removedPieSlice) {
+				m_AlreadyActivatedPieSlice = nullptr;
+			}
 			RepopulateAndRealignCurrentPieSlices();
 		}
 	}

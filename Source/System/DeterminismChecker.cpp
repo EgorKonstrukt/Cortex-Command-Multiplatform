@@ -4,6 +4,7 @@
 #include "ConsoleMan.h"
 #include "LuaMan.h"
 #include "MovableMan.h"
+#include "MultiplayerMan.h"
 #include "SceneMan.h"
 #include "TimerMan.h"
 
@@ -116,12 +117,22 @@ uint64_t DeterminismChecker::ComputeSimStateHash(bool includeSceneLayers) {
 		}
 		// Player roster (frozen match config): active/human/remote flags, team and local screen.
 		// Presentation-only color is intentionally excluded from simulation state.
+		// In a direct-IP lockstep session, which peer is local (remote flag and local screen index)
+		// is per-peer presentation, not simulation state: canonicalize those two fields so host and
+		// clients compute identical trace/network checksums while active/human/team stay covered.
+		const bool canonicalNetworkRoster = g_MultiplayerMan.IsNetRequested();
 		for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 			hasher.Add(static_cast<int32_t>(activity->PlayerActive(player)));
 			hasher.Add(static_cast<int32_t>(activity->PlayerHuman(player)));
-			hasher.Add(static_cast<int32_t>(activity->IsPlayerRemote(player)));
-			hasher.Add(static_cast<int32_t>(activity->GetTeamOfPlayer(player)));
-			hasher.Add(static_cast<int32_t>(activity->ScreenOfPlayer(player)));
+			if (canonicalNetworkRoster) {
+				hasher.Add(static_cast<int32_t>(0));
+				hasher.Add(static_cast<int32_t>(activity->GetTeamOfPlayer(player)));
+				hasher.Add(static_cast<int32_t>(0));
+			} else {
+				hasher.Add(static_cast<int32_t>(activity->IsPlayerRemote(player)));
+				hasher.Add(static_cast<int32_t>(activity->GetTeamOfPlayer(player)));
+				hasher.Add(static_cast<int32_t>(activity->ScreenOfPlayer(player)));
+			}
 		}
 	}
 
@@ -154,7 +165,10 @@ void DeterminismChecker::HashSceneLayers(StateHasher& hasher) {
 
 	hashBitmap(scene->GetTerrain() ? scene->GetTerrain()->GetMaterialBitmap() : nullptr);
 
-	// Only existing (lazily allocated) per-team unseen layers are hashed; absent layers contribute nothing.
+	// Per-team unseen/fog layers are simulation-visible state: created/filled for every team from the
+	// same frozen scene/config and revealed by per-team actor look logic, so the same routine covers
+	// them in both offline and network checksums (DR-DET-3). Only existing (lazily allocated) per-team
+	// unseen layers are hashed; absent layers contribute nothing.
 	uint32_t existingUnseenLayerCount = 0;
 	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
 		if (scene->GetUnseenLayer(team) != nullptr) {

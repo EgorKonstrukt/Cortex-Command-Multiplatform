@@ -1,5 +1,8 @@
 #pragma once
 
+#include "PlayerInputFrame.h"
+#include "SimConfig.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +41,22 @@ namespace RTE {
 		inline constexpr size_t c_MaxUdpPayloadBytes = 1200;
 		inline constexpr size_t c_MaxUdpPacketBytes = c_UdpHeaderBytes + c_MaxUdpPayloadBytes;
 
+		inline constexpr size_t c_InputBundleHeaderBytes = 8; //!< [u32 tick][u16 slotMask][u8 frameCount][u8 reserved].
+		inline constexpr size_t c_MaxInputBundleFrames = c_MaxPlayers; //!< At most one 48-byte frame per player slot.
+		inline constexpr size_t c_MaxInputBundleBytes = c_InputBundleHeaderBytes + c_MaxInputBundleFrames * PlayerInputFrame::c_SerializedSize; //!< 776 bytes.
+		inline constexpr uint16_t c_ValidSlotMask = 0xFFFFU; //!< Bits 0..15 are valid player slots.
+
+		inline constexpr uint8_t c_LanInputDelayTicks = 2; //!< Fixed input delay D for LAN matches.
+		inline constexpr uint8_t c_InternetMinInputDelayTicks = 4; //!< Minimum internet input delay D.
+		inline constexpr uint8_t c_InternetMaxInputDelayTicks = 12; //!< Maximum internet input delay D; above this is rejected.
+		inline constexpr uint8_t c_MaxInputDelayTicks = 12; //!< Hard cap on fixed input delay D.
+		inline constexpr uint32_t c_LanMaxRttMicroseconds = 30000; //!< RTT at or below 30 ms may use LAN delay if jitter is also LAN-bound.
+		inline constexpr uint32_t c_LanMaxJitterMicroseconds = 10000; //!< Jitter at or below 10 ms may use LAN delay.
+		inline constexpr uint32_t c_DelayRttJitterQuantumMicroseconds = 25000; //!< Each 25 ms of RTT+jitter adds one tick above the 4-tick internet base.
+		inline constexpr uint32_t c_ChecksumIntervalTicks = 60; //!< Simulation state checksum cadence in sim ticks.
+		inline constexpr uint16_t c_MaxInputBundleLookaheadTicks = 32; //!< Maximum future tick lookahead accepted for pipelined input frames.
+		inline constexpr size_t c_MaxStallWaitMs = 5000; //!< Visible stall deadline before the host reports a stuck wait (never advances).
+
 		inline constexpr uint32_t c_DefaultRateLimitBurst = 128;
 		inline constexpr uint32_t c_DefaultRateLimitPerSecond = 240;
 		inline constexpr uint64_t c_ConnectTimeoutMs = 5000;
@@ -47,6 +66,7 @@ namespace RTE {
 		inline constexpr uint64_t c_ClosingTimeoutMs = 1000;
 		inline constexpr size_t c_MaxSendQueueBytes = 256 * 1024;
 		inline constexpr size_t c_MaxInboundQueuedMessages = 64;
+		inline constexpr size_t c_MaxInboundQueuedBytes = 65536; //!< Max total queued match-control payload bytes (64 KiB).
 
 		/// Control-lane message type IDs (u16 LE). See .context/NET-PROTOCOL.md Section 3.
 		enum class MessageType : uint16_t {
@@ -56,7 +76,14 @@ namespace RTE {
 			HandshakeReject = 0x0103,
 			Ping = 0x0201,
 			Pong = 0x0202,
-			Disconnect = 0x0203
+			Disconnect = 0x0203,
+			StartConfig = 0x0401,
+			StartReady = 0x0402,
+			StartAck = 0x0403,
+			ChecksumReport = 0x0404,
+			DesyncReport = 0x0405,
+			DesyncPause = 0x0406,
+			TickWait = 0x0407
 		};
 
 		/// UDP input-lane message type IDs (u16 LE).
@@ -142,6 +169,112 @@ namespace RTE {
 			uint16_t ProtocolVersion = c_ProtocolVersion;
 			uint16_t Type = 0;
 			uint32_t SessionToken = 0;
+		};
+
+		/// One player's input frame for one simulation tick, carried inside an InputBundle.
+		struct InputBundle {
+			uint32_t Tick = 0; //!< Simulation tick the frames apply to.
+			uint16_t SlotMask = 0; //!< Bits set for slots present in Frames.
+			std::array<PlayerInputFrame, c_MaxPlayers> Frames{}; //!< Per-slot frames (only bits set in SlotMask are meaningful).
+		};
+
+		/// Structural/ownership/tick rejection reasons for UDP input bundles.
+		enum class InputBundleRejectReason : uint8_t {
+			None = 0,
+			Malformed,
+			Oversize,
+			FrameCountMismatch,
+			SlotMaskInvalid,
+			SlotNotOwned,
+			TickOutOfWindow,
+			DuplicateSlot,
+			MissingHumanSlot
+		};
+
+		/// Fixed slot roster entry in StartConfig. Presentation color is metadata only, never simulation.
+		struct RosterEntry {
+			uint8_t Slot = 0;
+			bool Active = false;
+			bool Human = false;
+			bool Remote = false;
+			uint8_t Team = 0;
+			uint8_t ColorIndex = 0;
+			std::string PlayerName;
+		};
+
+		/// Host match start configuration (start handshake payload 0x0401).
+		struct StartConfigMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint8_t DelayTicks = c_LanInputDelayTicks;
+			uint8_t TotalSlots = 0;
+			uint32_t Seed = 0;
+			SimConfig MatchSimConfig;
+			ModManifestDigest ModManifestDigest{};
+			uint32_t MatchStartTick = 0;
+			std::string ActivityType;
+			std::string ActivityName;
+			std::string ScenarioName;
+			std::vector<RosterEntry> Roster;
+		};
+
+		struct StartReadyMessage {
+			uint8_t Slot = 0;
+			uint16_t UdpPort = 0; //!< Client's local UDP input port (non-zero) for host bundle delivery.
+		};
+
+		struct StartAckMessage {
+			uint32_t StartTick = 0;
+			uint8_t DelayTicks = c_LanInputDelayTicks;
+			uint16_t ActiveHumanMask = 0;
+		};
+
+		struct ChecksumReportMessage {
+			uint32_t Tick = 0; //!< Completed tick count (multiple of c_ChecksumIntervalTicks).
+			uint8_t Slot = 0;
+			uint8_t Reserved = 0;
+			uint64_t Hash = 0; //!< DeterminismChecker::ComputeSimStateHash() value.
+		};
+
+		/// Shared payload for DesyncReport (peer -> host) and DesyncPause (host -> all).
+		struct DesyncNotice {
+			uint32_t Tick = 0; //!< Checksum tick boundary (completed tick count).
+			uint8_t ReporterSlot = 0;
+			uint8_t OffendingSlot = 0;
+			uint64_t HostHash = 0;
+			uint64_t PeerHash = 0;
+			std::string Detail;
+		};
+
+		struct TickWaitMessage {
+			uint32_t Tick = 0;
+			uint16_t WaitingSlotMask = 0;
+		};
+
+		/// Fixed input-delay policy decision. Integer arithmetic only; no floats.
+		enum class DelayPolicyStatus : uint8_t {
+			Ok = 0,
+			AboveCap = 1
+		};
+
+		struct DelayDecision {
+			uint8_t DelayTicks = 0;
+			DelayPolicyStatus Status = DelayPolicyStatus::Ok;
+		};
+
+		/// Result of comparing a peer checksum report with the host hash.
+		struct ChecksumComparison {
+			bool Match = false;
+			uint32_t Tick = 0;
+			uint8_t Slot = 0;
+			uint64_t HostHash = 0;
+			uint64_t PeerHash = 0;
+		};
+
+		enum class DesyncAction : uint8_t {
+			None = 0,
+			Pause = 1,
+			AlreadyPaused = 2
 		};
 
 		/// Host admission policy used to validate a HandshakeRequest.
@@ -272,6 +405,45 @@ namespace RTE {
 		bool EncodeUdpPacket(uint16_t type, uint32_t sessionToken, const uint8_t* payload, size_t payloadSize, std::vector<uint8_t>& outPacket);
 		bool DecodeUdpPacket(std::span<const uint8_t> packet, UdpHeader& outHeader, const uint8_t*& outPayload, size_t& outPayloadSize);
 		bool IsKnownUdpMessageType(uint16_t type);
+
+		/// UDP input bundle encode/decode. Layout: [u32 tick][u16 slotMask][u8 frameCount][u8 reserved][48*N frames].
+		bool EncodeInputBundlePayload(const InputBundle& bundle, std::vector<uint8_t>& outPayload);
+		bool DecodeInputBundlePayload(std::span<const uint8_t> payload, InputBundle& outBundle);
+
+		/// Pure bundle validation helpers (no transport dependencies).
+		uint8_t GetInputBundleFrameCount(const InputBundle& bundle);
+		bool ValidateInputBundleStructure(const InputBundle& bundle, InputBundleRejectReason& outReason);
+		bool ValidateInputBundleFromPeer(const InputBundle& bundle, uint8_t peerAssignedSlot, uint16_t rosterHumanMask, uint32_t minTickInclusive, uint32_t maxTickInclusive, InputBundleRejectReason& outReason);
+		bool ValidateOrderedBundleFromHost(const InputBundle& bundle, uint16_t expectedHumanMask, uint32_t expectedTick, InputBundleRejectReason& outReason);
+		bool IsTickInWindow(uint32_t tick, uint32_t minTickInclusive, uint32_t maxTickInclusive);
+		const char* InputBundleRejectReasonName(InputBundleRejectReason reason);
+		uint16_t GetHumanSlotMask(const std::vector<RosterEntry>& roster);
+
+		/// Input-delay policy: integer RTT/jitter -> fixed D ticks or typed above-cap rejection.
+		DelayDecision EvaluateInputDelay(uint32_t rttMicroseconds, uint32_t jitterMicroseconds, bool hasRttSample);
+		const char* DelayPolicyStatusName(DelayPolicyStatus status);
+
+		/// Match control payload encode/decode (0x0401-0x0407), all bounds-checked and exact-consumption.
+		bool EncodeStartConfigPayload(const StartConfigMessage& config, std::vector<uint8_t>& outPayload);
+		bool DecodeStartConfigPayload(std::span<const uint8_t> payload, StartConfigMessage& outConfig);
+		bool EncodeStartReadyPayload(const StartReadyMessage& ready, std::vector<uint8_t>& outPayload);
+		bool DecodeStartReadyPayload(std::span<const uint8_t> payload, StartReadyMessage& outReady);
+		bool EncodeStartAckPayload(const StartAckMessage& ack, std::vector<uint8_t>& outPayload);
+		bool DecodeStartAckPayload(std::span<const uint8_t> payload, StartAckMessage& outAck);
+		bool EncodeChecksumReportPayload(const ChecksumReportMessage& report, std::vector<uint8_t>& outPayload);
+		bool DecodeChecksumReportPayload(std::span<const uint8_t> payload, ChecksumReportMessage& outReport);
+		bool EncodeDesyncNoticePayload(const DesyncNotice& notice, std::vector<uint8_t>& outPayload);
+		bool DecodeDesyncNoticePayload(std::span<const uint8_t> payload, DesyncNotice& outNotice);
+		bool EncodeTickWaitPayload(const TickWaitMessage& wait, std::vector<uint8_t>& outPayload);
+		bool DecodeTickWaitPayload(std::span<const uint8_t> payload, TickWaitMessage& outWait);
+
+		/// Pure checksum comparison / desync pause-order helpers.
+		bool IsChecksumTickInWindow(uint32_t checksumTick, uint32_t completedSimTicks);
+		bool CompareChecksumReports(uint32_t checksumTick, uint8_t peerSlot, uint64_t hostHash, uint64_t peerHash, ChecksumComparison& outComparison);
+		DesyncAction EvaluateDesyncPause(uint32_t checksumTick, uint64_t hostHash, uint8_t hostSlot, uint8_t peerSlot, uint64_t peerHash, bool alreadyDesynced, DesyncNotice& outNotice);
+
+		/// Returns whether the message type is a Phase 5 match-control message queued by NetConnection.
+		bool IsMatchControlMessageType(uint16_t type);
 
 	} // namespace NetProtocol
 

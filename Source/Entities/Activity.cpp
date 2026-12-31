@@ -104,6 +104,7 @@ int Activity::Create(const Activity& reference) {
 	m_Paused = reference.m_Paused;
 	m_AllowsUserSaving = reference.m_AllowsUserSaving;
 	m_Description = reference.m_Description;
+	m_SceneName = reference.m_SceneName;
 	m_ShowInMenus = reference.m_ShowInMenus;
 	m_HumansCanSpectate = reference.m_HumansCanSpectate;
 	m_MaxPlayerSupport = reference.m_MaxPlayerSupport;

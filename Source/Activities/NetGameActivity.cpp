@@ -1,6 +1,11 @@
 #include "NetGameActivity.h"
 
+#include "ActivityMan.h"
 #include "Constants.h"
+#include "FrameMan.h"
+#include "MultiplayerMan.h"
+
+#include <array>
 
 using namespace RTE;
 
@@ -16,6 +21,9 @@ NetGameActivity::~NetGameActivity() {
 
 void NetGameActivity::Clear() {
 	m_NetworkCompatible = true;
+	m_LastOverlayMessage.clear();
+	m_NetworkOverlayShown = false;
+	m_NetworkFaultHandled = false;
 }
 
 int NetGameActivity::Create() {
@@ -53,6 +61,41 @@ void NetGameActivity::Destroy(bool notInherited) {
 }
 
 void NetGameActivity::SetupPlayers() {
+	if (g_MultiplayerMan.HasRoster()) {
+		std::array<NetRosterEntry, Players::MaxPlayerCount> roster{};
+		uint8_t totalSlots = 0;
+		uint8_t localSlot = 0;
+		if (g_MultiplayerMan.GetRoster(roster, totalSlots, localSlot)) {
+			for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
+				m_IsActive[player] = false;
+				m_IsHuman[player] = false;
+				m_IsRemote[player] = false;
+				m_Team[player] = Teams::NoTeam;
+			}
+			for (uint8_t slot = 0; slot < Players::MaxPlayerCount; ++slot) {
+				const NetRosterEntry& entry = roster[slot];
+				if (!entry.Active) {
+					continue;
+				}
+				m_IsActive[slot] = true;
+				m_IsHuman[slot] = entry.Human;
+				m_IsRemote[slot] = entry.Human && slot != localSlot;
+				m_Team[slot] = (entry.Team < Teams::MaxTeamCount) ? static_cast<int>(entry.Team) : static_cast<int>(slot);
+			}
+			// The local human slot is always active and owns the single local screen (screen 0).
+			if (localSlot < Players::MaxPlayerCount) {
+				m_IsActive[localSlot] = true;
+				m_IsHuman[localSlot] = true;
+				m_IsRemote[localSlot] = false;
+				if (m_Team[localSlot] < Teams::TeamOne || m_Team[localSlot] >= Teams::MaxTeamCount) {
+					m_Team[localSlot] = static_cast<int>(localSlot);
+				}
+			}
+			GameActivity::SetupPlayers();
+			return;
+		}
+	}
+
 	// Host/local slot 0 always owns screen 0.
 	m_IsActive[Players::PlayerOne] = true;
 	m_IsHuman[Players::PlayerOne] = true;
@@ -74,4 +117,48 @@ void NetGameActivity::SetupPlayers() {
 	}
 
 	GameActivity::SetupPlayers();
+}
+
+void NetGameActivity::RefreshNetworkOverlay() {
+	if (!g_MultiplayerMan.IsNetRequested()) {
+		return;
+	}
+	const std::string message = g_MultiplayerMan.GetOverlayMessage();
+	if (!message.empty()) {
+		if (message != m_LastOverlayMessage || !m_NetworkOverlayShown) {
+			g_FrameMan.ClearScreenText(0);
+			g_FrameMan.SetScreenText(message, 0, 0, -1, true);
+			m_LastOverlayMessage = message;
+			m_NetworkOverlayShown = true;
+		}
+	} else if (m_NetworkOverlayShown) {
+		g_FrameMan.ClearScreenText(0);
+		m_LastOverlayMessage.clear();
+		m_NetworkOverlayShown = false;
+	}
+}
+
+void NetGameActivity::EndForNetworkFault() {
+	if (!m_NetworkFaultHandled) {
+		m_NetworkFaultHandled = true;
+		m_ActivityState = ActivityState::Over;
+		if (g_ActivityMan.IsInActivity() && g_ActivityMan.GetActivity() == this) {
+			// End() is GameActivity::End (not Update), so this cannot recurse back into the fault path.
+			g_ActivityMan.EndActivity();
+			g_ActivityMan.SetInActivity(false);
+		}
+	}
+	RefreshNetworkOverlay();
+}
+
+void NetGameActivity::Update() {
+	if (g_MultiplayerMan.IsNetRequested()) {
+		const MultiplayerMan::Status status = g_MultiplayerMan.GetStatus();
+		if (status.HostLost || status.DesyncPaused || status.FatalError) {
+			EndForNetworkFault();
+			return;
+		}
+	}
+	GameActivity::Update();
+	RefreshNetworkOverlay();
 }

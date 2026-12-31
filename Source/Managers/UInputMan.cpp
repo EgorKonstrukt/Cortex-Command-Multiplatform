@@ -44,6 +44,10 @@ void UInputMan::Clear() {
 	m_NumJoysticks = 0;
 	m_OverrideInput = false;
 	m_InputFrameSource = InputFrameSource::Hardware;
+	m_ForceHardwareCapture = false;
+	m_LockstepHardwareCapture = false;
+	m_LockstepInputActive = false;
+	m_LockstepNextTick = 0;
 	for (int player = Players::PlayerOne; player < Players::MaxPlayerCount; ++player) {
 		m_InjectedInputFrames[player].Reset();
 		m_CapturedLocalInputFrames[player].Reset();
@@ -80,26 +84,44 @@ void UInputMan::Clear() {
 	}
 }
 
-void UInputMan::ClearHardwareInputState() {
+void UInputMan::ClearHardwareInputState(bool closeGamepads) {
 	m_KeyboardStates.clear();
 	m_KeyboardStates[0] = {};
 	m_MouseStates.clear();
 	m_MouseStates[0] = {};
 	m_TextInput.clear();
-	m_NumJoysticks = 0;
 	m_TrapMousePos = false;
 	m_DisableMouseMoving = false;
 	m_PrepareToEnableMouseMoving = false;
-	for (Gamepad& gamepad: s_PrevJoystickStates) {
-		if (gamepad.m_JoystickID != -1) {
-			if (SDL_Gamepad* sdlGamepad = SDL_GetGamepadFromID(gamepad.m_JoystickID)) {
-				SDL_CloseGamepad(sdlGamepad);
+	if (closeGamepads) {
+		m_NumJoysticks = 0;
+		for (Gamepad& gamepad: s_PrevJoystickStates) {
+			if (gamepad.m_JoystickID != -1) {
+				if (SDL_Gamepad* sdlGamepad = SDL_GetGamepadFromID(gamepad.m_JoystickID)) {
+					SDL_CloseGamepad(sdlGamepad);
+				}
+				gamepad = Gamepad();
 			}
+		}
+		for (Gamepad& gamepad: s_ChangedJoystickStates) {
 			gamepad = Gamepad();
 		}
-	}
-	for (Gamepad& gamepad: s_ChangedJoystickStates) {
-		gamepad = Gamepad();
+	} else {
+		// Keep the connected SDL gamepads open for lockstep local capture; only reset transient device state.
+		for (Gamepad& gamepad: s_PrevJoystickStates) {
+			if (gamepad.m_JoystickID != -1) {
+				std::fill(gamepad.m_Buttons.begin(), gamepad.m_Buttons.end(), false);
+				std::fill(gamepad.m_Axis.begin(), gamepad.m_Axis.end(), 0);
+				std::fill(gamepad.m_DigitalAxis.begin(), gamepad.m_DigitalAxis.end(), 0);
+			}
+		}
+		for (Gamepad& gamepad: s_ChangedJoystickStates) {
+			if (gamepad.m_JoystickID != -1) {
+				std::fill(gamepad.m_Buttons.begin(), gamepad.m_Buttons.end(), false);
+				std::fill(gamepad.m_Axis.begin(), gamepad.m_Axis.end(), 0);
+				std::fill(gamepad.m_DigitalAxis.begin(), gamepad.m_DigitalAxis.end(), 0);
+			}
+		}
 	}
 	m_LastDeviceWhichControlledGUICursor = InputDevice::DEVICE_KEYB_ONLY;
 }
@@ -183,7 +205,7 @@ int UInputMan::Initialize() {
 
 #ifdef __ANDROID__
 void UInputMan::HandleTouchEvent(const SDL_Event& inputEvent) {
-	if (IsInputFrameSourceInjected()) {
+	if (IsInputFrameSourceInjected() && !m_LockstepHardwareCapture) {
 		return;
 	}
 	if (m_TouchControls) {
@@ -230,7 +252,8 @@ void UInputMan::SetInputFrameSource(InputFrameSource source) {
 	m_InputFrameSource = source;
 	if (source == InputFrameSource::InjectedFrames) {
 		ClearInjectedInputFrames();
-		ClearHardwareInputState();
+		// In lockstep hardware-capture mode keep SDL gamepads open so CaptureLocalInputFrameForSlot can read them.
+		ClearHardwareInputState(!m_LockstepHardwareCapture);
 	}
 }
 
@@ -309,8 +332,8 @@ void UInputMan::UpdateInjectedMouseCache(int whichPlayer) {
 	}
 }
 
-void UInputMan::CaptureLocalInputFrames() {
-	if (IsInputFrameSourceInjected()) {
+void UInputMan::CaptureLocalInputFrameInternal(int player) {
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
 		return;
 	}
 	const SDL_Keymod modState = SDL_GetModState();
@@ -334,47 +357,108 @@ void UInputMan::CaptureLocalInputFrames() {
 		modifiers |= PlayerInputFrame::ModifierRShift;
 	}
 
+	PlayerInputFrame frame;
+	for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
+		frame.SetElementHeld(element, GetInputElementState(player, element, InputState::Held));
+		frame.SetElementPressed(element, GetInputElementState(player, element, InputState::Pressed));
+		frame.SetElementReleased(element, GetInputElementState(player, element, InputState::Released));
+	}
+	const Vector move = AnalogMoveValues(player);
+	frame.SetAnalogMove(move.m_X, move.m_Y);
+	const Vector aim = AnalogAimValues(player);
+	frame.SetAnalogAim(aim.m_X, aim.m_Y);
+	frame.SetAnalogCursor(aim.m_X, aim.m_Y);
+	const Vector mouseDelta = GetMouseMovement(player);
+	frame.SetMouseDelta(mouseDelta.m_X, mouseDelta.m_Y);
+	const Vector mousePosition = GetAbsoluteMousePosition(player);
+	frame.SetAbsoluteMousePosition(mousePosition.m_X, mousePosition.m_Y);
+	frame.SetMouseWheel(MouseWheelMovedPreciseByPlayer(player));
+
+	uint8_t buttonsHeld = 0;
+	uint8_t buttonsPressed = 0;
+	uint8_t buttonsReleased = 0;
+	const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseState = GetMouseState(player);
+	const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseChange = GetMouseChange(player);
+	for (int button = MouseButtons::MOUSE_LEFT; button < MouseButtons::MAX_MOUSE_BUTTONS; ++button) {
+		const uint8_t bit = static_cast<uint8_t>(1u << button);
+		if (mouseState[button]) {
+			buttonsHeld |= bit;
+			if (mouseChange[button]) {
+				buttonsPressed |= bit;
+			}
+		} else if (mouseChange[button]) {
+			buttonsReleased |= bit;
+		}
+	}
+	frame.SetMouseButtonMasks(buttonsHeld, buttonsPressed, buttonsReleased);
+	frame.SetModifiers(modifiers);
+	frame.SetDeviceClass(static_cast<uint8_t>(m_ControlScheme[player].GetDevice()));
+	frame.SetDigitalAimSpeed(m_ControlScheme[player].GetDigitalAimSpeed());
+	m_CapturedLocalInputFrames[player] = frame;
+}
+
+void UInputMan::CaptureLocalInputFrames() {
+	if (IsInputFrameSourceInjected()) {
+		return;
+	}
 	// Capture local hardware only for the 4 local slots; remote slots 4..15 are driven by network frames.
 	for (int player = Players::PlayerOne; player < c_MaxLocalPlayerCount; ++player) {
-		PlayerInputFrame frame;
-		for (int element = 0; element < InputElements::INPUT_COUNT; ++element) {
-			frame.SetElementHeld(element, GetInputElementState(player, element, InputState::Held));
-			frame.SetElementPressed(element, GetInputElementState(player, element, InputState::Pressed));
-			frame.SetElementReleased(element, GetInputElementState(player, element, InputState::Released));
-		}
-		const Vector move = AnalogMoveValues(player);
-		frame.SetAnalogMove(move.m_X, move.m_Y);
-		const Vector aim = AnalogAimValues(player);
-		frame.SetAnalogAim(aim.m_X, aim.m_Y);
-		frame.SetAnalogCursor(aim.m_X, aim.m_Y);
-		const Vector mouseDelta = GetMouseMovement(player);
-		frame.SetMouseDelta(mouseDelta.m_X, mouseDelta.m_Y);
-		const Vector mousePosition = GetAbsoluteMousePosition(player);
-		frame.SetAbsoluteMousePosition(mousePosition.m_X, mousePosition.m_Y);
-		frame.SetMouseWheel(MouseWheelMovedPreciseByPlayer(player));
-
-		uint8_t buttonsHeld = 0;
-		uint8_t buttonsPressed = 0;
-		uint8_t buttonsReleased = 0;
-		const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseState = GetMouseState(player);
-		const std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>& mouseChange = GetMouseChange(player);
-		for (int button = MouseButtons::MOUSE_LEFT; button < MouseButtons::MAX_MOUSE_BUTTONS; ++button) {
-			const uint8_t bit = static_cast<uint8_t>(1u << button);
-			if (mouseState[button]) {
-				buttonsHeld |= bit;
-				if (mouseChange[button]) {
-					buttonsPressed |= bit;
-				}
-			} else if (mouseChange[button]) {
-				buttonsReleased |= bit;
-			}
-		}
-		frame.SetMouseButtonMasks(buttonsHeld, buttonsPressed, buttonsReleased);
-		frame.SetModifiers(modifiers);
-		frame.SetDeviceClass(static_cast<uint8_t>(m_ControlScheme[player].GetDevice()));
-		frame.SetDigitalAimSpeed(m_ControlScheme[player].GetDigitalAimSpeed());
-		m_CapturedLocalInputFrames[player] = frame;
+		CaptureLocalInputFrameInternal(player);
 	}
+}
+
+void UInputMan::CaptureLocalInputFrameForSlot(int player, PlayerInputFrame& outFrame) {
+	outFrame.Reset();
+	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
+		return;
+	}
+	const bool previousForce = m_ForceHardwareCapture;
+	const PlayerInputFrame previousCaptured = m_CapturedLocalInputFrames[Players::PlayerOne];
+	m_ForceHardwareCapture = true;
+	// Local hardware uses the stable PlayerOne control scheme regardless of the assigned logical slot.
+	CaptureLocalInputFrameInternal(Players::PlayerOne);
+	outFrame = m_CapturedLocalInputFrames[Players::PlayerOne];
+	m_CapturedLocalInputFrames[Players::PlayerOne] = previousCaptured;
+	m_ForceHardwareCapture = previousForce;
+}
+
+bool UInputMan::ApplyLockstepOrderedBundle(uint32_t tick, const std::array<PlayerInputFrame, Players::MaxPlayerCount>& frames, uint16_t slotMask) {
+	if (!m_LockstepInputActive || slotMask == 0 || (slotMask & static_cast<uint16_t>(~(static_cast<uint16_t>((1U << Players::MaxPlayerCount) - 1U)))) != 0) {
+		return false;
+	}
+	if (tick != m_LockstepNextTick) {
+		return false;
+	}
+	std::array<PlayerInputFrame, Players::MaxPlayerCount> applied{};
+	for (int slot = Players::PlayerOne; slot < Players::MaxPlayerCount; ++slot) {
+		if ((slotMask & static_cast<uint16_t>(1U << slot)) != 0) {
+			applied[slot] = frames[slot];
+		} else {
+			applied[slot].Reset();
+		}
+	}
+	if (!IsInputFrameSourceInjected()) {
+		SetInputFrameSource(InputFrameSource::InjectedFrames);
+	}
+	m_InjectedInputFrames = applied;
+	for (int slot = Players::PlayerOne; slot < Players::MaxPlayerCount; ++slot) {
+		UpdateInjectedMouseCache(slot);
+	}
+	++m_LockstepNextTick;
+	return true;
+}
+
+void UInputMan::ResetLockstepInputState(uint32_t startTick) {
+	m_LockstepInputActive = true;
+	m_LockstepNextTick = startTick;
+}
+
+void UInputMan::LeaveLockstepInputMode(InputFrameSource restoreSource) {
+	m_LockstepInputActive = false;
+	m_LockstepNextTick = 0;
+	m_LockstepHardwareCapture = false;
+	ClearInjectedInputFrames();
+	SetInputFrameSource(restoreSource);
 }
 
 int UInputMan::GetPlayerInputDevice(int whichPlayer) const {
@@ -1465,7 +1549,9 @@ bool UInputMan::GetJoystickDirectionState(int whichJoy, int whichAxis, int which
 
 void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 	if (IsInputFrameSourceInjected()) {
-		return;
+		if (!m_LockstepHardwareCapture) {
+			return;
+		}
 	}
 	switch (inputEvent.type) {
 		case SDL_EVENT_KEY_UP:
@@ -1648,7 +1734,7 @@ void UInputMan::HandleInputEvent(const SDL_Event& inputEvent) {
 
 int UInputMan::Update() {
 	PROFILE_SCOPE("UInputMan Update");
-	if (IsInputFrameSourceInjected()) {
+	if (IsInputFrameSourceInjected() && !m_LockstepHardwareCapture) {
 		return 0;
 	}
 #ifdef __ANDROID__

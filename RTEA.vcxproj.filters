@@ -184,6 +184,9 @@
     <ClInclude Include="Source\Managers\MetaMan.h">
       <Filter>Managers</Filter>
     </ClInclude>
+    <ClInclude Include="Source\Managers\MultiplayerMan.h">
+      <Filter>Managers</Filter>
+    </ClInclude>
     <ClInclude Include="Source\Managers\MovableMan.h">
       <Filter>Managers</Filter>
     </ClInclude>
@@ -833,6 +836,9 @@
       <Filter>Managers</Filter>
     </ClCompile>
     <ClCompile Include="Source\Managers\MetaMan.cpp">
+      <Filter>Managers</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\Managers\MultiplayerMan.cpp">
       <Filter>Managers</Filter>
     </ClCompile>
     <ClCompile Include="Source\Managers\MovableMan.cpp">

@@ -1,8 +1,18 @@
 # Cortex Command MP Network Protocol (v1)
 
-> Status: **DRAFT — implemented by Phase 4 (card 4)**. Normative wire specification for the new
-> versioned transport/handshake foundation. Keep this document in sync with `Source/System/NetProtocol.*`,
-> `NetSocket.*`, and `NetConnection.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
+> Status: **DRAFT — implemented by Phase 4 (card 4) and Phase 5 lockstep slice (card 5)**. Normative
+> wire specification for the versioned transport/handshake foundation and the minimal lockstep match-control
+> protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
+> and `Source/Managers/MultiplayerMan.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
+>
+> **Crossplay note (Phase 5):** `.context/DETERMINISM-GATE.md` is currently **NOT PASSED** (Linux x64 and
+> Android arm64-v8a on-device runs pending). Phase 5 therefore enables **same-platform lockstep only**;
+> desktop<->Android crossplay remains explicitly **deferred** and the determinism gate is never weakened.
+>
+> **Implementer note:** matching logic lives in `Source/Managers/MultiplayerMan.*` behind a transport-free
+> public header (Activities/Menus never include `NetConnection`/`NetProtocol`); UDP bundle transport uses
+> `NetSocket` directly because the host multiplexes all clients over one shared UDP port, and
+> `NetConnection` queues known Phase 5 match-control frames for `MultiplayerMan`.
 
 ## 1. Scope and transport lanes
 
@@ -62,7 +72,7 @@ are never reused.
 | `0x0100-0x01FF` | Handshake and admission | Implemented (`0x0101-0x0103`) |
 | `0x0200-0x02FF` | Control / heartbeat | Implemented (`0x0201-0x0203`) |
 | `0x0300-0x03FF` | Lobby / session | Reserved for Phase 6 (rejected in Phase 4) |
-| `0x0400-0x04FF` | Match control | Reserved for Phase 5 (rejected in Phase 4) |
+| `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`); `0x0400` remains rejected |
 | `0x0500-0x05FF` | Mod sync | Reserved for Phase 8 (rejected in Phase 4) |
 | `0x0600-0x06FF` | Diagnostics | Reserved (rejected in Phase 4) |
 | `0x0700-0x07FF` | Chat | Reserved for Phase 6 (rejected in Phase 4) |
@@ -78,6 +88,19 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x0201` | `Ping` | `[u32 sequence][u64 sentTimestampUs]` (12 bytes) |
 | `0x0202` | `Pong` | `[u32 sequence][u64 echoedTimestampUs]` (12 bytes) |
 | `0x0203` | `Disconnect` | `[u8 reason][str16 detail]` |
+| `0x0401` | `StartConfig` | Host start configuration (Section 8.1) |
+| `0x0402` | `StartReady` | Client ready/config acknowledgement + UDP port (Section 8.2) |
+| `0x0403` | `StartAck` | Host start barrier release (Section 8.3) |
+| `0x0404` | `ChecksumReport` | Client -> host 60-tick state hash report (Section 8.4) |
+| `0x0405` | `DesyncReport` | Peer -> host mismatch report (Section 8.5) |
+| `0x0406` | `DesyncPause` | Host -> all durable pause notice (Section 8.5) |
+| `0x0407` | `TickWait` | Host -> all visible stall/waiting slot notice (Section 8.6) |
+
+Phase 5 match-control frames (`0x0401-0x0407`) are only accepted after the connection is `Established`;
+an early match-control frame is a `ProtocolError`. `NetConnection` validates framing/message IDs and queues
+these payloads bounded (`c_MaxInboundQueuedMessages = 64` messages and `c_MaxInboundQueuedBytes = 65536`
+total payload bytes; exceeding either bound fails closed with `ProtocolError`) for `MultiplayerMan` to
+decode/validate with exact-consumption payload decoders. UDP input bundles remain in the UDP lane (Section 8.7).
 
 ## 4. Encodings, strings, limits
 
@@ -102,6 +125,7 @@ Implemented control message types (`NetProtocol::MessageType`):
 | Max TCP reassembly buffer | 69638 bytes |
 | Rate limit (per connection, inbound frames) | burst 128 tokens, refill 240 frames/second |
 | Max pending outbound send queue | 262144 bytes (256 KiB) |
+| Max queued inbound match-control messages / bytes | 64 messages / 65536 payload bytes |
 | UDP input payload max | 1200 bytes (total UDP packet <= 1212 bytes) |
 | Max players | 16 logical slots |
 
@@ -276,17 +300,289 @@ offset  size  field
   than the receive buffer are truncated to the buffer capacity (`NetSocket::ReceiveFrom` reports
   `Ok` with `outBytesReceived == capacity` on POSIX and maps Windows `WSAEMSGSIZE` to the same
   result) and therefore fail the packet-bounds check as `RejectedMalformed`.
-- Intended v1 endpoint model (no NAT traversal): LAN peers use the fixed shared UDP port **47600**.
-  The host binds the client's UDP endpoint to the client's TCP source IPv4 address at port 47600 and
-  advertises its own UDP port in `HandshakeResponse` so the client can address the host. Clients behind
-  NAT are not guaranteed to work in v1; only manual port forwarding that exposes/aligns port 47600 may
-  work, and no NAT punch-through, relay, or address rebinding is implemented. Phase 7/9 may add an
-  opt-in TOFU binding learned from the first token-valid packet with a documented spoofing caveat
-  (the session token is not a secret and does not authenticate the source).
+- Endpoint model (no NAT traversal): the host binds one shared UDP input socket on its configured port
+  (default/`-net-port` **47600**, advertised to clients in `HandshakeResponse.udpPort`) and multiplexes peers
+  by `sessionToken` plus the peer IPv4 address from the TCP connection. Each client binds an **ephemeral**
+  local UDP port and announces it in `StartReady` (`u16 udpPort`); the host binds that peer's UDP endpoint to
+  the client's TCP source IPv4 address at the announced port, and the client addresses the host's advertised
+  UDP port. Thus the fixed 47600 port is the default **host** port, not a required client source port, and
+  loopback CI can run multiple clients in parallel without UDP port collisions. Source address/port, token,
+  and the peer's `Established` state are validated on every datagram; mismatches and datagrams from
+  stale/closed peers are rejected. Clients behind NAT are not guaranteed to work in v1; only manual port
+  forwarding that exposes/aligns the host port may work, and no NAT punch-through, relay, or address
+  rebinding is implemented. Phase 7/9 may add an opt-in TOFU binding learned from the first token-valid
+  packet with a documented spoofing caveat (the session token is not a secret and does not authenticate the
+  source).
 - Tokens are per-session non-zero 32-bit values generated by the host; they are not secrets/crypto.
-- UDP is unreliable/unordered; a missing input bundle stalls lockstep per DR-NET-9 (Phase 5).
+- UDP is unreliable/unordered; a missing input bundle stalls lockstep per DR-NET-9 (Section 8.7-8.10).
 
-## 9. LAN discovery outline (Phase 6, not implemented in Phase 4)
+## 8.1 Phase 5 lockstep match-control payloads
+
+All Phase 5 payloads use the Section 2 frame header on TCP and the Section 8 UDP packet header for bundles.
+All fields are fixed-width little-endian; decoders reject truncation, trailing bytes, and out-of-range values.
+No floats are used anywhere in the lockstep path.
+
+### 8.1 `StartConfig` (`0x0401`, host -> clients)
+
+```
+offset  size  field
+0       4     magic              u32 (0x504E4343)
+4       2     protocolVersion    u16 (1)
+6       1     delayTicks         u8  (2..12; fixed D policy Section 8.8)
+7       1     totalSlots         u8  (2..16)
+8       4     seed               u32 (must equal SimConfig.SeedOffset)
+12      22    simConfig          bytes[22] (SimConfig::Encode fixed layout)
+34      32    modManifestDigest  bytes[32] (zeros placeholder until Phase 8)
+66      4     matchStartTick     u32 (0 in Phase 5)
+70      ...   activityType       str16 (<=96)
+...     ...   activityName       str16 (<=96)
+...     ...   scenarioName       str16 (<=96)
+...     1     rosterCount        u8  (== totalSlots, 2..16)
+...     ...   roster entries     repeated rosterCount times:
+                u8 slot (0..totalSlots-1, unique, all slots present)
+                u8 flags (bit0 active, bit1 human, bit2 remote; flags > 0x07 rejected)
+                u8 team (0..15)
+                u8 colorIndex (0..15)  // presentation metadata only; never simulation/hash
+                str16 playerName (<=24 UTF-8 bytes, normalized/sanitized)
+```
+
+Validation: magic/version exact; `delayTicks` 2..12; `totalSlots` 2..16; `SimConfig` exact 22-byte decode and
+valid ranges with 60 Hz tick rate; roster count equals totalSlots, every slot `0..totalSlots-1` appears once,
+`remote` implies `human`, `human` implies `active`, names normalized to <=24 UTF-8 bytes; `seed` equals
+`SimConfig.SeedOffset`; `matchStartTick` must be 0 in Phase 5; human roster mask is non-zero (an all-AI
+roster is rejected). Host includes all slots (human slots plus AI slots).
+
+### 8.2 `StartReady` (`0x0402`, client -> host)
+
+```
+offset  size  field
+0       1     slot       u8  (must equal the connection's assigned handshake slot)
+1       2     udpPort    u16 (non-zero client local UDP input port)
+```
+
+Total 3 bytes. Host requires `StartReady` only after sending `StartConfig`, validates slot ownership, and
+binds the peer UDP endpoint to the TCP peer IPv4 address at this UDP port.
+
+### 8.3 `StartAck` (`0x0403`, host -> clients)
+
+```
+offset  size  field
+0       4     startTick       u32 (0 in Phase 5)
+4       1     delayTicks      u8  (2..12; must equal StartConfig.delayTicks)
+5       2     activeHumanMask u16 (non-zero; must equal the human roster mask)
+```
+
+Total 7 bytes. Host sends `StartAck` only after every expected client sent `StartReady`, then prefills ticks
+`0..D-1` and begins broadcasting ordered bundles. Clients validate `StartAck` against `StartConfig` before
+starting the match.
+
+### 8.4 `ChecksumReport` (`0x0404`, client -> host)
+
+```
+offset  size  field
+0       4     tick      u32 (completed tick count, >0 and multiple of 60)
+4       1     slot      u8  (0..15; must equal the sender's assigned slot)
+5       1     reserved  u8  (0; non-zero rejected in Phase 5)
+6       8     hash      u64 (DeterminismChecker::ComputeSimStateHash(true) value)
+```
+
+Total 14 bytes. Clients compute and send a report after completing every 60th simulation tick (tick boundaries
+60, 120, 180, ...). The host computes the same `ComputeSimStateHash(true)` at the same boundary, compares via
+`CompareChecksumReports(checksumTick, peerSlot, hostHash, peerHash, out)` and buffers early reports until its
+own hash for that boundary exists. The host accepts reports only for human slots within a bounded tick window
+`[max(60, CompletedSimTicks - 120), CompletedSimTicks + 60]` (one boundary ahead allowed while the host
+completes it; two boundaries behind), ignores reports for ticks already pruned, and prunes both host and peer
+checksum maps to the **last two checksum boundaries**; `PeerChecksums` is capped (at most 4 tick entries /
+`c_MaxPlayers` slots per tick). `reserved` non-zero is rejected by encode and decode.
+
+### 8.5 `DesyncReport` (`0x0405`, peer -> host) and `DesyncPause` (`0x0406`, host -> all)
+
+Both use the same `DesyncNotice` payload:
+
+```
+offset  size  field
+0       4     tick           u32 (checksum tick boundary)
+4       1     reporterSlot   u8  (0..15; sender's slot)
+5       1     offendingSlot  u8  (0..15; slot whose hash diverged)
+6       8     hostHash       u64 (host/reference hash)
+14      8     peerHash       u64 (mismatching peer hash)
+22      ...   detail         str16 (<=128 UTF-8 bytes, control-stripped)
+```
+
+- `DesyncNotice.tick` must be a non-zero multiple of 60; reporter/offending slots are `< 16`; detail is capped
+  at 128 UTF-8 bytes (control-stripped). Invalid payloads are rejected by encode/decode.
+- On the first mismatch, `EvaluateDesyncPause(checksumTick, hostHash, hostSlot, peerSlot, peerHash,
+  alreadyDesynced, outNotice)` returns `Pause` and fills the notice; if already paused it returns
+  `AlreadyPaused` (no second report); equal hashes return `None`.
+- Host: pauses the match immediately, stops generating/advancing ticks, and broadcasts `DesyncPause` to all
+  clients. Clients: receiving `DesyncPause` pauses the match and stores tick/slot/hashes for the overlay.
+- Phase 5 `DesyncReport` is accepted by the host only when `MatchRunning`, the decoded tick is a multiple of
+  60 and present in `HostChecksums`, `notice.HostHash == HostChecksums[tick]`, `notice.ReporterSlot ==
+  peer.Slot`, `notice.OffendingSlot < TotalSlots` names an active roster slot, and
+  `notice.HostHash != notice.PeerHash`. Invalid/unsupported reports are ignored (they never force a pause);
+  only a validated mismatch triggers `TriggerDesync`/`DesyncPause`. Clients do not run a local checksum
+  comparison in Phase 5 (they send `ChecksumReport` and obey `DesyncPause`); client-side local compare is
+  deferred to Phase 7. A `DesyncReport` is reserved for that Phase 7 path unless valid as above.
+- The match never silently continues after a mismatch.
+- Visible overlay text includes `"DESYNC at tick <tick> slot <slot> host=<hostHash> peer=<peerHash> - match paused"`.
+
+### 8.6 `TickWait` (`0x0407`, host -> all)
+
+```
+offset  size  field
+0       4     tick            u32 (host's next simulation tick)
+4       2     waitingSlotMask u16 (bits 0..15 for human slots missing at that tick; 0 clears)
+```
+
+Total 6 bytes. Sent when the host's missing-slot mask/tick changes and periodically (500 ms) while stalled.
+Clients mirror it so every peer shows `"Waiting for slot X (tick T)"` at the same tick. Host waits with a
+status deadline (`c_MaxStallWaitMs = 5000`) but **never advances**; deterministic grace-timeout AI takeover and
+adaptive D are Phase 7.
+
+### 8.7 UDP input bundle (`InputPacket` payload, Section 8 UDP header)
+
+```
+offset  size  field
+0       4     tick       u32 (simulation tick the frames apply to)
+4       2     slotMask   u16 (bits 0..15 set for slots present; 0 rejected)
+6       1     frameCount u8  (1..16; must equal popcount(slotMask))
+7       1     reserved   u8  (0; non-zero rejected)
+8       48*N  frames     PlayerInputFrame serialized frames in ascending slot order
+```
+
+- Total payload = `8 + 48 * frameCount` bytes; max 16 frames = **776 bytes** <= 1200-byte UDP payload cap
+  (per-player frame is exactly **48 bytes/tick**). No trailing bytes are allowed.
+- Each frame uses the Phase 2 explicit `PlayerInputFrame` 48-byte layout: held/pressed/released element
+  bitmasks (34 bits each in 5 bytes), analogMove X/Y (i16), analogAim X/Y (i16), analogCursor X/Y (i16),
+  mouseDelta X/Y (i16), absoluteMouse X/Y (i32), mouseWheel (i16), mouseButtonsHeld/Pressed/Released (u8 each),
+  modifiers (u8), deviceClass (u8), digitalAimSpeed (u16). It matches logical buttons/fire/aim/weapon via the
+  element bitmasks; frame validation rejects invalid masks, mouse button/modifier bits, absolute mouse range,
+  and invalid device class (existing `PlayerInputFrame::Deserialize`).
+- Validation helpers (`NetProtocol::ValidateInputBundleFromPeer`, `ValidateOrderedBundleFromHost`,
+  `ValidateInputBundleStructure`, `IsTickInWindow`):
+  - structural: payload bounds/truncation/trailing bytes, non-empty mask, `frameCount == popcount(slotMask)`,
+    `frameCount <= 16`, valid frame deserialization.
+  - per-peer host receive: `slotMask` must be exactly the sender connection's assigned slot bit; slot must be
+    in the roster human mask; tick must be within `[NextHostBundleTick, NextSimTick + D + 32]`; duplicates for
+    an already-collected tick/slot are rejected (`BundlesRejected`); source IPv4/port must match the peer's
+    announced UDP endpoint and session token.
+  - host -> client ordered bundle: `slotMask` must equal the human roster mask (all human slots, no AI/extra
+    slots), tick must equal the expected tick (the client stores only ticks in `[NextSimTick,
+    NextSimTick + D + 32]`); late/duplicate/out-of-window bundles are rejected.
+  - simulated client input is only ever consumed from the ordered bundle; local input is captured once per
+    tick and transmitted as a single-slot bundle (`slotMask = 1 << localSlot`).
+
+## 8.8 Fixed input delay D policy (integers only)
+
+`NetProtocol::EvaluateInputDelay(rttMicroseconds, jitterMicroseconds, hasRttSample)`:
+
+| Condition (integer microseconds) | Result |
+|---|---|
+| no RTT sample (loopback/LAN before first Pong) | `Ok`, D = **2** |
+| RTT <= 30000 and jitter <= 10000 | `Ok`, D = **2** (LAN) |
+| otherwise | D = `4 + floor((rtt + jitter) / 25000)` |
+| D <= 12 | `Ok`, D = **4..12** (internet) |
+| D > 12 (i.e. `rtt + jitter >= 225000`) | `AboveCap`, D = 0, visible typed reason `AboveCap` |
+
+- `c_LanInputDelayTicks = 2`, `c_InternetMinInputDelayTicks = 4`, `c_InternetMaxInputDelayTicks = 12`,
+  `c_MaxInputDelayTicks = 12`, `c_LanMaxRttMicroseconds = 30000`,
+  `c_LanMaxJitterMicroseconds = 10000`, `c_DelayRttJitterQuantumMicroseconds = 25000`.
+- Boundary examples: `(30000, 10000)` -> LAN 2; `(30001, 0)` -> `floor(30001/25000)=1` -> D = 5;
+  `(0, 20001)` -> `floor(20001/25000)=0` -> D = 4; `(224999, 0)` -> `floor(224999/25000)=8` -> D = 12;
+  `(225000, 0)` -> `floor(225000/25000)=9` -> D = 13 -> `AboveCap`.
+- Host computes D from the maximum RTT/jitter sample across client connections (or no-sample LAN 2), records
+  it in `StartConfig.delayTicks`, and aborts with visible reason `"input delay above cap (AboveCap)"` if
+  rejected. All peers use the host-provided D identically.
+
+## 8.9 Input delay semantics, stall, checksum, host loss
+
+- Local input for simulation tick `T+D` is captured once during tick `T` (local capture uses the Phase 2
+  injected/scripted provider or the dedicated local hardware capture seam; simulation input getters always
+  read `PlayerInputFrame`s and never hardware). Local hardware capture always uses the stable `PlayerOne`
+  control scheme independent of the assigned logical network slot (Phase 6 may add local scheme UI); in
+  lockstep hardware-capture mode SDL gamepads stay open when entering injected mode so capture can read them.
+- At match start the host prefills ticks `0..D-1` for every human slot with neutral zero frames and sends
+  bundles `0..D-1`; clients send their real frames starting at tick `D` (captured at tick 0) and the host
+  collects frames D ticks ahead.
+- Host builds an ordered bundle only when every human slot frame for tick `T` is present, broadcasts it via
+  UDP, and makes it ready locally. No speculative tick is ever executed: `Main` polls network every outer
+  iteration and skips the entire simulation body (TimerMan.UpdateSim/Scene/Lua/MovableMan/Activity/UInput)
+  unless `MultiplayerMan::IsTickReady()` is true.
+- Missing input bundle: host waits with deadline/status (no advance), broadcasts `TickWait`; all peers stall
+  at the same tick and display `"Waiting for slot X"` (host) / mirrored mask (clients). Client UDP frames are
+  retransmitted at 100 ms until a host bundle at or beyond that tick is observed. Host also keeps a bounded
+  cache of the last ~8 built bundles (separate from consumed `HostReadyBundles`, never re-adding consumed
+  ticks) and rebroadcasts them every ~100 ms while the match runs to established peers with valid UDP
+  endpoints. Clients ignore duplicate/late bundles quietly (no fatal/rejection error). This is Phase 5
+  best-effort UDP recovery; full NACK/adaptive D/AI takeover is Phase 7.
+- UDP bundle source/token/slot/tick validation failures are counted/rejected and never applied; datagrams must
+  match an `Established` peer's token and IPv4 source; TCP control payload decode failures fail closed (fatal
+  session error).
+- Checksums: every 60 completed ticks (`tick` field 60, 120, ...), computed with
+  `DeterminismChecker::ComputeSimStateHash(true)`; clients send `ChecksumReport` over reliable TCP; host
+  compares with its own hash for that boundary; first mismatch pauses all peers via `DesyncPause` and reports
+  tick/slot/hashes; never silently continues. In a direct-IP lockstep session (`IsNetRequested()`), the
+  shared routine canonicalizes only presentation-only roster fields: the roster `remote` flag and local
+  `ScreenOfPlayer` are hashed as 0 (active/human/team remain covered). Existing per-team unseen/fog
+  layers are created deterministically from scene config (`m_UnseenPixelSize` non-zero) and/or Lua
+  `SceneMan:MakeAllUnseen`; all existing unseen layers are now hashed by `HashSceneLayers` for both
+  offline and network checkpoints (only present layers contribute). Because there is no offline-specific
+  branch, offline trace hashes change for scenes with unseen layers relative to pre-B3 recordings and
+  older traces must be re-recorded. Both sides use the same routine so network checksum and determinism
+  trace hashes match across peers.
+- Seed contract (Phase 5): all peers MUST launch with the same `-seed`. The host validates its seed in
+  `StartConfig`; each peer's Lua initializes from its local launch seed before host config arrives, and a
+  client rejects a seed mismatch with a visible error naming host and local seeds. Reinitializing Lua from
+  host config is deferred to Phase 6/7.
+- Host loss/fatal: clients detect TCP connection close/timeout/protocol error after being `Established` ->
+  match ends with visible `"Host lost - match ended"`; no migration. `SetFatal` marks the match ended
+  (`MatchRunning=false`, tick/wait cleared), leaves lockstep input mode, stops accepting new peers, and sends
+  a best-effort final Disconnect/detail to established peers (host desync relies on the already-flushed
+  `DesyncPause`); transports close on poll/destroy. Headless and windowed network faults end the activity,
+  surface the error (stderr + console in windowed), and exit cleanly with a non-zero exit code; no gated
+  Escape requirement. A client disconnect mid-match leaves its slot missing and stalls all peers at the same
+  tick (visible waiting for that slot; no AI takeover in Phase 5). Host `Destroy` uses a bounded (~3 s)
+  graceful wait polling peers until their TCP connections close, then closes remaining sockets. `Destroy`
+  also sends a best-effort Disconnect (`"host shutting down"` / `"client shutting down"`) only when
+  `!MatchRunning` (pre-match/fatal/desync); on normal completion (peers exit at the same tick/update count
+  while `MatchRunning` is still true) no Disconnect is sent so a client cannot misclassify it as host loss
+  before its final tick, and TCP close happens after the host's grace wait.
+- Phase 5 modal restriction (buy menu / inventory): in lockstep sessions (`IsNetRequested()`) the buy menu
+  and full-inventory modal are disabled deterministically on every peer. `GameActivity::Start` forces
+  `m_BuyMenuEnabled = false`; `PieSliceType::BuyMenu` and `PieSliceType::FullInventory` slices are removed
+  from every controlled actor's pie menu and those pie commands are ignored; local `BuyMenuGUI` /
+  `InventoryMenuGUI` pointer state never feeds shared controller/view-state decisions (`CreateDelivery`
+  never reads the local buy GUI order path, and `PurchaseMade`-driven landing-zone selection is unavailable).
+  Buy-menu purchases/deliveries and the inventory modal are deferred to a later phase with replicated
+  state; override purchase lists remain the deterministic delivery path when populated, and the HUD and
+  other gameplay features are unchanged. Note: `PieMenu` still uses real-time timers for hover/submenu/enable
+  transitions (pre-existing DR-DET-1 risk), so the Phase 6 network-compatible scenario picker must exclude
+  presets/scripts relying on local buy/inventory GUI or real-time pie-menu timers until audited (e.g.
+  `BuyMenuSlowMo.lua`, which reads local `IsBuyGUIVisible(-1)` and changes `TimeScale`).
+- Windowed pre-match cancel: while a net session is waiting before the match starts (`IsNetRequested() &&
+  !IsMatchRunning()`), Escape/Back requests cancellation and exits cleanly (headless unaffected). Phase 6
+  replaces this with the lobby.
+- `-net-activity <type> <preset> <scenario>` is validated after data modules load and before host/client
+  start: the preset must exist, be an `Activity`, report `GetNetworkCompatible() == true`, and its
+  `SceneName` must equal `<scenario>`; otherwise startup is refused with a visible error and non-zero exit.
+- Session/lobby state reuse (`NetProtocol::SessionState`): host `Idle -> WaitingForConfig` (listening) ->
+  `ConfigAck` (StartConfig sent) -> `Ready` (all StartReady) -> `Started` (StartAck sent); client
+  `Idle -> WaitingForConfig` (handshake Established) -> `ConfigAck` (StartConfig received) ->
+  `Ready` (StartReady sent) -> `Started` (StartAck received).
+- Local CLI (`-net-host [port]`, `-net-join <ip[:port]>`, `-net-port`, `-net-slots <2..16>`,
+  `-net-humans <2..16>`, `-net-name <24 UTF-8 bytes>`, `-net-activity <type> <preset> <scenario>`) is direct
+  IP only; headless host/join auto-starts the configured `NetGameActivity` preset when the start barrier
+  completes. Headless lockstep runs as fast as bundles allow (fixed 60 Hz logical tick semantics; no
+  wall-clock pacing dependence in simulation). Loopback tests use `-net-port` overrides and temp settings via
+  `CCCP_SETTINGSPATH`.
+
+## 8.10 Crossplay status
+
+Crossplay remains blocked: Phase 5 runs only same-platform peers because `.context/DETERMINISM-GATE.md` has
+not reached PASS (Linux x64 and Android arm64-v8a on-device runs pending). Do not enable desktop<->Android
+lockstep or weaken the gate until a full recorded PASS exists.
+
+## 9. LAN discovery outline (Phase 6, not implemented in Phase 4/5)
 
 - Android holds `WifiManager.MulticastLock` via `AcquireMulticastLock()`/`ReleaseMulticastLock()` in
   `Source/System/AndroidStorage.*` (manifest permission `CHANGE_WIFI_MULTICAST_STATE`); lock released on
@@ -323,6 +619,18 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   (1213-, 1400- and 3000-byte datagrams) rejections; terminal disconnect clearing the bound UDP
   endpoint and rejecting UDP send/poll; deterministic malformed/fuzz vectors (no crash/unbounded
   allocation); clean shutdown.
+- Phase 5 lockstep pure checks (no Data/scene required): input bundle/frame round-trip (48-byte frames,
+  <=776-byte bundle), truncation/trailing/oversize/frame-count/zero-mask rejection, peer ownership/forged
+  slot/non-human slot/tick-window rejection, ordered host bundle full-mask/missing/extra/tick rejection,
+  D policy boundaries (no sample=2, LAN edge (30000,10000)=2, 29999us=2, just-over (30001,0)=5,
+  jitter-only 20001us=4, 224999us=12, 225000us=AboveCap, saturation),
+  checksum comparator match/mismatch, desync pause-order helper (`None`/`Pause`/`AlreadyPaused`),
+  StartConfig/StartReady/StartAck/ChecksumReport/DesyncReport/DesyncPause/TickWait round-trips and invalid
+  value rejects (including non-zero `reserved`, non-zero `matchStartTick`, all-AI roster, non-cadence desync
+  tick and slot >= 16), Phase 5 message ID known/range checks, closed-connection session identity/Token
+  clearing while preserving reject diagnostics, and bounded inbound queue message-count/byte limits.
+- Multiplayer loopback (`Tools/net_lockstep_test.py`) asserts two-process host + client lockstep exit 0 with
+  matching traces/hashes; optional `--drop-client` observes visible stall/no advance.
 
 ## 11. Change control
 

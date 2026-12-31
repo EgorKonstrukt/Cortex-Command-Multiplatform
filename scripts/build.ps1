@@ -14,8 +14,9 @@ SHA256SUMS.txt for the produced artifacts.
   Optional CCCP_VERSION_NAME and CCCP_VERSION_CODE environment variables override
   the Android version.
 - Linux/macOS: configures and compiles the Meson build in build-linux/build-macos.
-- -RunTests runs the headless network self-test (-headless -netselftest) and the baseline
-  determinism check (Tools/determinism_test.py) against the built Windows executable.
+- -RunTests runs the headless network self-test (-headless -netselftest), a short loopback
+  lockstep smoke (Tools/net_lockstep_test.py), and the baseline determinism check
+  (Tools/determinism_test.py) against the built Windows executable.
 
 .EXAMPLE
 pwsh scripts/build.ps1 -Target All -Configuration Final -Task assembleRelease
@@ -398,6 +399,22 @@ function Invoke-BaselineTests {
     }
     if (-not $python) {
         throw "Python 3 was not found on PATH; it is required for the determinism test."
+    }
+
+    $netLockstepScript = Join-Path $repoRoot 'Tools/net_lockstep_test.py'
+    if (-not (Test-Path -LiteralPath $netLockstepScript)) {
+        throw "Network lockstep test script was not found at $netLockstepScript."
+    }
+
+    Write-Host "=== Running loopback lockstep smoke ==="
+    Push-Location $repoRoot
+    try {
+        & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '60'
+        if ($LASTEXITCODE -ne 0) {
+            throw "Network lockstep smoke test failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        Pop-Location
     }
 
     $testScript = Join-Path $repoRoot 'Tools/determinism_test.py'

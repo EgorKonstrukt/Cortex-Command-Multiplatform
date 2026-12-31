@@ -11,6 +11,7 @@ sources += files(
 'MetaMan.cpp',
 'MovableMan.cpp',
 'MusicMan.cpp',
+'MultiplayerMan.cpp',
 #'NetworkClient.cpp',
 #'NetworkServer.cpp',
 'PerformanceMan.cpp',

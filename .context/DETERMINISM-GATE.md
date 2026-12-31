@@ -8,6 +8,16 @@ Card: `plan/in-progress/2.md`
 
 The cross-platform determinism gate has **NOT PASSED** yet because Linux x64 and Android arm64-v8a on-device runs have not been executed. **Crossplay stays blocked** until every required platform run (Windows headless + windowed, Linux headless + windowed, Android x86_64 + arm64-v8a on device/emulator) exits 0 with matching traces/hashes and a PASS is recorded here.
 
+### Trace-hash change note (unseen layers, B3)
+
+`DeterminismChecker::HashSceneLayers` now hashes existing per-team unseen/fog layers in addition to the
+terrain material bitmap, for both offline and network checkpoints. Trace hashes therefore changed for
+scenes with unseen layers; all previously recorded traces (including the Windows and Android x86_64
+emulator results retained below as historical evidence) are **stale** and must be re-recorded before any
+record/verify or cross-platform comparison. The gate remains **NOT PASSED** (Linux x64 and Android
+arm64-v8a on-device runs still not run); the historical results below are retained for reference only and
+are not valid comparisons against post-B3 traces.
+
 ### Final verification — 2026-12-31 (after miniaudio audio backend + software-timed headless)
 
 - Windows x64 build: **PASS**
@@ -62,7 +72,7 @@ Therefore the latest static edits were validated by static read-back only by thi
 - `SimConfig::HashState()` is **handshake/metadata hashing only** (documented in `SimConfig.h`); the active simulation state hash in `DeterminismChecker::ComputeSimStateHash()` does not currently call it. Treat any future inclusion in the active state hash as a protocol/format change.
 - Android harness (`Tools/determinism_android.ps1` + `Main.cpp`): `Main.cpp` accepts `-completion-marker <path>` and writes `ok` or `diverged` only after reaching the end of `main()`. The harness deletes the marker before launch, requires `am start -W` to report `Status: ok` without error text, waits for the completion marker with a bounded timeout (process disappearance alone is only an early-failure signal), requires marker content `ok`, and rejects `Determinism break!` / fatal crashes. Required `mkdir`/`push`/`pull` steps no longer ignore failures; the pulled trace must exist and be non-empty. Release behavior is unchanged (`CortexActivity` still ignores harness args unless debuggable); the existing bounded, safe Java argument reader was retained. The script sets `$PSNativeCommandUseErrorActionPreference = $false` so Windows PowerShell 5.1 does not turn informational adb stderr into terminating errors; failures are still checked through `$LASTEXITCODE` and explicit throws.
 - Low items: `Main.cpp` reports a usage error and exits non-zero when `-seed`, `-input-script` (and other value-taking early flags) are missing their value at end of argv; `Tools/determinism_test.py` generated aim/cursor values now span the full int16 quantized range; CI Windows extended determinism step stages `Userdata/Settings.ini` and `fmod.dll` explicitly and Linux uses `python -m pip install meson` instead of `sudo pip`; missing includes and the four GUI headers in `RTEA.vcxproj` / `RTEA.vcxproj.filters` were added.
-- Determinism trace state hashing includes the threaded Lua state count (`ComputeSimStateHash`), the per-slot player roster (active/human/remote flags, team and local screen; never presentation-only color), and only existing (lazily allocated) per-team unseen layers, so a Lua state count mismatch, a roster change or an unexpectedly allocated layer is covered by traces as well as the explicit startup/activity-start consistency checks.
+- Determinism trace state hashing includes the threaded Lua state count (`ComputeSimStateHash`), the per-slot player roster (active/human/remote flags, team and local screen; never presentation-only color), and only existing (lazily allocated) per-team unseen layers, so a Lua state count mismatch, a roster change or an unexpectedly allocated layer is covered by traces as well as the explicit startup/activity-start consistency checks. In direct-IP network sessions (`MultiplayerMan::IsNetRequested()`), the same routine hashes per-team unseen layers (they are no longer excluded from network traces/checksums) and canonicalizes only the presentation-only roster fields (remote flag and local screen index hashed as 0; active/human/team remain covered), so network checksums match across peers while covering unseen layers like offline.
 
 ## Commands Required to Prove the Gate
 
@@ -122,6 +132,12 @@ CI: `.github/workflows/ci.yml` runs `determinism` (Windows, baseline `-RunTests`
 | Android arm64-v8a | build PASS; on-device harness NOT RUN | N/A | NOT RUN |
 
 **Overall cross-platform gate status: NOT PASSED / PENDING Linux + Android arm64-v8a on-device.**
+
+## Known limitations
+
+- **PieMenu real-time timers (DR-DET-1 risk):** `PieMenu` uses real-time timers for hover, submenu-open, and enable/disable transitions (`PieMenu.cpp` `GetElapsedRealTimeMS`/`IsPastRealMS`/`SetRealTimeLimitMS`). This is a pre-existing DR-DET-1 risk for future network-compatible presets with non-modal pie slices/submenus. The current Net Test actor (Brain Case, `Default Actor Pie Menu` exposing only `BuyMenu`, which is removed in net sessions) leaves an empty pie menu, so the Phase 5 loopback is unaffected; these timers must be converted to sim-time (or network-compatible presets with pie menus filtered out) before enabling such presets in Phase 6/7.
+- **`BuyMenuSlowMo.lua`:** reads the local `IsBuyGUIVisible(-1)` and changes `TimeScale`; it is incompatible with GUI-disabled net sessions. Do not mark `GAScripted` activities that depend on such scripts network-compatible without auditing them.
+- These limitations do not change the cross-platform gate result, which remains **NOT PASSED** (Linux x64 and Android arm64-v8a on-device runs pending).
 
 ## Unverified Items
 

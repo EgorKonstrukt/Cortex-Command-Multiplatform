@@ -119,7 +119,47 @@ namespace RTE {
 
 		/// Gets whether simulation input is currently read exclusively from injected frames.
 		/// @return Whether injected frames are active.
-		bool IsInputFrameSourceInjected() const { return m_InputFrameSource == InputFrameSource::InjectedFrames; }
+		bool IsInputFrameSourceInjected() const { return !m_ForceHardwareCapture && m_InputFrameSource == InputFrameSource::InjectedFrames; }
+
+		/// Captures the local hardware input for one player slot into a single PlayerInputFrame.
+		/// Local hardware always uses the stable PlayerOne control scheme (independent of the assigned
+		/// logical network slot). This is the only hardware read allowed during lockstep capture; it
+		/// never changes the simulation frame source and never leaks into virtualized slots during
+		/// simulation ticks.
+		/// @param player The local player slot to capture (validated; the hardware scheme is PlayerOne).
+		/// @param outFrame Receives the captured frame (zeroed for invalid slots).
+		void CaptureLocalInputFrameForSlot(int player, PlayerInputFrame& outFrame);
+
+		/// Applies one ordered input bundle for a lockstep simulation tick. The tick must equal the
+		/// next expected lockstep tick (late/duplicate/out-of-window bundles are rejected), the slot
+		/// mask must only contain valid slots, and frames are stored into the injected frame source.
+		/// @param tick The simulation tick the bundle belongs to.
+		/// @param frames Per-slot frames from the host-ordered bundle.
+		/// @param slotMask Bits set for slots present in frames.
+		/// @return Whether the bundle was accepted and applied.
+		bool ApplyLockstepOrderedBundle(uint32_t tick, const std::array<PlayerInputFrame, Players::MaxPlayerCount>& frames, uint16_t slotMask);
+
+		/// Resets lockstep bundle validation state to start at the given tick (does not change frame source).
+		/// @param startTick First expected lockstep tick.
+		void ResetLockstepInputState(uint32_t startTick = 0);
+
+		/// Enables/disables processing of hardware events while in injected mode so the local lockstep input
+		/// provider can capture real devices once per tick. Simulation getters still read injected frames only.
+		/// @param enabled Whether to process hardware events for local capture.
+		void SetLockstepHardwareCapture(bool enabled) { m_LockstepHardwareCapture = enabled; }
+
+		/// Gets whether lockstep ordered bundle application is active.
+		/// @return Whether lockstep bundle state is active.
+		bool IsLockstepInputActive() const { return m_LockstepInputActive; }
+
+		/// Gets the next lockstep tick expected by ApplyLockstepOrderedBundle.
+		/// @return The next expected lockstep tick.
+		uint32_t GetNextLockstepTick() const { return m_LockstepNextTick; }
+
+		/// Leaves lockstep input mode: disables lockstep validation/hardware capture, clears injected
+		/// frames and restores the input frame source that was active before the lockstep match.
+		/// @param restoreSource The prior InputFrameSource to restore.
+		void LeaveLockstepInputMode(InputFrameSource restoreSource);
 
 		/// Sets the injected input frame for one player slot.
 		/// @param whichPlayer The player slot (0-based).
@@ -627,6 +667,10 @@ namespace RTE {
 		bool m_OverrideInput; //!< If true then this instance operates in multiplayer mode and the input is overridden by network input.
 
 		InputFrameSource m_InputFrameSource = InputFrameSource::Hardware; //!< Whether simulation input getters read hardware or injected frames.
+		bool m_ForceHardwareCapture = false; //!< Temporarily forces hardware reads while capturing the local lockstep frame.
+		bool m_LockstepHardwareCapture = false; //!< Whether hardware events are maintained for local lockstep capture while injected.
+		bool m_LockstepInputActive = false; //!< Whether ordered lockstep bundle validation is active.
+		uint32_t m_LockstepNextTick = 0; //!< Next simulation tick expected from ApplyLockstepOrderedBundle.
 		std::array<PlayerInputFrame, Players::MaxPlayerCount> m_InjectedInputFrames{}; //!< Frames injected for the current simulation tick.
 		std::array<PlayerInputFrame, Players::MaxPlayerCount> m_CapturedLocalInputFrames{}; //!< Last local hardware capture per player slot.
 		std::array<std::array<bool, MouseButtons::MAX_MOUSE_BUTTONS>, Players::MaxPlayerCount> m_InjectedMouseState{}; //!< Cached mouse held states from injected frames.
@@ -675,7 +719,12 @@ namespace RTE {
 		static PlayerInputFrame::InputElementState ToFrameInputElementState(InputState whichState);
 
 		/// Clears all hardware-derived keyboard/mouse/joystick state when entering injected mode.
-		void ClearHardwareInputState();
+		/// @param closeGamepads Whether to close and release SDL gamepads (false keeps gamepads open for lockstep capture).
+		void ClearHardwareInputState(bool closeGamepads = true);
+
+		/// Captures one player slot's hardware state into the internal captured-local-frames array.
+		/// @param player The player slot to capture.
+		void CaptureLocalInputFrameInternal(int player);
 
 		/// Finds the injected frame player slot whose device class matches the given joystick index, or -1.
 		int FindInjectedPlayerForJoystick(int whichJoy) const;
