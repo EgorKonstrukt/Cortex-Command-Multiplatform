@@ -1,9 +1,11 @@
 #include "NetProtocol.h"
+#include "ModSync.h"
 #include "PlayerColorTable.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <set>
 #include <utility>
 
 namespace RTE {
@@ -483,7 +485,7 @@ namespace RTE {
 		}
 
 		bool IsKnownMessageType(uint16_t type) {
-			if (IsMatchControlMessageType(type) || IsLobbyControlMessageType(type)) {
+			if (IsMatchControlMessageType(type) || IsLobbyControlMessageType(type) || IsModSyncControlMessageType(type)) {
 				return true;
 			}
 			switch (type) {
@@ -526,6 +528,28 @@ namespace RTE {
 				case MessageType::LobbyError:
 				case MessageType::ChatSend:
 				case MessageType::ChatMessage:
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		bool IsModSyncControlMessageType(uint16_t type) {
+			switch (static_cast<MessageType>(type)) {
+				case MessageType::ModManifestRequest:
+				case MessageType::ModManifestResponse:
+				case MessageType::ModSyncOffer:
+				case MessageType::ModSyncModuleFiles:
+				case MessageType::ModSyncAccept:
+				case MessageType::ModSyncDecline:
+				case MessageType::ModSyncChunkRequest:
+				case MessageType::ModSyncChunk:
+				case MessageType::ModSyncFileComplete:
+				case MessageType::ModSyncComplete:
+				case MessageType::ModSyncError:
+				case MessageType::ModSyncOverwriteConsent:
+				case MessageType::ModSyncResult:
+				case MessageType::ModSyncProgress:
 					return true;
 				default:
 					return false;
@@ -2218,6 +2242,645 @@ namespace RTE {
 				return false;
 			}
 			outResponse = std::move(parsed);
+			return true;
+		}
+
+		// ------------------------------------------------------------------
+		// Phase 8 mod manifest / verified mod sync codecs (0x0501-0x050E)
+		// ------------------------------------------------------------------
+
+		namespace {
+
+			bool IsValidModSyncModuleKind(uint8_t kind) {
+				return kind == c_ModSyncKindOfficial || kind == c_ModSyncKindUser;
+			}
+
+			bool IsValidUserSyncModuleName(const std::string& name) {
+				ModSync::PathStatus status = ModSync::PathStatus::Ok;
+				return ModSync::ValidateModuleName(name, status) && !ModSync::IsOfficialModuleName(name);
+			}
+
+			bool IsValidSyncRelativePath(const std::string& path) {
+				ModSync::PathStatus status = ModSync::PathStatus::Ok;
+				return ModSync::ValidateRelativePath(path, status);
+			}
+
+			std::string ToLowerAscii(std::string_view input) {
+				std::string result(input);
+				std::transform(result.begin(), result.end(), result.begin(), [](unsigned char character) { return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); });
+				return result;
+			}
+
+			bool NormalizeSyncDetail(std::string_view input, std::string& outValue) {
+				outValue.clear();
+				if (input.empty()) {
+					return true;
+				}
+				return NormalizeUtf8Text(input, c_MaxRejectDetailBytes, outValue);
+			}
+
+			bool ValidateManifestResponseMessage(const ModManifestResponseMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.ManifestVersion != 1 || (message.Flags & ~0x01U) != 0) {
+					return false;
+				}
+				if (message.Modules.size() > c_MaxManifestResponseModules) {
+					return false;
+				}
+				if ((message.Flags & 0x01U) != 0 && message.Modules.size() < c_MaxManifestResponseModules) {
+					return false; // Truncated flag is only meaningful at the module-list cap.
+				}
+				std::set<std::string> seenNames;
+				for (const ModManifestModuleSummary& module: message.Modules) {
+					if (!IsValidModSyncModuleKind(module.Kind)) {
+						return false;
+					}
+					ModSync::PathStatus status = ModSync::PathStatus::Ok;
+					if (!ModSync::ValidateModuleName(module.Name, status)) {
+						return false;
+					}
+					const std::string key = ToLowerAscii(module.Name);
+					if (!seenNames.insert(key).second) {
+						return false; // Case-insensitive duplicate module names are rejected (Windows/Android FS safety).
+					}
+					if (module.FileCount > c_MaxManifestSummaryFilesPerModule || module.TotalBytes > c_MaxManifestSummaryBytesPerModule) {
+						return false;
+					}
+				}
+				return true;
+			}
+
+			bool ValidateSyncOfferMessage(const ModSyncOfferMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || message.OfferId == 0) {
+					return false;
+				}
+				if (message.Modules.empty() || message.Modules.size() > c_MaxSyncOfferModules) {
+					return false;
+				}
+				std::set<std::string> seenNames;
+				uint64_t sumFiles = 0;
+				uint64_t sumBytes = 0;
+				for (const ModSyncOfferModule& module: message.Modules) {
+					if (module.Kind != c_ModSyncKindUser || !IsValidUserSyncModuleName(module.Name)) {
+						return false;
+					}
+					if (!seenNames.insert(ToLowerAscii(module.Name)).second) {
+						return false; // Case-insensitive duplicate module names are rejected.
+					}
+					if (module.FileCount == 0 || module.FileCount > c_MaxSyncFilesPerModule) {
+						return false;
+					}
+					if (module.TotalBytes > c_MaxSyncTotalBytes) {
+						return false;
+					}
+					sumFiles += module.FileCount;
+					sumBytes += module.TotalBytes;
+					if (sumFiles > c_MaxSyncTotalFiles || sumBytes > c_MaxSyncTotalBytes) {
+						return false;
+					}
+				}
+				return sumFiles == message.TotalFiles && sumBytes == message.TotalBytes;
+			}
+
+			bool ValidateModuleFilesMessage(const ModSyncModuleFilesMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || !IsValidUserSyncModuleName(message.ModuleName)) {
+					return false;
+				}
+				if ((message.Flags & ~0x01U) != 0) {
+					return false;
+				}
+				if (message.TotalCount == 0 || message.TotalCount > c_MaxSyncFilesPerModule || message.Files.empty() || message.Files.size() > c_MaxSyncFilesPerListMessage) {
+					return false;
+				}
+				if (message.StartIndex >= message.TotalCount || message.StartIndex + static_cast<uint32_t>(message.Files.size()) > message.TotalCount) {
+					return false;
+				}
+				if ((message.Flags & 0x01U) != 0 && (message.StartIndex != 0 || message.Files.size() > c_MaxSyncModulePreviewEntries)) {
+					return false;
+				}
+				std::set<std::string> seenLowerPaths;
+				for (const ModSyncFileEntry& file: message.Files) {
+					if (!IsValidSyncRelativePath(file.Path) || file.Size > c_MaxSyncFileBytes) {
+						return false;
+					}
+					if (!seenLowerPaths.insert(ToLowerAscii(file.Path)).second) {
+						return false;
+					}
+				}
+				// Bound the encoded frame size (fixed header 25 bytes + module name; 42 bytes + path per entry)
+				// so preview/file-list frames can never overflow the bounded inbound control queue.
+				size_t encodedSize = 25 + message.ModuleName.size();
+				for (const ModSyncFileEntry& file: message.Files) {
+					encodedSize += 42 + file.Path.size();
+				}
+				if (encodedSize > c_MaxSyncModuleFilesPayloadBytes) {
+					return false;
+				}
+				return true;
+			}
+
+			bool ValidateSyncAcceptMessage(const ModSyncAcceptMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0) {
+					return false;
+				}
+				return message.AcceptedMask != 0 && (message.AcceptedMask >> c_MaxSyncOfferModules) == 0;
+			}
+
+			bool ValidateSyncChunkRequest(const ModSyncChunkRequestMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || !IsValidUserSyncModuleName(message.ModuleName) || !IsValidSyncRelativePath(message.Path)) {
+					return false;
+				}
+				if (message.Length == 0 || message.Length > c_MaxSyncChunkBytes || message.Offset >= c_MaxSyncFileBytes) {
+					return false;
+				}
+				return static_cast<uint64_t>(message.Length) <= c_MaxSyncFileBytes - message.Offset;
+			}
+
+			bool ValidateSyncChunkMessage(const ModSyncChunkMessage& message) {
+				if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || !IsValidUserSyncModuleName(message.ModuleName) || !IsValidSyncRelativePath(message.Path)) {
+					return false;
+				}
+				if (message.Bytes.empty() || message.Bytes.size() > c_MaxSyncChunkBytes || message.Offset >= c_MaxSyncFileBytes) {
+					return false;
+				}
+				return static_cast<uint64_t>(message.Bytes.size()) <= c_MaxSyncFileBytes - message.Offset;
+			}
+
+			bool ValidateSyncErrorCodeValue(uint8_t codeValue) {
+				return codeValue < static_cast<uint8_t>(ModSyncErrorCode::Count);
+			}
+
+		} // namespace
+
+		const char* ModSyncErrorCodeName(ModSyncErrorCode code) {
+			switch (code) {
+				case ModSyncErrorCode::None:
+					return "None";
+				case ModSyncErrorCode::NoSyncableModules:
+					return "NoSyncableModules";
+				case ModSyncErrorCode::LimitsExceeded:
+					return "LimitsExceeded";
+				case ModSyncErrorCode::BadRequest:
+					return "BadRequest";
+				case ModSyncErrorCode::BadPath:
+					return "BadPath";
+				case ModSyncErrorCode::NotOffered:
+					return "NotOffered";
+				case ModSyncErrorCode::ConsentRequired:
+					return "ConsentRequired";
+				case ModSyncErrorCode::SessionMismatch:
+					return "SessionMismatch";
+				case ModSyncErrorCode::FileHashMismatch:
+					return "FileHashMismatch";
+				case ModSyncErrorCode::ChunkHashMismatch:
+					return "ChunkHashMismatch";
+				case ModSyncErrorCode::SizeMismatch:
+					return "SizeMismatch";
+				case ModSyncErrorCode::InstallFailed:
+					return "InstallFailed";
+				case ModSyncErrorCode::DigestMismatch:
+					return "DigestMismatch";
+				case ModSyncErrorCode::Timeout:
+					return "Timeout";
+				case ModSyncErrorCode::Cancelled:
+					return "Cancelled";
+				case ModSyncErrorCode::Declined:
+					return "Declined";
+				case ModSyncErrorCode::InternalError:
+					return "InternalError";
+				default:
+					return "Unknown";
+			}
+		}
+
+		const char* ModSyncResultCodeName(ModSyncResultCode code) {
+			switch (code) {
+				case ModSyncResultCode::RestartRequired:
+					return "RestartRequired";
+				case ModSyncResultCode::Failed:
+					return "Failed";
+				default:
+					return "Unknown";
+			}
+		}
+
+		bool EncodeModManifestRequestPayload(const ModManifestRequestMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.Flags != 0) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.RequestId) || !writer.WriteU8(message.Flags)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModManifestRequestPayload(std::span<const uint8_t> payload, ModManifestRequestMessage& outMessage) {
+			if (payload.size() != c_MaxModManifestRequestPayload) {
+				return false;
+			}
+			NetReader reader(payload);
+			ModManifestRequestMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.RequestId) || !reader.ReadU8(parsed.Flags) || parsed.Flags != 0 || !reader.ExpectEnd()) {
+				return false;
+			}
+			outMessage = parsed;
+			return true;
+		}
+
+		bool EncodeModManifestResponsePayload(const ModManifestResponseMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateManifestResponseMessage(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.RequestId) || !writer.WriteU32(message.ManifestVersion) || !writer.WriteU8(message.Flags) || !writer.WriteDigest(message.OverallDigest) || !writer.WriteU8(static_cast<uint8_t>(message.Modules.size()))) {
+				return false;
+			}
+			for (const ModManifestModuleSummary& module: message.Modules) {
+				if (!writer.WriteU8(module.Kind) || !writer.WriteString(module.Name, c_MaxModModuleNameBytes) || !writer.WriteDigest(module.Digest) || !writer.WriteU32(module.FileCount) || !writer.WriteU64(module.TotalBytes)) {
+					return false;
+				}
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModManifestResponsePayload(std::span<const uint8_t> payload, ModManifestResponseMessage& outMessage) {
+			if (payload.size() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			ModManifestResponseMessage parsed;
+			uint8_t moduleCount = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.RequestId) || !reader.ReadU32(parsed.ManifestVersion) || !reader.ReadU8(parsed.Flags) || !reader.ReadDigest(parsed.OverallDigest) || !reader.ReadU8(moduleCount) || moduleCount > c_MaxManifestResponseModules) {
+				return false;
+			}
+			parsed.Modules.reserve(moduleCount);
+			for (uint8_t index = 0; index < moduleCount; ++index) {
+				ModManifestModuleSummary module;
+				if (!reader.ReadU8(module.Kind) || !reader.ReadString(module.Name, c_MaxModModuleNameBytes) || !reader.ReadDigest(module.Digest) || !reader.ReadU32(module.FileCount) || !reader.ReadU64(module.TotalBytes)) {
+					return false;
+				}
+				parsed.Modules.push_back(std::move(module));
+			}
+			if (!reader.ExpectEnd() || !ValidateManifestResponseMessage(parsed)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncOfferPayload(const ModSyncOfferMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateSyncOfferMessage(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU32(message.OfferId) || !writer.WriteDigest(message.HostManifestDigest) || !writer.WriteDigest(message.ClientManifestDigest) || !writer.WriteU32(message.TotalFiles) || !writer.WriteU64(message.TotalBytes) || !writer.WriteU8(static_cast<uint8_t>(message.Modules.size()))) {
+				return false;
+			}
+			for (const ModSyncOfferModule& module: message.Modules) {
+				uint8_t flags = module.OverwriteNeeded ? 0x01 : 0x00;
+				if (!writer.WriteU8(module.Kind) || !writer.WriteString(module.Name, c_MaxModModuleNameBytes) || !writer.WriteDigest(module.Digest) || !writer.WriteU32(module.FileCount) || !writer.WriteU64(module.TotalBytes) || !writer.WriteU8(flags)) {
+					return false;
+				}
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncOfferPayload(std::span<const uint8_t> payload, ModSyncOfferMessage& outMessage) {
+			if (payload.size() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			ModSyncOfferMessage parsed;
+			uint8_t moduleCount = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadU32(parsed.OfferId) || !reader.ReadDigest(parsed.HostManifestDigest) || !reader.ReadDigest(parsed.ClientManifestDigest) || !reader.ReadU32(parsed.TotalFiles) || !reader.ReadU64(parsed.TotalBytes) || !reader.ReadU8(moduleCount) || moduleCount == 0 || moduleCount > c_MaxSyncOfferModules) {
+				return false;
+			}
+			parsed.Modules.reserve(moduleCount);
+			for (uint8_t index = 0; index < moduleCount; ++index) {
+				ModSyncOfferModule module;
+				uint8_t flags = 0;
+				if (!reader.ReadU8(module.Kind) || !reader.ReadString(module.Name, c_MaxModModuleNameBytes) || !reader.ReadDigest(module.Digest) || !reader.ReadU32(module.FileCount) || !reader.ReadU64(module.TotalBytes) || !reader.ReadU8(flags) || (flags & ~0x01U) != 0) {
+					return false;
+				}
+				module.OverwriteNeeded = (flags & 0x01) != 0;
+				parsed.Modules.push_back(std::move(module));
+			}
+			if (!reader.ExpectEnd() || !ValidateSyncOfferMessage(parsed)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncModuleFilesPayload(const ModSyncModuleFilesMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateModuleFilesMessage(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(message.ModuleName, c_MaxModModuleNameBytes) || !writer.WriteU32(message.StartIndex) || !writer.WriteU32(message.TotalCount) || !writer.WriteU8(message.Flags) || !writer.WriteU32(static_cast<uint32_t>(message.Files.size()))) {
+				return false;
+			}
+			for (const ModSyncFileEntry& file: message.Files) {
+				if (!writer.WriteString(file.Path, c_MaxModRelativePathBytes) || !writer.WriteU64(file.Size) || !writer.WriteDigest(file.Hash)) {
+					return false;
+				}
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncModuleFilesPayload(std::span<const uint8_t> payload, ModSyncModuleFilesMessage& outMessage) {
+			if (payload.size() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			ModSyncModuleFilesMessage parsed;
+			uint32_t count = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadString(parsed.ModuleName, c_MaxModModuleNameBytes) || !reader.ReadU32(parsed.StartIndex) || !reader.ReadU32(parsed.TotalCount) || !reader.ReadU8(parsed.Flags) || !reader.ReadU32(count) || count == 0 || count > c_MaxSyncFilesPerListMessage) {
+				return false;
+			}
+			if (reader.Remaining() < static_cast<size_t>(count) * (2 + 8 + c_DigestBytes)) {
+				return false;
+			}
+			parsed.Files.reserve(count);
+			for (uint32_t index = 0; index < count; ++index) {
+				ModSyncFileEntry file;
+				if (!reader.ReadString(file.Path, c_MaxModRelativePathBytes) || !reader.ReadU64(file.Size) || !reader.ReadDigest(file.Hash)) {
+					return false;
+				}
+				parsed.Files.push_back(std::move(file));
+			}
+			if (!reader.ExpectEnd() || !ValidateModuleFilesMessage(parsed)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncAcceptPayload(const ModSyncAcceptMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateSyncAcceptMessage(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU32(message.AcceptedMask)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncAcceptPayload(std::span<const uint8_t> payload, ModSyncAcceptMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncAcceptMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadU32(parsed.AcceptedMask) || !reader.ExpectEnd() || !ValidateSyncAcceptMessage(parsed)) {
+				return false;
+			}
+			outMessage = parsed;
+			return true;
+		}
+
+		bool EncodeModSyncDeclinePayload(const ModSyncDeclineMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0) {
+				return false;
+			}
+			std::string normalizedReason;
+			if (!NormalizeSyncDetail(message.Reason, normalizedReason)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(normalizedReason, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncDeclinePayload(std::span<const uint8_t> payload, ModSyncDeclineMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncDeclineMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadString(parsed.Reason, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncChunkRequestPayload(const ModSyncChunkRequestMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateSyncChunkRequest(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(message.ModuleName, c_MaxModModuleNameBytes) || !writer.WriteString(message.Path, c_MaxModRelativePathBytes) || !writer.WriteU64(message.Offset) || !writer.WriteU32(message.Length)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncChunkRequestPayload(std::span<const uint8_t> payload, ModSyncChunkRequestMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncChunkRequestMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadString(parsed.ModuleName, c_MaxModModuleNameBytes) || !reader.ReadString(parsed.Path, c_MaxModRelativePathBytes) || !reader.ReadU64(parsed.Offset) || !reader.ReadU32(parsed.Length) || !reader.ExpectEnd() || !ValidateSyncChunkRequest(parsed)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncChunkPayload(const ModSyncChunkMessage& message, std::vector<uint8_t>& outPayload) {
+			if (!ValidateSyncChunkMessage(message)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(message.ModuleName, c_MaxModModuleNameBytes) || !writer.WriteString(message.Path, c_MaxModRelativePathBytes) || !writer.WriteU64(message.Offset) || !writer.WriteU32(static_cast<uint32_t>(message.Bytes.size())) || !writer.WriteBytes(message.Bytes.data(), message.Bytes.size()) || !writer.WriteDigest(message.ChunkHash)) {
+				return false;
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncChunkPayload(std::span<const uint8_t> payload, ModSyncChunkMessage& outMessage) {
+			if (payload.size() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			ModSyncChunkMessage parsed;
+			uint32_t length = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadString(parsed.ModuleName, c_MaxModModuleNameBytes) || !reader.ReadString(parsed.Path, c_MaxModRelativePathBytes) || !reader.ReadU64(parsed.Offset) || !reader.ReadU32(length) || length == 0 || length > c_MaxSyncChunkBytes) {
+				return false;
+			}
+			if (reader.Remaining() < static_cast<size_t>(length) + c_DigestBytes) {
+				return false;
+			}
+			parsed.Bytes.resize(length);
+			if (!reader.ReadBytes(parsed.Bytes.data(), length) || !reader.ReadDigest(parsed.ChunkHash) || !reader.ExpectEnd() || !ValidateSyncChunkMessage(parsed)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncFileCompletePayload(const ModSyncFileCompleteMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || !IsValidUserSyncModuleName(message.ModuleName) || !IsValidSyncRelativePath(message.Path)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(message.ModuleName, c_MaxModModuleNameBytes) || !writer.WriteString(message.Path, c_MaxModRelativePathBytes) || !writer.WriteDigest(message.FileHash)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncFileCompletePayload(std::span<const uint8_t> payload, ModSyncFileCompleteMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncFileCompleteMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadString(parsed.ModuleName, c_MaxModModuleNameBytes) || !reader.ReadString(parsed.Path, c_MaxModRelativePathBytes) || !reader.ReadDigest(parsed.FileHash) || !reader.ExpectEnd() || !IsValidUserSyncModuleName(parsed.ModuleName) || !IsValidSyncRelativePath(parsed.Path)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncCompletePayload(const ModSyncCompleteMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || message.Result > 1) {
+				return false;
+			}
+			std::string normalizedDetail;
+			if (!NormalizeSyncDetail(message.Detail, normalizedDetail)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU8(message.Result) || !writer.WriteDigest(message.NewManifestDigest) || !writer.WriteString(normalizedDetail, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncCompletePayload(std::span<const uint8_t> payload, ModSyncCompleteMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncCompleteMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadU8(parsed.Result) || parsed.Result > 1 || !reader.ReadDigest(parsed.NewManifestDigest) || !reader.ReadString(parsed.Detail, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncErrorPayload(const ModSyncErrorMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || !ValidateSyncErrorCodeValue(static_cast<uint8_t>(message.Code))) {
+				return false;
+			}
+			std::string normalizedDetail;
+			if (!NormalizeSyncDetail(message.Detail, normalizedDetail)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU8(static_cast<uint8_t>(message.Code)) || !writer.WriteString(normalizedDetail, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncErrorPayload(std::span<const uint8_t> payload, ModSyncErrorMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncErrorMessage parsed;
+			uint8_t codeValue = 0;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || !reader.ReadU8(codeValue) || !ValidateSyncErrorCodeValue(codeValue) || !reader.ReadString(parsed.Detail, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			parsed.Code = static_cast<ModSyncErrorCode>(codeValue);
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncOverwriteConsentPayload(const ModSyncOverwriteConsentMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || !IsValidUserSyncModuleName(message.ModuleName) || message.Allow > 1) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteString(message.ModuleName, c_MaxModModuleNameBytes) || !writer.WriteU8(message.Allow)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncOverwriteConsentPayload(std::span<const uint8_t> payload, ModSyncOverwriteConsentMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncOverwriteConsentMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadString(parsed.ModuleName, c_MaxModModuleNameBytes) || !reader.ReadU8(parsed.Allow) || parsed.Allow > 1 || !reader.ExpectEnd() || !IsValidUserSyncModuleName(parsed.ModuleName)) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncResultPayload(const ModSyncResultMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || message.Result >= static_cast<uint8_t>(ModSyncResultCode::Count)) {
+				return false;
+			}
+			std::string normalizedDetail;
+			if (!NormalizeSyncDetail(message.Detail, normalizedDetail)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU8(message.Result) || !writer.WriteDigest(message.HostManifestDigest) || !writer.WriteString(normalizedDetail, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncResultPayload(std::span<const uint8_t> payload, ModSyncResultMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncResultMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadU8(parsed.Result) || parsed.Result >= static_cast<uint8_t>(ModSyncResultCode::Count) || !reader.ReadDigest(parsed.HostManifestDigest) || !reader.ReadString(parsed.Detail, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeModSyncProgressPayload(const ModSyncProgressMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || message.SessionId == 0 || message.FilesVerified > message.FilesTotal || message.FilesTotal > c_MaxSyncTotalFiles || message.BytesVerified > message.BytesTotal || message.BytesTotal > c_MaxSyncTotalBytes) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU32(message.SessionId) || !writer.WriteU32(message.FilesVerified) || !writer.WriteU32(message.FilesTotal) || !writer.WriteU64(message.BytesVerified) || !writer.WriteU64(message.BytesTotal)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeModSyncProgressPayload(std::span<const uint8_t> payload, ModSyncProgressMessage& outMessage) {
+			NetReader reader(payload);
+			ModSyncProgressMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic || !reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion || !reader.ReadU32(parsed.SessionId) || parsed.SessionId == 0 || !reader.ReadU32(parsed.FilesVerified) || !reader.ReadU32(parsed.FilesTotal) || !reader.ReadU64(parsed.BytesVerified) || !reader.ReadU64(parsed.BytesTotal) || !reader.ExpectEnd()) {
+				return false;
+			}
+			if (parsed.FilesVerified > parsed.FilesTotal || parsed.FilesTotal > c_MaxSyncTotalFiles || parsed.BytesVerified > parsed.BytesTotal || parsed.BytesTotal > c_MaxSyncTotalBytes) {
+				return false;
+			}
+			outMessage = parsed;
 			return true;
 		}
 

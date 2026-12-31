@@ -1,9 +1,9 @@
 # Cortex Command MP Network Protocol (v1)
 
-> Status: **DRAFT — implemented by Phase 4 (card 4), Phase 5 lockstep slice (card 5), Phase 6 lobby/chat/discovery UX (card 6) and Phase 7 internet/tournament hardening + dedicated host (card 7)**. Normative
+> Status: **DRAFT — implemented by Phase 4 (card 4), Phase 5 lockstep slice (card 5), Phase 6 lobby/chat/discovery UX (card 6), Phase 7 internet/tournament hardening + dedicated host (card 7) and Phase 8 mod/script manifest & verified sync (card 8)**. Normative
 > wire specification for the versioned transport/handshake foundation, the lockstep match-control
-> protocol and the RTS lobby/chat/discovery protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
-> and `Source/Managers/MultiplayerMan.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
+> protocol, the RTS lobby/chat/discovery protocol and the SHA-256 mod manifest / verified TCP mod sync protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
+> `Source/System/ModManifest.*`, `Source/System/ModSync.*` and `Source/Managers/MultiplayerMan.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
 >
 > **Crossplay note (Phase 5):** `.context/DETERMINISM-GATE.md` is currently **NOT PASSED** (Linux x64 and
 > Android arm64-v8a on-device runs pending). Phase 5 therefore enables **same-platform lockstep only**;
@@ -73,7 +73,7 @@ are never reused.
 | `0x0200-0x02FF` | Control / heartbeat | Implemented (`0x0201-0x0203`) |
 | `0x0300-0x03FF` | Lobby / session | Implemented Phase 6 (`0x0301-0x0303`); `0x0300` remains rejected |
 | `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`) and Phase 7 (`0x0410-0x0414`); `0x0400`, `0x0408-0x040F`, others remain rejected |
-| `0x0500-0x05FF` | Mod sync | Reserved for Phase 8 (rejected) |
+| `0x0500-0x05FF` | Mod manifest / sync | Implemented Phase 8 (`0x0501-0x050E`); `0x0500`, `0x050F-0x05FF` remain rejected |
 | `0x0600-0x06FF` | Diagnostics | Reserved (rejected) |
 | `0x0700-0x07FF` | Chat | Implemented Phase 6 (`0x0701-0x0702`); `0x0700` remains rejected |
 | `0x0800-0xFFFF` | Unassigned | Rejected |
@@ -105,7 +105,25 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x0303` | `LobbyError` | Host -> client typed lobby error (Section 10.3) |
 | `0x0701` | `ChatSend` | Client -> host chat message request (Section 10.4) |
 | `0x0702` | `ChatMessage` | Host -> all/team chat message (Section 10.4) |
+| `0x0501` | `ModManifestRequest` | Manifest summary request (Section 14.2) |
+| `0x0502` | `ModManifestResponse` | Bounded manifest module summary (Section 14.2) |
+| `0x0503` | `ModSyncOffer` | Host -> client opt-in sync offer with module/file counts and overwrite flags (Section 14.3) |
+| `0x0504` | `ModSyncModuleFiles` | Host -> client bounded file list chunk for an offered module (Section 14.3) |
+| `0x0505` | `ModSyncAccept` | Client -> host accepted module bitmask (Section 14.3) |
+| `0x0506` | `ModSyncDecline` | Client -> host explicit decline (Section 14.3) |
+| `0x0507` | `ModSyncChunkRequest` | Client -> host bounded chunk request (Section 14.4) |
+| `0x0508` | `ModSyncChunk` | Host -> client verified chunk bytes (Section 14.4) |
+| `0x0509` | `ModSyncFileComplete` | Client -> host verified file completion/progress (Section 14.4) |
+| `0x050A` | `ModSyncComplete` | Client -> host post-install manifest digest/result (Section 14.5) |
+| `0x050B` | `ModSyncError` | Either direction typed sync abort/error (Section 14.3) |
+| `0x050C` | `ModSyncOverwriteConsent` | Client -> host explicit per-module overwrite consent (Section 14.3) |
+| `0x050D` | `ModSyncResult` | Host -> client final sync result (restart-required or failed) (Section 14.5) |
+| `0x050E` | `ModSyncProgress` | Host -> client bounded progress counters (Section 14.4) |
 
+Phase 8 mod-sync frames (`0x0501-0x050E`) are also accepted on a pending `Handshaking` connection
+when the host admitted the connection for opt-in sync negotiation after a `ModMismatch` handshake
+(AdmissionPolicy.AllowModSync). A `ModMismatch` with sync disabled still fails fast with the typed
+`HandshakeReject(ModMismatch)` whose detail includes `hostDigest=<64 hex>`.
 Phase 5 match-control frames (`0x0401-0x0407`) and Phase 6 lobby/chat frames (`0x0301-0x0303`,
 `0x0701-0x0702`) are only accepted after the connection is `Established`;
 an early control frame is a `ProtocolError`. `NetConnection` validates framing/message IDs and queues
@@ -131,7 +149,12 @@ decode/validate with exact-consumption payload decoders. UDP input bundles remai
 | Activity identity string | 96 bytes |
 | Scenario identity string | 96 bytes |
 | Reject / disconnect detail | 128 bytes |
-| Mod manifest digest | 32 raw bytes |
+| Mod manifest digest | 32 raw bytes (SHA-256 of the active manifest; Section 14.1) |
+| Mod manifest module/file cap | 256 modules / 65536 files per module / 64-byte module name / 512-byte manifest relative path (32 components; sync offers require <=240 bytes/16 components) |
+| Mod sync offer caps | 16 modules; 4096 files/module; 4096 files and 256 MiB total per session; 64 MiB per file; 16 KiB per chunk; 16 file entries per list message; 16 preview entries/module; encoded ModSyncModuleFiles payload <= 2048 bytes; file-list pacing 100 ms/peer |
+| Mod sync pending window | Handshake window extended to 300000 ms while pending; 30000 ms idle timeout; 300000 ms consent/decision window (`c_ModSyncConsentTimeoutMs`) replaces the idle timeout while the client preview is complete in `OfferPending` or the host awaits the client decision after previews are sent; chunk retry 500 ms; result wait 15000 ms |
+| Mod sync rate limits | ChunkRequest bucket burst 64 / 128 per second per peer; mod-sync control bucket burst 64 / 64 per second per peer |
+| ManifestResponse summary cap | 32 modules per message (extra modules set truncated flag bit0); per-module summary cap 65536 files / 4 GiB bytes (separate from and larger than sync-offer caps; stock `Data/Base.rte` 4418 files / 183,550,055 bytes is valid) |
 | Max control payload / frame | 65536 / 65542 bytes |
 | Max TCP reassembly buffer | 69638 bytes |
 | Rate limit (per connection, inbound frames) | burst 128 tokens, refill 240 frames/second |
@@ -162,7 +185,7 @@ offset  size  field
 ...     ...   activityName       str16 (<= 96)
 ...     ...   scenarioName       str16 (<= 96)
 ...     ...   playerName         str16 (<= 24)
-...     32    modManifestDigest  bytes[32]          // placeholder: 32 zero bytes until Phase 8
+...     32    modManifestDigest  bytes[32]          // SHA-256 active-module manifest digest (Section 14.1)
 ...     8     clientNonce        u64
 ```
 
@@ -230,8 +253,11 @@ with a typed reason, in this deterministic order:
 7. `policy.CurrentPlayerCount >= policy.MaxPlayers` -> `Full`.
 8. `policy.PasswordRequired` -> `PasswordRequired`.
 
-The mod-manifest digest field is a stable 32-byte placeholder (all zero) in Phase 4; Phase 8 replaces
-the placeholder with the SHA-256 content manifest digest without changing the field width/position.
+The 32-byte mod-manifest digest field carries the Phase 8 SHA-256 active-module content manifest
+digest (`Source/System/ModManifest.*`, Section 14.1), computed after data modules load. It replaced the
+Phase 4 zero placeholder without changing the field width/position; codecs still round-trip arbitrary
+32-byte digests. With `AllowModSync=false` a mismatch is a typed fail-fast `ModMismatch` reject; with
+`AllowModSync=true` the connection stays in `Handshaking` and may complete opt-in sync (Section 14.3).
 Identity strings are compared byte-for-byte after UTF-8 validation/control stripping.
 
 ## 6. Connection and session state machines
@@ -365,7 +391,7 @@ offset  size  field
 7       1     totalSlots         u8  (2..16)
 8       4     seed               u32 (must equal SimConfig.SeedOffset)
 12      22    simConfig          bytes[22] (SimConfig::Encode fixed layout)
-34      32    modManifestDigest  bytes[32] (zeros placeholder until Phase 8)
+34      32    modManifestDigest  bytes[32] (host active-module manifest SHA-256; Section 14.1)
 66      4     matchStartTick     u32 (0 in Phase 5)
 70      ...   activityType       str16 (<=96)
 ...     ...   activityName       str16 (<=96)
@@ -660,7 +686,7 @@ offset  size  field
 ...     ...   activityType       str16 (<= 96)
 ...     ...   activityName       str16 (<= 96)
 ...     ...   scenarioName       str16 (<= 96)
-...     32    modManifestDigest  bytes[32] (all zero placeholder until Phase 8)
+...     32    modManifestDigest  bytes[32] (host active-module manifest SHA-256; Section 14.1)
 ```
 - No secrets are carried. Responses are rate-limited (token bucket, burst 32 / refill 16 per second).
   Browsers dedupe hosts by address + game port and cap the discovered host list (32); discovered host
@@ -850,7 +876,7 @@ messages remain as in Section 8.9.
 
 - No resync/rejoin mid-match and no hot-join; no live spectator semantics (Phase 10); password
   challenge-response (Phase 9; GUI password field inactive until then, typed PasswordRequired tested
-  via headless role); mod sync (Phase 8); no UPnP/NAT-PMP (Phase 9; `EnableUPnP` setting
+  via headless role); no UPnP/NAT-PMP (Phase 9; `EnableUPnP` setting
   reserved/persisted default false); only `NetworkCompatible` activity presets whose scene matches and
   `GAScripted` excluded until audited; Phase 5 restrictions (buy/inventory modal disabled, same `-seed`
   required, crossplay deferred until determinism gate PASS) still apply.
@@ -923,6 +949,14 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   rejected-join state, password value not logged), connect timeout typed failure, and `client-hold`
   observing the host close after the Full reject. Scenarios are isolated by port/settings directory and
   run concurrently with generous startup budgets.
+- Phase 8 checks (`-netselftest --manifest --modsync`, included by default): SHA-256 FIPS 180-4
+  vectors (empty/"abc"/two-block/1,000,000 'a'/55-56-57-64 zero boundaries, hex conversion), manifest
+  canonical ordering/digest stability/order independence/one-byte change/volatile exclusions/diff
+  summary, new mod-sync codec round-trips and truncated/trailing/bounds rejects, path/module/chunk
+  validation vectors, and real modular staging/install filesystem vectors as detailed in Section 14.5.
+  `Tools/net_modsync_test.py` (run by `scripts/build.ps1 -RunTests`) additionally verifies loopback
+  mismatch reject, decline, accept/install/enable/staging cleanup, overwrite consent refusal/acceptance,
+  and unchanged official `Data/` tree hash.
 
 ## 12. Change control
 
@@ -1109,7 +1143,9 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   Flags: `-port <1..65535>`, `-maxplayers <2..16>` (human peer cap only; never changes slots),
   `-net-slots <2..16>` (total logical slots; default 16 for dedicated `-host`; humans <= slots),
   `-activity <type> <preset> <scenario>`, `-autostart`, `-net-log <path>`, `-net-record-input <path>`,
-  `-require-encryption`, `-net-replay <path>`.
+  `-require-encryption`, `-net-replay <path>`. Phase 8 adds `-net-sync-mods` (host opt-in verified sync),
+  `-net-modsync-test <role>` (headless loopback mod-sync test, conflicts with `-host`/`-net-host`/
+  `-net-lobby-test`) and `-netselftest --manifest --modsync` (Phase 8 selftest flags; checks are on by default).
   `-maxplayers`/`-net-slots` parsing is order-independent and behaves identically in either order: an
   explicit `-net-slots` below `-maxplayers`/`-net-humans` is rejected as humans > slots (for example
   `-net-slots 4 -maxplayers 8` and `-maxplayers 8 -net-slots 4` both fail), while without an explicit
@@ -1162,5 +1198,331 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   Results are recorded in `.context/NET-LOAD-RESULTS.md`.
 - `Tools/net_lockstep_test.py --dedicated-host` launches the dedicated host and ordinary `-net-join`
   clients (`--record-replay <path>` records the host input log and verifies `-headless -net-replay`);
-  `scripts/build.ps1 -RunTests` runs `-netselftest --fuzz`, a short `net_fuzz.py` smoke, a direct
-  lockstep smoke, a dedicated-host + record/replay smoke, and lobby smoke (`--timeout 240`).
+  `scripts/build.ps1 -RunTests` runs `-netselftest --fuzz --manifest --modsync`, a short `net_fuzz.py`
+  smoke, a direct lockstep smoke, a dedicated-host + record/replay smoke, lobby smoke (`--timeout 240`)
+  and the Phase 8 `Tools/net_modsync_test.py` smoke (`--timeout 300`).
+
+## 14. Phase 8 mod/script manifest & verified sync
+
+Phase 8 adds a deterministic SHA-256 content manifest over active data modules and an explicit opt-in,
+host-initiated, verified TCP mod sync for non-official modules. No wire bytes change for existing
+handshake/StartConfig/discovery layouts; only the 32-byte digest contents are now real. All sync
+strings/paths/bounds are untrusted input and fail closed (DR-SEC-1).
+
+### 14.1 Manifest format, canonicalization and cache
+
+- Vendored implementation: `external/sources/sha256/` (public-domain/0BSD `amosnier/sha-2`, pinned
+  commit `565f65009bdd98267361b17d50cddd7c9beb3e6c`; provenance/license in its `README.md`,
+  `Licences/sha-256.txt`). Wrapped by `RTE::Sha256` (`Source/System/Sha256.{h,cpp}`) and selected by
+  `--manifest`/`--modsync` (both always enabled by default in `-netselftest`; flags accepted);
+  FIPS 180-4 vectors are verified. No platform crypto and no custom crypto beyond this vetted standard
+  implementation (Monocypher is Phase 9 and separate). Cache format version `c_ManifestVersion = 1`.
+- **Active modules** (`Source/System/ModManifest.*`): loaded official Data modules (`Data/<name>.rte`)
+  plus enabled non-official modules (`Mods/<name>.rte`) that are loaded in `PresetMan` or present on
+  disk and not disabled in `SettingsMan` (`IsModDisabled`). Generated userdata/save modules
+  (`UserScenes.rte`, `UserSavedGames.rte`, `UserSavesConquest.rte`, any module flagged `IsUserdata()` /
+  `IsModuleUserdata()`) are excluded. Module directories are enumerated by exact module name sorted
+  byte-wise; official and user kinds are distinct.
+- **Files**: recursive regular files under each module directory, sorted by canonical module-relative
+  path (UTF-8 byte order), using generic `/` separators (no leading slash, backslashes normalized).
+  Symlinks/reparse points are never followed or recorded. Volatile files are excluded: any path
+  component starting with `.` (hidden dirs/files including `.DS_Store`, `.git`, `.staging`),
+  `Thumbs.db`, `desktop.ini`, `!NEW`, and filenames ending `.log` (case-insensitive). Files without
+  such exclusions are included in full (no `asset_manifest.txt` reuse). Limits: 64-byte module name,
+  512-byte manifest relative path, 32 path components, 65536 files per module, 256 modules; exceeding
+  a limit fails the manifest computation (never truncates silently). Sync offers only include user
+  module files that additionally satisfy the tighter transfer caps (<=240-byte path, <=16 components).
+- **Module digest** (`ComputeModuleDigest`): SHA-256 over:
+  `"CCCMOD\0" || u32 manifestVersion || u8 kind (0 official, 1 user) || str16 moduleName ||
+  u32 fileCount || repeated fileCount times { str16 relativePath || u64 length LE || bytes[32] fileSHA256 }`,
+  where `str16` here is `u16 byte length LE + UTF-8 bytes`, file order is the sorted path order.
+- **Overall manifest digest** (`ComputeManifestDigest`): SHA-256 over:
+  `"CCCMAN\0" || u32 manifestVersion || u32 moduleCount || repeated moduleCount times
+  { u8 kind || str16 moduleName || bytes[32] moduleDigest || u32 fileCount || u64 totalBytes LE }`,
+  modules sorted by `(moduleName byte order, kind)`. Digests are 32 raw bytes; hex is diagnostics only.
+- **Cache**: `Userdata/modmanifest.cache` (binary; magic `CCMC`, version, per-module kind/name/digest
+  and per-file path/size/mtime/SHA-256). On load, cached hashes are reused only when the active module
+  set and every file's path/size/mtime match the filesystem walk; any difference (or corrupt/missing
+  cache, module add/remove/change, truncated/tampered/trailing bytes) recomputes affected modules.
+  Writes are atomic (unique temp file + rename); concurrent processes tolerate rename/read races and
+  fall back to the freshly computed manifest. Cache mtime itself is never hashed; cache invalidation
+  metadata (file size/mtime) is not part of any digest. Digests depend only on module names/kinds,
+  relative paths, sizes and file bytes (deterministic across Windows/Linux/Android). The cache is a
+  local-trust optimization (a local attacker able to modify both `Mods/` and `Userdata/` already
+  controls the local install); integrity is re-established against peer digests during sync.
+  Force refresh: `MultiplayerMan::RefreshModManifest(true)`. Cache cap is 256 modules / 65536 files
+  per module, aligned with `ModManifest::c_MaxModules`/`c_MaxFilesPerModule`.
+- **Handshake/StartConfig/discovery wiring**: `HandshakeRequest.ModManifestDigest`,
+  `AdmissionPolicy.ModManifestDigest`, `StartConfig.ModManifestDigest`, and
+  `DiscoveryResponse.ModManifestDigest` all carry the local overall digest computed after data modules
+  load (`MultiplayerMan` ensures it on Start/join; pre-flight scans use the cache). Replay paths do not
+  require a live manifest.
+- **Mismatch status/diff**: host admission compares digests at handshake. Without sync
+  (`AllowModSync=false`) the host sends `HandshakeReject(ModMismatch)` with detail
+  `handshake rejected: ModMismatch hostDigest=<64 hex>` (<=128 bytes); the client maps this to
+  `LobbyFailureReason::ModMismatch` and records a bounded mismatch summary (`LobbySnapshot.ModMismatchDetail`,
+  `ModMismatchCount`, `LocalManifestDigest`; host records per-peer mismatch lines on its lobby snapshot).
+  Module/file-level `Diff(local, remote)` produces added/removed/changed/resized summaries for UI
+  (`Format()` bounded; never includes file contents).
+
+### 14.2 Manifest summary messages (`0x0501`, `0x0502`)
+
+All Phase 8 payloads start with `[u32 magic][u16 protocolVersion]` (`CCNP`, version 1), use fixed-width
+LE fields, validate exact payload consumption, and reject invalid module names/relative paths using
+`ModSync` validation rules (single-component `.rte` module names <=64 bytes; relative paths <=240
+bytes/16 components; no absolute/drive/UNC/`..`/control/Windows-invalid/reserved components).
+
+- `ModManifestRequest` (`0x0501`, 11 bytes): `[magic][version][u32 requestId][u8 flags=0]`.
+- `ModManifestResponse` (`0x0502`): `[magic][version][u32 requestId][u32 manifestVersion=1][u8 flags]
+  [32 overallDigest][u8 moduleCount]` then `moduleCount` entries
+  `[u8 kind (0 official, 1 user)][str16 name <=64][32 moduleDigest][u32 fileCount][u64 totalBytes]`.
+  `flags` bit0 = truncated (more than 32 modules; only allowed when moduleCount==32); only bit0 allowed.
+  Module names unique case-insensitively; `manifestVersion` must be 1; fileCount <= 65536; totalBytes <=
+  4 GiB (`c_MaxManifestSummaryFilesPerModule` / `c_MaxManifestSummaryBytesPerModule`, matching the
+  manifest scan limits and never the tighter sync-offer caps); payload <= 65536 bytes. Manifest
+  summaries describe full active modules (including large stock official modules) and are not limited
+  by sync transfer caps; only offered user modules are checked against the offer caps in 14.3.
+
+### 14.3 Sync negotiation and consent (`0x0503`-`0x0506`, `0x050B`, `0x050C`)
+
+Host sync is opt-in per session: `-net-sync-mods` CLI, `LobbyHostConfig.AllowModSync`, or
+`MultiplayerMan::SetModSyncEnabled(true)`. With it enabled and a mismatched handshake, the host keeps
+the TCP connection in `Handshaking` (`NetConnection::IsModSyncPending()`; policy
+`AdmissionPolicy.AllowModSync=true`) instead of rejecting immediately; the peer is never added to the
+lobby roster until/unless a later matching handshake succeeds. The pending window extends the
+handshake timeout to 300 s with a 30 s inactivity timeout (`c_ModSyncIdleTimeoutMs`); truthy sync
+frames extend the window and reset the idle timer. Once the consent UI is actionable (client:
+`OfferPending` with every offered module's preview complete; host: offer previews sent and awaiting
+the client decision), the 30 s idle window is replaced by a 300 s consent/decision window
+(`c_ModSyncConsentTimeoutMs`) with the pending handshake extended 5 s beyond it, so a user can read
+the preview list before Accept/Decline; an abandoned decision still fails with
+`ModSyncError(Timeout)` ("mod sync consent timeout"). Handshakes without an active offer/preview
+still time out at the 30 s idle window.
+
+1. Host sends `ModManifestRequest(requestId=1)` to the client.
+2. Client responds `ModManifestResponse` with its summary (and records host mismatch state).
+3. Host diffs its active manifest against the client summary. Only host **user** modules (never
+   official Data) that the client lacks or has with a different digest are offered. Official module
+   differences or extra client-only user modules cannot be repaired by host sync and are rejected
+   BEFORE any offer/install with `ModSyncError(NoSyncableModules)` (pre-reject avoids installing then
+   failing the post-sync digest; truncated >32-module summaries still rely on the post-sync digest
+   check for the unlisted remainder). Limits (16 modules, 4096 files, 256 MiB total, 64 MiB/file) are
+   enforced; exceeding them yields `ModSyncError(LimitsExceeded)` and the pending connection closes
+   (fail closed; a manifest summary never fails the whole response because of a large non-syncable
+   file, while an offered module exceeding the sync file cap yields `LimitsExceeded`). Host
+   manifest-response encode/send failures are logged and never silently ignored
+   (`manifest_response_error` with stage encode/send); the client distinguishes `failed to encode
+   ManifestResponse` from `failed to send ManifestResponse`. The host sends its own `ModManifestResponse`
+   (requestId 0) for client diff UI, then `ModSyncOffer`:
+   `[magic][version][u32 sessionId!=0][u32 offerId!=0][32 hostDigest][32 clientDigest][u32 totalFiles]
+   [u64 totalBytes][u8 moduleCount 1..16]` then per module `[u8 kind=1 (user)][str16 name]
+   [32 moduleDigest][u32 fileCount][u64 totalBytes][u8 flags (bit0 overwriteNeeded)]`. `totalFiles` and
+   `totalBytes` must equal the sums; module names unique case-insensitively (Windows/Android FS
+   safety); `overwriteNeeded` means the client manifest had the same-named user module with a
+   different digest. After the offer and independent of Accept, the host pumps one bounded pre-consent
+   `ModSyncModuleFiles` preview per offered module per poll (`StartIndex=0`, up to 16 entries, actual
+   `TotalCount`, encoded payload <= 2048 bytes; host reduces entry count if long paths exceed the
+   payload cap and the client shows a truncation indicator when rows < TotalCount) so the consent UI
+   can show file paths/sizes before consent; preview messages carry no file contents and do not start
+   transfer. Preview bursts fit the bounded inbound queue: `16 modules * 2048 bytes = 32 KiB` plus
+   the offer/manifest summary stays below `c_MaxInboundQueuedBytes` (64 KiB). The client tracks
+   per-module `PreviewReceived`/`PreviewComplete`; `AcceptModSync` (and the accept send path) rejects
+   until every offered module's preview is complete, and `MultiplayerMenuGUI` disables the
+   Accept/Overwrite buttons and shows `Loading file list...` until `ModSyncSnapshot.PreviewComplete`.
+   `PreviewTruncated` is true only when received preview rows are fewer than `FileCount` (never for a
+   zero-row/unreceived preview). Late previews arriving after Accept/Install are ignored safely.
+   Manifest failures (host or client) fail closed and never substitute a zero digest: client offers
+   are blocked, host `BuildHostRosterAndConfig` fails visibly instead of encoding a zero-digest
+   StartConfig, discovery responses are skipped when the local manifest is unavailable, host
+   completion compares fail closed, and admission forces a reject; mods are not enabled/persisted.
+   Stray mod-sync frames outside a pending sync are ignored/rate-limited and never remove an
+   established/lobby peer; pending-sync control frames use `ModSyncControlLimiter` and must reference
+   the pending session id. Client `HandleClientSyncError` ignores errors whose session id differs
+   from the active non-zero session.
+4. Client (UI prompt `MultiplayerMenuGUI`, or headless role) explicitly decides. Client re-checks its
+   local target `Mods/<module>`: a symlink/reparse target is rejected (`ModSyncError(BadPath)`); an
+   existing target with a case-insensitive name collision is rejected; an existing differing target
+   forces local overwrite-needed even if the host flag was false, and an identical existing target
+   clears it. Accepted modules mask uses bit i for offer module i; overwrite-needed accepted modules
+   also require an explicit `ModSyncOverwriteConsent(sessionId, moduleName, allow=1)` frame per module
+   (`MultiplayerMan::AcceptModSync(true)` or `SetModSyncModuleDecision`). When the host flagged
+   overwrite-needed but the client resolved an identical target (no overwrite needed), the client
+   sends an explicit `allow=1` acknowledgement for that module too (N1) so the host never waits for a
+   consent frame that would not arrive. If nothing is accepted the client sends `ModSyncDecline(sessionId,
+   reason<=128)` and writes no files (`MultiplayerMan::DeclineModSync()`).
+   - `ModSyncAccept` (`0x0505`, 14 bytes): `[magic][version][u32 sessionId!=0][u32 acceptedMask!=0]`;
+     bits `>=16` rejected.
+   - `ModSyncDecline` (`0x0506`): `[magic][version][u32 sessionId!=0][str16 reason<=128]`.
+   - `ModSyncOverwriteConsent` (`0x050C`): `[magic][version][u32 sessionId!=0][str16 moduleName<=64]
+     [u8 allow (0=decline, 1=allow)]`. Host accepts consent only for an offered+accepted module and only
+     once (duplicates ignored); allow=0 drops that module from the accepted set. If no accepted module
+     remains after consent decisions the host sends `ModSyncError(Declined)`.
+   - `ModSyncError` (`0x050B`, either direction): `[magic][version][u32 sessionId][u8 code (0..16)]
+     [str16 detail<=128]`; codes: 0 None, 1 NoSyncableModules, 2 LimitsExceeded, 3 BadRequest, 4 BadPath,
+     5 NotOffered, 6 ConsentRequired, 7 SessionMismatch, 8 FileHashMismatch, 9 ChunkHashMismatch,
+     10 SizeMismatch, 11 InstallFailed, 12 DigestMismatch, 13 Timeout, 14 Cancelled, 15 Declined,
+     16 InternalError. Receiving an error closes the pending sync (staging cleaned).
+5. After `ModSyncAccept` and all required consents resolve, host sends each accepted module's file list
+   in one or more `ModSyncModuleFiles` (`0x0504`): `[magic][version][u32 sessionId!=0]
+   [str16 moduleName<=64][u32 startIndex][u32 totalCount (1..4096)][u8 flags (bit0 preview)]
+   [u32 count (1..16)]` then `count` entries `[str16 path<=240][u64 size <=64 MiB][32 fileSHA256]`.
+   `startIndex + count <= totalCount`; `totalCount` equals the offered module's fileCount; per-message
+   paths unique case-insensitively; chunks arrive in order (`startIndex` must equal the client's
+   received count). Every `ModSyncModuleFiles` frame's encoded payload is <= 2048 bytes
+   (`c_MaxSyncModuleFilesPayloadBytes`); the host reduces the entry count if long paths exceed the
+   cap. The host paces file-list frames to at most one per `c_ModSyncFileListIntervalMs` (100 ms) per
+   peer so a slow client's bounded 64 KiB inbound queue cannot overflow during list transfer. The
+   client enforces total file-count limits, cross-message case-insensitive duplicate rejection, and
+   file/directory prefix conflicts. Pre-consent preview messages set `flags` bit0, `startIndex=0`,
+   `count<=16`, payload <=2048 bytes, are sent independently of Accept, complete per-module preview
+   state, and are ignored safely when arriving after Accept/Install.
+
+### 14.4 Chunk transfer and verification (`0x0507`-`0x0509`, `0x050E`)
+
+- `ModSyncChunkRequest` (`0x0507`): `[magic][version][u32 sessionId!=0][str16 moduleName][str16 path]
+  [u64 offset][u32 length]`; length 1..16384; `offset + length <= 64 MiB` (checked again against the
+  actual offered file size). Client requests sequentially from offset 0, one chunk in flight; retries
+  the identical request every 500 ms while waiting (never writes out of range). Duplicate retries are
+  safe: the host caches the last chunk response keyed by (session, module, path, offset, length) and
+  returns identical bytes/hash for a repeat request; the client's duplicate check (session/module/
+  path/offset/length/hash identity) runs BEFORE the Transferring gate so an identical already-applied
+  duplicate chunk is ignored in `Transferring`, `Installing`, and `CompletedRestartRequired` (a
+  retried final-chunk duplicate can arrive after `CompleteClientSync`), while a mismatched
+  hash/offset/bytes or a non-matching chunk is still rejected (hash-verified duplicate bytes; a
+  tampered duplicate hash fails closed).
+- Host validates module/path against its offered+accepted+consented file list (never reads `Data/`),
+  enforces a per-peer ChunkRequest bucket (burst 64, refill 128/s), reads a bounded chunk from
+  `Mods/<module>/<path>` rejecting symlinks/reparse components/out-of-range/large files, and replies
+  `ModSyncChunk` (`0x0508`): `[magic][version][u32 sessionId!=0][str16 moduleName][str16 path]
+  [u64 offset][u32 length 1..16384][length bytes][32 chunkSHA256]`.
+- Client rejects unexpected session/path/offset/length (`SizeMismatch`), verifies the per-chunk
+  SHA-256 before writing into `Mods/.staging/<sessionHex>/<module>/<path>` (sequential append under a
+  safely created, non-symlink directory tree), then on the final chunk verifies the complete file size
+  and SHA-256 (`FileHashMismatch` on mismatch). Zero-byte files are declared and staged as concrete
+  empty files (created during `PrepareFile`, verified size 0 + empty SHA-256 by `FinishFile` and
+  included in the module digest/install). Only after per-file verification does the client send
+  `ModSyncFileComplete` (`0x0509`): `[magic][version][u32 sessionId!=0][str16 moduleName][str16 path]
+  [32 fileSHA256]` (host checks it equals its offered file hash and ignores duplicate completions;
+  progress is counted as verified files/bytes). Host emits `ModSyncProgress` (`0x050E`):
+  `[magic][version][u32 sessionId!=0][u32 filesVerified][u32 filesTotal][u64 bytesVerified]
+  [u64 bytesTotal]` with `verified <= total` and totals within limits.
+- `ClientStaging::Begin` always starts from a fresh empty session directory (stale non-empty session
+  dirs are removed safely; symlinks/reparse fail closed); the host seeds session ids uniquely per
+  process; startup/reset `SweepStaleStaging` is bounded and age-gated: only plain directories under
+  `Mods/.staging` whose `last_write_time` is older than `c_StaleStagingAgeSeconds` (3600 s) are
+  removed, the caller's active session id directory is always skipped, stat/enumeration errors are
+  skipped (fail closed preserve), and recent directories from another running game process are
+  never deleted.
+- After all files of a module verify, the client re-scans the staged module directory and verifies it
+  contains exactly the expected file set/sizes/hashes AND directory set (fail closed on symlinks/
+  reparse points, extra or missing files, unexpected empty/extra directories, or non-canonical
+  paths), rebuilds the canonical module digest and compares it with the offered module digest
+  (`DigestMismatch` on mismatch). Only then does it install atomically into `Mods/<module>`
+  (`ClientStaging::FinalizeModule`): a target must be a plain directory or regular file (symlinks/
+  reparse/other types fail closed); if the target is an identical-content directory it is left and
+  reported `OkSameContent`; if differing and overwrite consent was not granted it returns
+  `RequiresOverwriteConsent` without touching the target; with consent the old directory OR regular
+  file is renamed to a backup OUTSIDE the staging cleanup root
+  (`Mods/.backup/<sessionHex>/<module>.backup`), the staged directory renamed into place, and the
+  backup removed on success (directory trees via safe recursive removal, regular-file backups via
+  `fs::remove`, no residue). If install fails the backup is restored; if restore itself fails the
+  backup is retained (never deleted by session cleanup) and its path is surfaced in the error.
+  Official `Data/` is never a target (module names equal to official modules and paths outside
+  `Mods/` are rejected; module names colliding case-insensitively are rejected in manifest
+  summaries, offers, client accept, staging and target install). Path validation rejects
+  hidden/volatile components consistent with manifest exclusions, reserved names (`CON`, `PRN`,
+  `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0-9`, `LPT0-9`), C1 controls, backslashes and non-portable
+  names. Case-insensitive child checks fail closed on parent stat/permission errors and when the
+  4096-entry enumeration cap is reached before the directory ends (missing parent has no children).
+  Declines/errors/failures remove the session staging directory (bounded, refusing
+  symlinks/reparse) and leave prior target content untouched; staging is under `Mods/.staging/` and
+  excluded from manifests. Module/module root/Mods entries use shared `IsSymlinkOrReparse` (symlink
+  status + Windows `FILE_ATTRIBUTE_REPARSE_POINT`) and enumeration errors fail closed (never follow
+  junctions; only explicit missing-module races are skipped).
+- Memory/bounds: each frame is bounded by the 64 KiB control cap; chunk bytes <= 16 KiB; at most one
+  in-flight chunk per client; host reads only requested bounded chunks; no unbounded allocation.
+
+### 14.5 Completion and reload fallback (`0x050A`, `0x050D`)
+
+- After all accepted modules are verified and installed, the client removes staging, temporarily
+  enables each synced module in memory (`SettingsMan::EnableMod`, case-insensitive module map),
+  recomputes its manifest (cache reuses unchanged official modules), and validates that every
+  installed module is present with its offered digest and that the overall digest equals the host
+  offer digest. Only after validation does it persist `UpdateSettingsFile()` and send `ModSyncComplete`
+  (`0x050A`): `[magic][version][u32 sessionId!=0][u8 result (0 ok, 1 failed)][32 newManifestDigest]
+  [str16 detail<=128]`. On manifest refresh/validation failure the prior disabled-map entries are
+  restored (nothing newly enabled/persisted) and the failure detail states clearly that the installed
+  files remain under `Mods/` (restart/cleanup required).
+- Host recomputes/compares its manifest digest: mismatch yields `ModSyncError(DigestMismatch)`; a
+  matching digest yields `ModSyncResult` (`0x050D`): `[magic][version][u32 sessionId!=0][u8 result
+  (0 RestartRequired, 1 Failed)][32 hostDigest][str16 detail<=128]` with detail
+  `"mods installed; restart and rejoin"`, then the host requests disconnect and keeps the connection
+  in `Closing` until pending result/disconnect bytes flush (bounded by the closing timeout) without
+  admitting the slot (never an unconditional immediate close that could drop the result frame).
+  **Reload fallback**: in-process `PresetMan::LoadAllDataModules()` while in the lobby is
+  intentionally not attempted in Phase 8 (not verified safe with live menu/UI pointers); the client
+  shows `"Mods installed; restart and rejoin"` and the host keeps its lobby/slot policy. The client
+  marks the sync state `CompletedRestartRequired` (`RestartRequired=true`) after the verified install;
+  if the host result frame is lost the client still transitions to that state after a bounded 15 s
+  wait, and a connection close while `Installing` with installed modules resolves as
+  `CompletedRestartRequired` (not generic Failed). Client `ModSyncState` values: Idle,
+  WaitingForOffer, OfferPending, Transferring, Installing, CompletedRestartRequired, Declined, Failed.
+- If the client's post-install digest still differs (e.g. extra mods/official data mismatch not caught
+  by the pre-offer check), the host rejects with `DigestMismatch`; nothing is admitted. Module-level
+  vs file-level diff: the wire summary carries module digests/counts/bytes; `Diff(uint32)` reports
+  module-level additions/removals/changes and computes file-level details only when full manifests
+  are available locally (summary-only remote modules report module-level changes).
+- UI: `MultiplayerMenuGUI` Room screen shows per-peer mismatch summary/diff (also in the Error state)
+  and, for a client offer, a touch/mouse-operable overlay (module list with file counts/sizes/overwrite
+  tags plus bounded pre-consent file path/size preview lines with truncation indicator; while the
+  preview list is loading it shows `Loading file list...` and disables Accept/Overwrite; Accept/Decline,
+  an explicit Overwrite toggle reset on every new offer/screen transition, progress counters, error and
+  restart/rejoin result; Back/Esc/Leave declines an offer and cleans staging). HostSetup has an
+  `AllowModSync` touch/mouse toggle (`ButtonAllowModSync` + explanation label in
+  `MultiplayerMenuGUI.ini`, copied into `LobbyHostConfig.AllowModSync`; equivalent to `-net-sync-mods`).
+  Host UI shows sync status/outcome in the room status/info labels. No transport headers are included
+  by the menu.
+- Headless/test tooling: `-net-modsync-test <role>` (validated early against allowed roles: `host`,
+  `host-nosync`, `client-expect-mismatch`, `client-expect-manifest-fail`, `client-decline`,
+  `client-accept`, `client-accept-overwrite`, `client-decline-overwrite`) is driven by
+  `Tools/net_modsync_test.py` using isolated per-side working directories (Data junction/symlink +
+  separate `Mods/`/`Userdata/`), temp settings, loopback only, and verifies Data tree hash unchanged
+  (or explicitly prints SKIP with `--skip-data-hash`); host/client pass lines include equal manifest
+  digests; the synced host module includes a zero-byte file. `-net-sync-mods` requires host mode
+  (`-net-host`/`-host`) and fails early otherwise; manifest-failure role verifies a local manifest
+  error fails visibly before a zero-digest handshake. `--manifest` and `--modsync` flags are accepted
+  for forward compatibility but both self-test groups are always enabled by default in `-netselftest`
+  (selective disable is not implemented; documented always-on). `-netselftest --manifest --modsync`
+  covers SHA-256 FIPS vectors, canonical manifest ordering/digest stability/one-byte change, volatile
+  exclusions, diff summary, manifest summary scale/limits (stock Base.rte 4418 files/183,550,055 bytes
+  and max 65536/4 GiB accepted; >limits/version/flags/case-duplicate rejected), all Phase 8 message
+  codecs (round-trip/truncation/trailing/bounds/unknown codes), path/module validation rejects
+  (`../x`, `C:\x`, `/abs`, `//server`, `a/../../b`, `a//b`, `.`, hidden/volatile, C1 controls,
+  reserved names incl. CONIN$/COM0/LPT0, trailing dot/space, control/invalid chars, too long/deep,
+  case collisions), chunk range/hash validation, cache round-trip/corrupt/truncated/trailing
+  rejection, and real filesystem staging/install vectors (official-target refusal,
+  traversal/oversize/duplicate paths, wrong chunk hash, non-sequential offsets, truncated file,
+  zero-byte file, stale staging cleanup, extra staged file rejection, unexpected empty/extra staged
+  directory rejection, age-gated stale-staging sweep preserving recent and active-session directories,
+  regular-file target overwrite with clean file-backup removal, missing-parent case-insensitive child
+  check, 4096-entry scan-cap fail-closed child check, chunk duplicate identity helper vectors,
+  file/module digest mismatch, overwrite consent
+  requirement/refusal/acceptance, backup outside staging, same-content install, host chunk read
+  rejects, cleanup; Phase 8 wire cap vectors cover 16-entry list/preview caps and the 2048-byte
+  `ModSyncModuleFiles` payload cap plus the preview burst queue-bound check). Mod-sync loopback
+  scenarios also assert the client reports a non-empty pre-consent preview list before Accept.
+- Planned PC<->Android sync verification: Android uses the same Meson/CMake-built code; the Android
+  on-device checklist is to install a debug APK, place a test mod in the app `Mods/` on a desktop host
+  sharing a LAN, join from Android, accept the offer, confirm `Mods/<module>` under app storage, equal
+  manifest digest, unchanged Data, and restart/rejoin. This cannot be executed in the Windows-only
+  Phase 8 local session and is recorded as pending manual/device evidence.
+
+## 15. Change control (Phase 8 addendum)
+
+- Phase 8 fills the previously reserved `0x0500-0x05FF` range (`0x0501-0x050E`); `0x0500`,
+  `0x050F-0x05FF` and `0x0800-0xFFFF` remain rejected. Reserved ranges are filled only by updating this
+  document and the Phase cards; unknown IDs remain rejected until assigned.
+- The 32-byte mod manifest digest field widened in meaning only (zero placeholder -> SHA-256 active
+  manifest digest); layout/position unchanged, existing handshake/StartConfig/discovery codecs keep
+  working for arbitrary 32-byte digests. Phase 4-7 payload layouts are unchanged; Phase 8 additions are
+  additive within protocol version 1.

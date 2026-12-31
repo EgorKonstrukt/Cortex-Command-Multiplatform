@@ -843,6 +843,9 @@
     <ClInclude Include="Source\System\NetConnection.h" />
     <ClInclude Include="Source\System\NetLog.h" />
     <ClInclude Include="Source\System\NetSelfTest.h" />
+    <ClInclude Include="Source\System\Sha256.h" />
+    <ClInclude Include="Source\System\ModManifest.h" />
+    <ClInclude Include="Source\System\ModSync.h" />
     <ClInclude Include="Source\System\InputScript.h" />
     <ClInclude Include="Source\System\SimConfig.h" />
     <ClInclude Include="Source\System\System.h" />
@@ -1416,6 +1419,13 @@
     <ClCompile Include="Source\System\NetConnection.cpp" />
     <ClCompile Include="Source\System\NetLog.cpp" />
     <ClCompile Include="Source\System\NetSelfTest.cpp" />
+    <ClCompile Include="Source\System\Sha256.cpp" />
+    <ClCompile Include="Source\System\sha256_impl.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+    </ClCompile>
+    <ClCompile Include="Source\System\ModManifest.cpp" />
+    <ClCompile Include="Source\System\ModSync.cpp" />
     <ClCompile Include="Source\System\InputScript.cpp" />
     <ClCompile Include="Source\System\SimConfig.cpp" />
     <ClCompile Include="Source\System\System.cpp" />

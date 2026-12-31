@@ -34,6 +34,7 @@ namespace RTE {
 		bool AutoStart = false; //!< Dedicated host starts the lobby match once configured clients are connected.
 		bool RequireEncryption = false; //!< `-require-encryption` placeholder (fails closed until Phase 9).
 		std::string InputLogPath; //!< `-net-record-input <path>` host input log output path.
+		bool AllowModSync = false; //!< Phase 8 `-net-sync-mods`: host offers explicit opt-in verified mod sync on digest mismatch.
 	};
 
 	/// Per-slot roster metadata exposed to NetGameActivity (no transport types).
@@ -111,6 +112,51 @@ namespace RTE {
 		std::array<LobbySlotInfo, Players::MaxPlayerCount> Slots{};
 		LobbyFailureReason Failure = LobbyFailureReason::None;
 		std::string ErrorDetail;
+		// Phase 8 manifest/mismatch status.
+		std::string LocalManifestDigest; //!< Local active-module SHA-256 digest (hex).
+		uint32_t ModMismatchCount = 0; //!< Observed peer manifest mismatches this lobby/session.
+		std::string ModMismatchDetail; //!< Bounded per-peer mismatch summary/diff text.
+	};
+
+	/// Phase 8 mod-sync UI state (host offers; client accepts/declines and transfers).
+	enum class ModSyncState : uint8_t {
+		Idle = 0,
+		WaitingForOffer,
+		OfferPending,
+		Transferring,
+		Installing,
+		CompletedRestartRequired,
+		Declined,
+		Failed
+	};
+
+	struct ModSyncModuleInfo {
+		std::string Name;
+		bool OverwriteNeeded = false;
+		bool Accepted = false;
+		bool Decided = false;
+		uint32_t FileCount = 0;
+		uint64_t TotalBytes = 0;
+		std::string DigestHex;
+		std::vector<std::string> PreviewFiles; //!< Bounded pre-consent file list lines (path + size), max 16 entries.
+		bool PreviewTruncated = false; //!< True when received PreviewFiles show only the first entries of FileCount.
+		bool PreviewComplete = false; //!< True once this module's pre-consent preview file list has been received.
+	};
+
+	struct ModSyncSnapshot {
+		ModSyncState State = ModSyncState::Idle;
+		bool IsHost = false;
+		bool OfferActive = false;
+		uint32_t SessionId = 0;
+		uint32_t FilesTotal = 0;
+		uint32_t FilesCompleted = 0;
+		uint64_t BytesTotal = 0;
+		uint64_t BytesCompleted = 0;
+		std::vector<ModSyncModuleInfo> Modules;
+		std::string StatusText;
+		std::string ErrorDetail;
+		bool RestartRequired = false;
+		bool PreviewComplete = false; //!< Client: every offered module's pre-consent preview list has been received; Accept is gated on this.
 	};
 
 	/// Host lobby setup configuration (password is in memory only; never logged or persisted).
@@ -129,6 +175,7 @@ namespace RTE {
 		bool AutoStart = false; //!< Dedicated host autostarts when configured clients connect.
 		bool RequireEncryption = false; //!< `-require-encryption` preserved into launch config (fails closed until Phase 9).
 		std::string InputLogPath; //!< `-net-record-input <path>` preserved into launch config.
+		bool AllowModSync = false; //!< Phase 8: host offers opt-in verified mod sync to mismatched clients.
 	};
 
 	/// Client join configuration.
@@ -248,6 +295,14 @@ namespace RTE {
 			uint64_t BytesSent = 0;
 			uint64_t BytesReceived = 0;
 			uint64_t ReplayFinalHash = 0;
+			// Phase 8 manifest/sync status.
+			bool ModSyncActive = false;
+			uint8_t ModSyncStateValue = 0;
+			bool ModSyncRestartRequired = false;
+			uint32_t ModSyncFilesCompleted = 0;
+			uint32_t ModSyncFilesTotal = 0;
+			uint64_t ModSyncBytesCompleted = 0;
+			uint64_t ModSyncBytesTotal = 0;
 		};
 
 		using LocalInputProvider = std::function<void(uint32_t targetTick, int localSlot, PlayerInputFrame& outFrame)>;
@@ -397,6 +452,36 @@ namespace RTE {
 
 		/// Maps a typed failure reason to a short user-visible string.
 		static const char* LobbyFailureReasonText(LobbyFailureReason reason);
+#pragma endregion
+
+#pragma region Phase 8 Mod Manifest & Verified Sync API
+		/// Recomputes (or loads cached) the active-module manifest now. forceRecompute ignores the cache.
+		void RefreshModManifest(bool forceRecompute = false);
+
+		/// Gets the local active-module SHA-256 digest as 64 lowercase hex characters (empty before first computation).
+		std::string GetLocalManifestDigestHex() const;
+
+		/// Gets/sets whether this host offers explicit opt-in verified mod sync to mismatched clients.
+		/// Applies to new handshakes/pending offers; existing established connections are unchanged.
+		bool IsModSyncEnabled() const;
+		void SetModSyncEnabled(bool enabled);
+
+		/// Gets the current mod-sync UI snapshot (host offer status or client offer/transfer/progress/result).
+		ModSyncSnapshot GetModSyncSnapshot() const;
+
+		/// Client: accepts the pending host offer. Modules needing overwrite consent are declined unless
+		/// allowOverwrite is true (per-module decisions can be set explicitly before calling Send/this).
+		bool AcceptModSync(bool allowOverwrite = false);
+
+		/// Client: explicitly declines the pending host offer (sends SyncDecline; no files are written).
+		bool DeclineModSync();
+
+		/// Client: sets one offered module's decision while the offer is pending. Overwrite-needed modules
+		/// require overwriteConsent=true to be accepted.
+		bool SetModSyncModuleDecision(const std::string& moduleName, bool accept, bool overwriteConsent);
+
+		/// Human-readable name for a ModSyncState value.
+		static const char* ModSyncStateName(ModSyncState state);
 #pragma endregion
 
 #pragma region Phase 7 Hardening API

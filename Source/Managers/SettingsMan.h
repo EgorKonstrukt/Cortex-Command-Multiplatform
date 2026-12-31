@@ -318,7 +318,60 @@ namespace RTE {
 		/// Gets whether the specified mod is disabled in the settings.
 		/// @param modModule Mod to check.
 		/// @return Whether the mod is disabled via settings.
-		bool IsModDisabled(const std::string& modModule) const { return (m_DisabledMods.find(modModule) != m_DisabledMods.end()) ? m_DisabledMods.at(modModule) : false; }
+		bool IsModDisabled(const std::string& modModule) const {
+			const auto exact = m_DisabledMods.find(modModule);
+			if (exact != m_DisabledMods.end()) {
+				return exact->second;
+			}
+			for (const auto& [entryName, disabled]: m_DisabledMods) {
+				if (entryName.size() == modModule.size()) {
+					bool same = true;
+					for (size_t index = 0; index < entryName.size(); ++index) {
+						unsigned char left = static_cast<unsigned char>(entryName[index]);
+						unsigned char right = static_cast<unsigned char>(modModule[index]);
+						if (left >= 'A' && left <= 'Z')
+							left = static_cast<unsigned char>(left - 'A' + 'a');
+						if (right >= 'A' && right <= 'Z')
+							right = static_cast<unsigned char>(right - 'A' + 'a');
+						if (left != right) {
+							same = false;
+							break;
+						}
+					}
+					if (same) {
+						return disabled;
+					}
+				}
+			}
+			return false;
+		}
+
+		/// Enables a mod in the disabled-mods map (Phase 8 verified sync enables installed mods; persisted on UpdateSettingsFile).
+		/// Matching is case-insensitive on ASCII module names (Windows/Android case-insensitive filesystems).
+		/// @param modModule Module name, e.g. "MyMod.rte".
+		void EnableMod(const std::string& modModule) {
+			for (auto& [entryName, disabled]: m_DisabledMods) {
+				if (entryName.size() == modModule.size()) {
+					bool same = true;
+					for (size_t index = 0; index < entryName.size(); ++index) {
+						unsigned char left = static_cast<unsigned char>(entryName[index]);
+						unsigned char right = static_cast<unsigned char>(modModule[index]);
+						if (left >= 'A' && left <= 'Z')
+							left = static_cast<unsigned char>(left - 'A' + 'a');
+						if (right >= 'A' && right <= 'Z')
+							right = static_cast<unsigned char>(right - 'A' + 'a');
+						if (left != right) {
+							same = false;
+							break;
+						}
+					}
+					if (same) {
+						disabled = false;
+					}
+				}
+			}
+			m_DisabledMods[modModule] = false;
+		}
 
 		/// Gets the map of global scripts which are enabled.
 		/// @return Map of global scripts which are enabled.

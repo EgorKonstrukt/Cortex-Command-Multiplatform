@@ -8,8 +8,10 @@ namespace RTE {
 	public:
 		/// Runs all network checks on local loopback/ephemeral ports and prints a per-check report.
 		/// @param includeFuzz Whether to additionally run extended Phase 7 bounded deterministic fuzz vectors (`--fuzz`).
+		/// @param includeManifest Whether to run Phase 8 SHA-256/manifest/codec checks (`--manifest`; enabled by default).
+		/// @param includeModSync Whether to run Phase 8 ModSync filesystem boundary checks (`--modsync`; enabled by default).
 		/// @return Whether every check passed.
-		static bool Run(bool includeFuzz = false);
+		static bool Run(bool includeFuzz = false, bool includeManifest = true, bool includeModSync = true);
 	};
 
 } // namespace RTE

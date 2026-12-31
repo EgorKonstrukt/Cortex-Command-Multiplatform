@@ -84,6 +84,11 @@ namespace RTE {
 		NetProtocol::HandshakeRejectReason GetRejectReason() const { return m_RejectReason; }
 		bool HasReject() const { return m_HasReject; }
 		const std::string& GetRejectDetail() const { return m_RejectDetail; }
+		/// Phase 8: host kept a ModMismatch handshake pending for mod-sync negotiation (state stays Handshaking).
+		bool IsModSyncPending() const { return m_ModSyncPending; }
+		const NetProtocol::ModManifestDigest& GetRemoteManifestDigest() const { return m_RemoteManifestDigest; }
+		/// Resets the handshake timeout window (used while pending mod sync / sync progress is active).
+		void ExtendHandshakeTimeout(uint64_t timeoutMs);
 		const std::string& GetRemotePlayerName() const { return m_RemotePlayerName; }
 		const NetAddress& GetRemoteAddress() const { return m_RemoteAddress; }
 		uint32_t GetRttMicroseconds() const { return m_RttMicroseconds; }
@@ -165,6 +170,9 @@ namespace RTE {
 		bool m_HasReject = false;
 		std::string m_RejectDetail;
 		std::string m_RemotePlayerName; //!< Player name from an accepted handshake request (host side).
+		NetProtocol::ModManifestDigest m_RemoteManifestDigest{}; //!< Manifest digest from the peer HandshakeRequest (Host).
+		bool m_ModSyncPending = false; //!< Host awaiting mod-sync negotiation for a ModMismatch handshake.
+		uint8_t m_ModSyncAttempts = 0; //!< Bounded ModMismatch pending retries (fails closed after 2).
 
 		std::vector<uint8_t> m_ReceiveBuffer;
 		std::vector<uint8_t> m_SendBuffer;

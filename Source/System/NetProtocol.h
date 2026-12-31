@@ -105,7 +105,36 @@ namespace RTE {
 		inline constexpr uint8_t c_LobbyUpdateTeam = 0x02; //!< LobbyClientUpdate requestedFlags bit: team.
 		inline constexpr uint8_t c_LobbyUpdateColor = 0x04; //!< LobbyClientUpdate requestedFlags bit: color.
 		inline constexpr uint8_t c_LobbyUpdateSpectator = 0x08; //!< LobbyClientUpdate requestedFlags bit: spectator.
-		inline constexpr uint8_t c_LobbyUpdateName = 0x10; //!< LobbyClientUpdate requestedFlags bit: name.
+		inline constexpr uint8_t c_LobbyUpdateName = 0x10;
+
+		// Phase 8 mod manifest/sync limits and constants (see NET-PROTOCOL.md Section 14).
+		inline constexpr size_t c_MaxModModuleNameBytes = 64; //!< Module name UTF-8 byte cap.
+		inline constexpr size_t c_MaxModRelativePathBytes = 240; //!< Module-relative path byte cap.
+		inline constexpr size_t c_MaxSyncOfferModules = 16; //!< Max modules per offer/consent/sync session.
+		inline constexpr size_t c_MaxManifestResponseModules = 32; //!< Max module summaries in one ManifestResponse.
+		// Manifest summaries describe full active modules (e.g. stock Data/Base.rte has 4418 files / ~183.5 MB),
+		// so they use manifest scan limits and are NEVER clamped to the tighter sync-offer transfer caps below.
+		inline constexpr uint32_t c_MaxManifestSummaryFilesPerModule = 65536; //!< Matches ModManifest::c_MaxFilesPerModule.
+		inline constexpr uint64_t c_MaxManifestSummaryBytesPerModule = 4ULL * 1024ULL * 1024ULL * 1024ULL; //!< Max bytes in one manifest module summary (4 GiB).
+		inline constexpr size_t c_MaxSyncFilesPerListMessage = 16; //!< Max file entries in one SyncModuleFiles message.
+		inline constexpr size_t c_MaxSyncModulePreviewEntries = 16; //!< Max pre-consent file-list preview entries per module.
+		inline constexpr size_t c_MaxSyncModuleFilesPayloadBytes = 2048; //!< Max encoded SyncModuleFiles payload (bounded preview/file-list frames).
+		inline constexpr uint64_t c_ModSyncFileListIntervalMs = 100; //!< Per-peer pacing interval between ModSyncModuleFiles file-list frames.
+		inline constexpr uint32_t c_MaxSyncFilesPerModule = 4096; //!< Max files per offered module (sync transfer cap).
+		inline constexpr uint32_t c_MaxSyncTotalFiles = 4096; //!< Max files per sync session (sync transfer cap).
+		inline constexpr uint64_t c_MaxSyncFileBytes = 64ULL * 1024ULL * 1024ULL; //!< Max syncable file size (64 MiB).
+		inline constexpr uint64_t c_MaxSyncTotalBytes = 256ULL * 1024ULL * 1024ULL; //!< Max total sync bytes (256 MiB).
+		inline constexpr uint32_t c_MaxSyncChunkBytes = 16384; //!< Max bytes per ChunkRequest/Chunk.
+		inline constexpr uint64_t c_ModSyncHandshakeTimeoutMs = 300000; //!< Extended pending-sync handshake window (5 min).
+		inline constexpr uint64_t c_ModSyncIdleTimeoutMs = 30000; //!< Client sync inactivity timeout.
+		inline constexpr uint64_t c_ModSyncConsentTimeoutMs = 300000; //!< Consent/decision window (5 min): replaces the 30 s idle timeout while the client preview is complete in OfferPending or the host awaits the client decision after previews are sent.
+		inline constexpr uint32_t c_ModSyncChunkRateBurst = 64; //!< Per-peer ChunkRequest bucket burst.
+		inline constexpr uint32_t c_ModSyncChunkRatePerSecond = 128; //!< Per-peer ChunkRequest bucket refill.
+		inline constexpr uint32_t c_ModSyncControlRateBurst = 64; //!< Per-peer mod-sync control message bucket burst (fits offer acceptance + 16 per-module consents).
+		inline constexpr uint32_t c_ModSyncControlRatePerSecond = 64; //!< Per-peer mod-sync control message bucket refill.
+		inline constexpr uint8_t c_ModSyncKindOfficial = 0; //!< Module summary kind: official Data module.
+		inline constexpr uint8_t c_ModSyncKindUser = 1; //!< Module summary kind: user/mod module.
+		inline constexpr uint16_t c_MaxModManifestRequestPayload = 11; //!< ManifestRequest fixed payload bytes ([u32 magic][u16 version][u32 requestId][u8 flags]).
 
 		/// Control-lane message type IDs (u16 LE). See .context/NET-PROTOCOL.md Section 3.
 		enum class MessageType : uint16_t {
@@ -131,6 +160,20 @@ namespace RTE {
 			MatchControlOrder = 0x0412,
 			MatchControlRequest = 0x0413,
 			OrderAck = 0x0414,
+			ModManifestRequest = 0x0501,
+			ModManifestResponse = 0x0502,
+			ModSyncOffer = 0x0503,
+			ModSyncModuleFiles = 0x0504,
+			ModSyncAccept = 0x0505,
+			ModSyncDecline = 0x0506,
+			ModSyncChunkRequest = 0x0507,
+			ModSyncChunk = 0x0508,
+			ModSyncFileComplete = 0x0509,
+			ModSyncComplete = 0x050A,
+			ModSyncError = 0x050B,
+			ModSyncOverwriteConsent = 0x050C,
+			ModSyncResult = 0x050D,
+			ModSyncProgress = 0x050E,
 			ChatSend = 0x0701,
 			ChatMessage = 0x0702
 		};
@@ -190,7 +233,7 @@ namespace RTE {
 			Started = 4
 		};
 
-		/// 32-byte mod-manifest digest placeholder (all zero until Phase 8 replaces the contents).
+		/// 32-byte mod-manifest digest (Phase 8 SHA-256 active-module manifest digest; codecs accept any 32 bytes).
 		using ModManifestDigest = std::array<uint8_t, c_DigestBytes>;
 
 		struct HandshakeRequest {
@@ -494,6 +537,201 @@ namespace RTE {
 			std::string Text;
 		};
 
+		/// Typed mod-sync error codes carried by ModSyncError (0x050B). Unknown values are rejected.
+		enum class ModSyncErrorCode : uint8_t {
+			None = 0,
+			NoSyncableModules = 1,
+			LimitsExceeded = 2,
+			BadRequest = 3,
+			BadPath = 4,
+			NotOffered = 5,
+			ConsentRequired = 6,
+			SessionMismatch = 7,
+			FileHashMismatch = 8,
+			ChunkHashMismatch = 9,
+			SizeMismatch = 10,
+			InstallFailed = 11,
+			DigestMismatch = 12,
+			Timeout = 13,
+			Cancelled = 14,
+			Declined = 15,
+			InternalError = 16,
+			Count = 17
+		};
+
+		enum class ModSyncResultCode : uint8_t {
+			RestartRequired = 0, //!< Mods installed and enabled; restart and rejoin (documented reload fallback).
+			Failed = 1,
+			Count = 2
+		};
+
+		/// Client -> host manifest summary request (0x0501).
+		struct ModManifestRequestMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t RequestId = 0;
+			uint8_t Flags = 0; //!< Must be 0.
+		};
+
+		/// One module summary in ModManifestResponse.
+		struct ModManifestModuleSummary {
+			uint8_t Kind = c_ModSyncKindOfficial; //!< 0 official, 1 user mod.
+			std::string Name;
+			ModManifestDigest Digest{};
+			uint32_t FileCount = 0;
+			uint64_t TotalBytes = 0;
+		};
+
+		/// Host -> client manifest summary (0x0502), bounded module list for mismatch diff/UI.
+		struct ModManifestResponseMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t RequestId = 0;
+			uint32_t ManifestVersion = 1;
+			uint8_t Flags = 0; //!< Bit0 truncated (module list cap).
+			ModManifestDigest OverallDigest{};
+			std::vector<ModManifestModuleSummary> Modules;
+		};
+
+		/// One offered module entry in ModSyncOffer.
+		struct ModSyncOfferModule {
+			uint8_t Kind = c_ModSyncKindUser;
+			std::string Name;
+			ModManifestDigest Digest{};
+			uint32_t FileCount = 0;
+			uint64_t TotalBytes = 0;
+			bool OverwriteNeeded = false; //!< A differing target module exists (host diff + client check).
+		};
+
+		/// Host -> client sync offer (0x0503), sent only after a manifest-mismatch handshake with sync enabled.
+		struct ModSyncOfferMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0; //!< Non-zero host-generated sync session id.
+			uint32_t OfferId = 0; //!< Non-zero offer id.
+			ModManifestDigest HostManifestDigest{};
+			ModManifestDigest ClientManifestDigest{};
+			uint32_t TotalFiles = 0;
+			uint64_t TotalBytes = 0;
+			std::vector<ModSyncOfferModule> Modules; //!< 1..c_MaxSyncOfferModules, unique names.
+		};
+
+		struct ModSyncFileEntry {
+			std::string Path;
+			uint64_t Size = 0;
+			ModManifestDigest Hash{};
+		};
+
+		/// Host -> client file list chunk for one offered module (0x0504).
+		struct ModSyncModuleFilesMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string ModuleName;
+			uint32_t StartIndex = 0;
+			uint32_t TotalCount = 0;
+			uint8_t Flags = 0; //!< bit0 = pre-consent preview (StartIndex=0, <=16 entries, actual TotalCount).
+			std::vector<ModSyncFileEntry> Files; //!< 1..c_MaxSyncFilesPerListMessage entries (encoded payload <= c_MaxSyncModuleFilesPayloadBytes).
+		};
+
+		/// Client -> host accept decision (0x0505); a bit per offered module index (bit i = accept module i).
+		struct ModSyncAcceptMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			uint32_t AcceptedMask = 0;
+		};
+
+		/// Client -> host explicit decline (0x0506).
+		struct ModSyncDeclineMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string Reason;
+		};
+
+		/// Client -> host chunk request (0x0507).
+		struct ModSyncChunkRequestMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string ModuleName;
+			std::string Path;
+			uint64_t Offset = 0;
+			uint32_t Length = 0;
+		};
+
+		/// Host -> client chunk response (0x0508) with per-chunk SHA-256.
+		struct ModSyncChunkMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string ModuleName;
+			std::string Path;
+			uint64_t Offset = 0;
+			std::vector<uint8_t> Bytes;
+			ModManifestDigest ChunkHash{};
+		};
+
+		/// Client -> host per-file completion/progress acknowledgement (0x0509).
+		struct ModSyncFileCompleteMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string ModuleName;
+			std::string Path;
+			ModManifestDigest FileHash{};
+		};
+
+		/// Client -> host sync completion with post-install manifest digest (0x050A).
+		struct ModSyncCompleteMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			uint8_t Result = 0; //!< 0 ok, 1 failed.
+			ModManifestDigest NewManifestDigest{};
+			std::string Detail;
+		};
+
+		/// Either direction sync error/abort (0x050B).
+		struct ModSyncErrorMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			ModSyncErrorCode Code = ModSyncErrorCode::InternalError;
+			std::string Detail;
+		};
+
+		/// Client -> host explicit per-module overwrite consent (0x050C).
+		struct ModSyncOverwriteConsentMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			std::string ModuleName;
+			uint8_t Allow = 0; //!< 0 = decline module, 1 = allow overwrite.
+		};
+
+		/// Host -> client final sync result (0x050D).
+		struct ModSyncResultMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			uint8_t Result = 0; //!< ModSyncResultCode value.
+			ModManifestDigest HostManifestDigest{};
+			std::string Detail;
+		};
+
+		/// Host -> client bounded progress counters (0x050E).
+		struct ModSyncProgressMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t SessionId = 0;
+			uint32_t FilesVerified = 0;
+			uint32_t FilesTotal = 0;
+			uint64_t BytesVerified = 0;
+			uint64_t BytesTotal = 0;
+		};
+
 		/// LAN discovery response payload (UDP type DiscoveryResponse 0x0003, Section 9).
 		struct DiscoveryResponse {
 			uint8_t Flags = 0; //!< bit0 passwordRequired.
@@ -545,6 +783,7 @@ namespace RTE {
 			uint8_t MaxPlayers = c_MaxPlayers;
 			bool PasswordRequired = false;
 			bool DeferActivitySelection = false; //!< Phase 6 lobby mode: activity/scenario chosen in lobby, not at handshake.
+			bool AllowModSync = false; //!< Phase 8: keep ModMismatch handshakes pending so the host can offer verified mod sync.
 			std::optional<HandshakeRejectReason> ForcedReject;
 		};
 
@@ -745,6 +984,43 @@ namespace RTE {
 
 		/// Returns whether the message type is a Phase 6 lobby/chat message queued by NetConnection.
 		bool IsLobbyControlMessageType(uint16_t type);
+
+		/// Returns whether the message type is a Phase 8 mod-manifest/mod-sync control message (0x0501-0x050E),
+		/// accepted in Handshaking (pending sync) as well as Established, queued by NetConnection.
+		bool IsModSyncControlMessageType(uint16_t type);
+
+		/// Phase 8 mod-manifest/mod-sync payload encode/decode (exact consumption, bounds-checked).
+		/// Module names/relative paths are validated with ModSync rules; session ids are non-zero.
+		bool EncodeModManifestRequestPayload(const ModManifestRequestMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModManifestRequestPayload(std::span<const uint8_t> payload, ModManifestRequestMessage& outMessage);
+		bool EncodeModManifestResponsePayload(const ModManifestResponseMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModManifestResponsePayload(std::span<const uint8_t> payload, ModManifestResponseMessage& outMessage);
+		bool EncodeModSyncOfferPayload(const ModSyncOfferMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncOfferPayload(std::span<const uint8_t> payload, ModSyncOfferMessage& outMessage);
+		bool EncodeModSyncModuleFilesPayload(const ModSyncModuleFilesMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncModuleFilesPayload(std::span<const uint8_t> payload, ModSyncModuleFilesMessage& outMessage);
+		bool EncodeModSyncAcceptPayload(const ModSyncAcceptMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncAcceptPayload(std::span<const uint8_t> payload, ModSyncAcceptMessage& outMessage);
+		bool EncodeModSyncDeclinePayload(const ModSyncDeclineMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncDeclinePayload(std::span<const uint8_t> payload, ModSyncDeclineMessage& outMessage);
+		bool EncodeModSyncChunkRequestPayload(const ModSyncChunkRequestMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncChunkRequestPayload(std::span<const uint8_t> payload, ModSyncChunkRequestMessage& outMessage);
+		bool EncodeModSyncChunkPayload(const ModSyncChunkMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncChunkPayload(std::span<const uint8_t> payload, ModSyncChunkMessage& outMessage);
+		bool EncodeModSyncFileCompletePayload(const ModSyncFileCompleteMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncFileCompletePayload(std::span<const uint8_t> payload, ModSyncFileCompleteMessage& outMessage);
+		bool EncodeModSyncCompletePayload(const ModSyncCompleteMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncCompletePayload(std::span<const uint8_t> payload, ModSyncCompleteMessage& outMessage);
+		bool EncodeModSyncErrorPayload(const ModSyncErrorMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncErrorPayload(std::span<const uint8_t> payload, ModSyncErrorMessage& outMessage);
+		bool EncodeModSyncOverwriteConsentPayload(const ModSyncOverwriteConsentMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncOverwriteConsentPayload(std::span<const uint8_t> payload, ModSyncOverwriteConsentMessage& outMessage);
+		bool EncodeModSyncResultPayload(const ModSyncResultMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncResultPayload(std::span<const uint8_t> payload, ModSyncResultMessage& outMessage);
+		bool EncodeModSyncProgressPayload(const ModSyncProgressMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeModSyncProgressPayload(std::span<const uint8_t> payload, ModSyncProgressMessage& outMessage);
+		const char* ModSyncErrorCodeName(ModSyncErrorCode code);
+		const char* ModSyncResultCodeName(ModSyncResultCode code);
 
 		/// Returns whether the UDP message type is a discovery query/response.
 		bool IsDiscoveryUdpMessageType(uint16_t type);

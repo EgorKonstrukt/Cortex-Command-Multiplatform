@@ -93,6 +93,24 @@ namespace {
 		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 	}
 
+	std::string FlattenForLabel(const std::string& input, size_t maxChars) {
+		std::string out;
+		for (const char character: input) {
+			if (out.size() >= maxChars) {
+				out += "...";
+				break;
+			}
+			if (character == '\n' || character == '\r') {
+				if (!out.empty() && out.back() != ' ') {
+					out += " | ";
+				}
+			} else {
+				out.push_back(character);
+			}
+		}
+		return out;
+	}
+
 } // namespace
 
 MultiplayerMenuGUI::MultiplayerMenuGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
@@ -127,6 +145,8 @@ void MultiplayerMenuGUI::Clear() {
 	m_PasswordLabel = nullptr;
 	m_MaxPlayersLabel = nullptr;
 	m_MaxPlayersTextBox = nullptr;
+	m_AllowModSyncLabel = nullptr;
+	m_ButtonAllowModSync = nullptr;
 	m_HostSetupStatusLabel = nullptr;
 	m_ButtonStartHost = nullptr;
 	m_ButtonHostSetupBack = nullptr;
@@ -151,10 +171,24 @@ void MultiplayerMenuGUI::Clear() {
 	m_ButtonStartMatch = nullptr;
 	m_ButtonLeaveRoom = nullptr;
 	m_RoomStatusLabel = nullptr;
+	m_ModSyncBox = nullptr;
+	m_ModSyncTitle = nullptr;
+	m_ModSyncInfoLabel = nullptr;
+	m_ModSyncListBox = nullptr;
+	m_ButtonModSyncAccept = nullptr;
+	m_ButtonModSyncDecline = nullptr;
+	m_ButtonModSyncOverwrite = nullptr;
 	m_ActivityChoices.clear();
 	m_BrowserControls.clear();
 	m_HostSetupControls.clear();
 	m_RoomControls.clear();
+	m_ModSyncControls.clear();
+	m_ModSyncAllowOverwrite = false;
+	m_ModSyncControlsVisible = false;
+	m_WasOfferPending = false;
+	m_HostAllowModSync = false;
+	m_LastModSyncSession = 0;
+	m_ModSyncSignature.clear();
 	m_TransientStatus.clear();
 	m_TransientStatusExpiryMs = 0;
 	m_SelectedSlot = 0;
@@ -229,6 +263,8 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	m_PasswordLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "PasswordLabel");
 	m_MaxPlayersLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "MaxPlayersLabel");
 	m_MaxPlayersTextBox = FindControl<GUITextBox>(m_GUIControlManager.get(), "MaxPlayersTextBox");
+	m_AllowModSyncLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "AllowModSyncLabel");
+	m_ButtonAllowModSync = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonAllowModSync");
 	m_HostSetupStatusLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "HostSetupStatusLabel");
 	m_ButtonStartHost = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonStartHost");
 	m_ButtonHostSetupBack = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonHostSetupBack");
@@ -241,6 +277,8 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	addTo(m_HostSetupControls, m_PasswordLabel);
 	addTo(m_HostSetupControls, m_MaxPlayersLabel);
 	addTo(m_HostSetupControls, m_MaxPlayersTextBox);
+	addTo(m_HostSetupControls, m_AllowModSyncLabel);
+	addTo(m_HostSetupControls, m_ButtonAllowModSync);
 	addTo(m_HostSetupControls, m_HostSetupStatusLabel);
 	addTo(m_HostSetupControls, m_ButtonStartHost);
 	addTo(m_HostSetupControls, m_ButtonHostSetupBack);
@@ -288,6 +326,22 @@ void MultiplayerMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiIn
 	addTo(m_RoomControls, m_ButtonStartMatch);
 	addTo(m_RoomControls, m_ButtonLeaveRoom);
 	addTo(m_RoomControls, m_RoomStatusLabel);
+
+	// Phase 8 mod-sync prompt/progress overlay.
+	m_ModSyncBox = FindControl<GUICollectionBox>(m_GUIControlManager.get(), "ModSyncBox");
+	m_ModSyncTitle = FindControl<GUILabel>(m_GUIControlManager.get(), "ModSyncTitle");
+	m_ModSyncInfoLabel = FindControl<GUILabel>(m_GUIControlManager.get(), "ModSyncInfoLabel");
+	m_ModSyncListBox = FindControl<GUIListBox>(m_GUIControlManager.get(), "ModSyncListBox");
+	m_ButtonModSyncAccept = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonModSyncAccept");
+	m_ButtonModSyncDecline = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonModSyncDecline");
+	m_ButtonModSyncOverwrite = FindControl<GUIButton>(m_GUIControlManager.get(), "ButtonModSyncOverwrite");
+	addTo(m_ModSyncControls, m_ModSyncBox);
+	addTo(m_ModSyncControls, m_ModSyncTitle);
+	addTo(m_ModSyncControls, m_ModSyncInfoLabel);
+	addTo(m_ModSyncControls, m_ModSyncListBox);
+	addTo(m_ModSyncControls, m_ButtonModSyncAccept);
+	addTo(m_ModSyncControls, m_ButtonModSyncDecline);
+	addTo(m_ModSyncControls, m_ButtonModSyncOverwrite);
 
 	// Text field constraints (soft keyboard invocation is built into GUITextPanel focus handling).
 	if (m_AddressTextBox) {
@@ -370,9 +424,11 @@ void MultiplayerMenuGUI::ApplyLayout() {
 	place(m_PasswordLabel, UI::X(120.0F), UI::Y(250.0F), UI::S(700.0F), UI::S(42.0F));
 	place(m_MaxPlayersLabel, UI::X(120.0F), UI::Y(320.0F), UI::S(260.0F), UI::S(42.0F));
 	place(m_MaxPlayersTextBox, UI::X(400.0F), UI::Y(320.0F), UI::S(120.0F), UI::S(42.0F));
+	place(m_AllowModSyncLabel, UI::X(120.0F), UI::Y(370.0F), UI::S(700.0F), UI::S(30.0F));
+	place(m_ButtonAllowModSync, UI::X(120.0F), UI::Y(404.0F), UI::S(320.0F), UI::S(48.0F));
 	place(m_HostSetupStatusLabel, x0, UI::Y(520.0F), wFull, UI::S(28.0F));
-	place(m_ButtonStartHost, UI::X(260.0F), UI::Y(400.0F), UI::S(220.0F), UI::S(56.0F));
-	place(m_ButtonHostSetupBack, UI::X(500.0F), UI::Y(400.0F), UI::S(220.0F), UI::S(56.0F));
+	place(m_ButtonStartHost, UI::X(460.0F), UI::Y(400.0F), UI::S(210.0F), UI::S(56.0F));
+	place(m_ButtonHostSetupBack, UI::X(690.0F), UI::Y(400.0F), UI::S(210.0F), UI::S(56.0F));
 
 	// Room layout.
 	place(m_RoomTitle, x0, UI::Y(22.0F), UI::S(560.0F), UI::S(30.0F));
@@ -398,6 +454,15 @@ void MultiplayerMenuGUI::ApplyLayout() {
 	place(m_ButtonLeaveRoom, UI::X(628.0F), UI::Y(548.0F), UI::S(280.0F), UI::S(40.0F));
 	place(m_RoomStatusLabel, UI::X(316.0F), UI::Y(548.0F), UI::S(300.0F), UI::S(40.0F));
 
+	// Mod-sync overlay layout (touch-sized buttons on the unified 960x600 canvas).
+	place(m_ModSyncBox, UI::X(170.0F), UI::Y(110.0F), UI::S(620.0F), UI::S(380.0F));
+	place(m_ModSyncTitle, UI::X(190.0F), UI::Y(120.0F), UI::S(580.0F), UI::S(30.0F));
+	place(m_ModSyncInfoLabel, UI::X(190.0F), UI::Y(152.0F), UI::S(580.0F), UI::S(92.0F));
+	place(m_ModSyncListBox, UI::X(190.0F), UI::Y(248.0F), UI::S(580.0F), UI::S(124.0F));
+	place(m_ButtonModSyncOverwrite, UI::X(190.0F), UI::Y(380.0F), UI::S(270.0F), UI::S(44.0F));
+	place(m_ButtonModSyncAccept, UI::X(470.0F), UI::Y(380.0F), UI::S(300.0F), UI::S(44.0F));
+	place(m_ButtonModSyncDecline, UI::X(350.0F), UI::Y(432.0F), UI::S(260.0F), UI::S(44.0F));
+
 	if (m_RoomStatusLabel) {
 		m_RoomStatusLabel->SetText("");
 	}
@@ -417,6 +482,10 @@ void MultiplayerMenuGUI::SetScreen(Screen screen) {
 	for (GUIControl* control: m_RoomControls) {
 		control->SetVisible(screen == Screen::Room);
 	}
+	SetModSyncControlsVisible(false);
+	m_ModSyncSignature.clear();
+	m_ModSyncAllowOverwrite = false;
+	m_WasOfferPending = false;
 	if (screen == Screen::Room) {
 		const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
 		m_SelectedSlot = snapshot.IsHost ? 0 : (snapshot.LocalSlot < snapshot.TotalSlots ? snapshot.LocalSlot : 0);
@@ -512,6 +581,7 @@ bool MultiplayerMenuGUI::HandleInputEvents() {
 		RefreshActivityList(false);
 		RefreshChatList(false);
 	}
+	RefreshModSyncUi(false);
 
 	m_GUIControlManager->Update();
 
@@ -524,6 +594,7 @@ bool MultiplayerMenuGUI::HandleInputEvents() {
 	}
 	RefreshSnapshot();
 	RefreshStatus();
+	RefreshModSyncUi(true);
 	return false;
 }
 
@@ -643,16 +714,78 @@ void MultiplayerMenuGUI::HandleEvent(GUIEvent& guiEvent) {
 		}
 		return;
 	}
+	if (control == m_ButtonAllowModSync) {
+		m_HostAllowModSync = !m_HostAllowModSync;
+		SetTransientStatus(m_HostAllowModSync ? "Verified mod sync offers enabled (clients still consent)." : "Verified mod sync offers disabled.");
+		return;
+	}
 	if (control == m_ButtonStartHost) {
 		StartHostFromSetup();
 		return;
 	}
 	if (control == m_ButtonLeaveRoom) {
+		if (g_MultiplayerMan.GetModSyncSnapshot().State == ModSyncState::OfferPending) {
+			g_MultiplayerMan.DeclineModSync();
+		}
 		g_MultiplayerMan.LeaveLobby();
 		g_MultiplayerMan.StartDiscovery(g_SettingsMan.GetMultiplayerPort());
 		m_DiscoveredSignature.clear();
+		m_ModSyncSignature.clear();
 		SetScreen(Screen::Browser);
 		SetTransientStatus("Left lobby.");
+		return;
+	}
+	if (control == m_ButtonModSyncAccept) {
+		const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (snapshot.State == ModSyncState::OfferPending) {
+			if (!snapshot.PreviewComplete) {
+				SetTransientStatus("Loading file list...");
+				RefreshModSyncUi(true);
+				return;
+			}
+			bool anyOverwriteNeeded = false;
+			for (const ModSyncModuleInfo& module: snapshot.Modules) {
+				if (module.OverwriteNeeded) {
+					anyOverwriteNeeded = true;
+					break;
+				}
+			}
+			if (anyOverwriteNeeded && !m_ModSyncAllowOverwrite) {
+				SetTransientStatus("Enable Overwrite to accept modules that replace existing mods.");
+			} else if (g_MultiplayerMan.AcceptModSync(m_ModSyncAllowOverwrite)) {
+				SetTransientStatus("Mod sync accepted.");
+			} else {
+				SetTransientStatus("Mod sync accept failed.");
+			}
+		}
+		m_ModSyncSignature.clear();
+		RefreshModSyncUi(true);
+		return;
+	}
+	if (control == m_ButtonModSyncDecline) {
+		const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (snapshot.State == ModSyncState::OfferPending) {
+			g_MultiplayerMan.DeclineModSync();
+			SetTransientStatus("Mod sync declined.");
+			m_ModSyncSignature.clear();
+			RefreshModSyncUi(true);
+		} else {
+			g_MultiplayerMan.LeaveLobby();
+			g_MultiplayerMan.StartDiscovery(g_SettingsMan.GetMultiplayerPort());
+			m_DiscoveredSignature.clear();
+			m_ModSyncSignature.clear();
+			SetScreen(Screen::Browser);
+			SetTransientStatus("Closed mod sync.");
+		}
+		return;
+	}
+	if (control == m_ButtonModSyncOverwrite) {
+		const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (snapshot.State == ModSyncState::OfferPending) {
+			m_ModSyncAllowOverwrite = !m_ModSyncAllowOverwrite;
+			m_ModSyncSignature.clear();
+			RefreshModSyncUi(true);
+		}
 		return;
 	}
 	if (control == m_ButtonSendChat) {
@@ -767,6 +900,7 @@ void MultiplayerMenuGUI::StartHostFromSetup() {
 	config.Port = static_cast<uint16_t>(port);
 	config.MaxPlayers = static_cast<uint8_t>(maxPlayers);
 	config.HostName = normalizedName;
+	config.AllowModSync = m_HostAllowModSync;
 	// GUI lobbies are always joinable in Phase 6; password protection UI/authentication arrives in Phase 9.
 	config.Password.clear();
 	config.ActivityType = "NetGameActivity";
@@ -907,6 +1041,17 @@ void MultiplayerMenuGUI::RefreshStatus() {
 	if (!m_Snapshot.ErrorDetail.empty() && m_Snapshot.State != LobbyState::Error && m_LastFailure != LobbyFailureReason::None) {
 		status += " | " + DescribeFailure(m_Snapshot);
 	}
+	if (!m_Snapshot.ModMismatchDetail.empty()) {
+		const size_t maxChars = m_Snapshot.State == LobbyState::Error ? 220 : 120;
+		const std::string summary = FlattenForLabel(m_Snapshot.ModMismatchDetail, maxChars);
+		if (!summary.empty() && status.find(summary) == std::string::npos) {
+			status += " | " + summary;
+		}
+	}
+	const ModSyncSnapshot syncSnapshot = g_MultiplayerMan.GetModSyncSnapshot();
+	if (syncSnapshot.IsHost && syncSnapshot.State != ModSyncState::Idle && !syncSnapshot.StatusText.empty()) {
+		status += " | " + FlattenForLabel(syncSnapshot.StatusText, 80);
+	}
 	std::string transient;
 	if (!m_TransientStatus.empty()) {
 		if (NowUiMs() < m_TransientStatusExpiryMs) {
@@ -931,8 +1076,11 @@ void MultiplayerMenuGUI::RefreshStatus() {
 	if (m_RoomStatusLabel && m_Screen == Screen::Room) {
 		m_RoomStatusLabel->SetText(combine(status));
 	}
+	if (m_ButtonAllowModSync) {
+		m_ButtonAllowModSync->SetText(m_HostAllowModSync ? "Allow mod sync: ON (tap to disable)" : "Allow mod sync: OFF (tap to enable)");
+	}
 	if (m_HostSetupStatusLabel && m_Screen == Screen::HostSetup) {
-		m_HostSetupStatusLabel->SetText(combine("Host options: activity/scenario are chosen inside the room."));
+		m_HostSetupStatusLabel->SetText(combine("Host options: activity/scenario are chosen inside the room. Mod sync offers are " + std::string(m_HostAllowModSync ? "ON (verified, client consent required)" : "OFF") + "."));
 	}
 	if (m_RoomInfoLabel) {
 		std::string activity = m_Snapshot.ActivityName;
@@ -942,7 +1090,133 @@ void MultiplayerMenuGUI::RefreshStatus() {
 		if (activity.empty()) {
 			activity = "No activity";
 		}
-		m_RoomInfoLabel->SetText((m_Snapshot.IsHost ? "HOST" : "CLIENT") + std::string(" | ") + activity + " | slots " + std::to_string(m_Snapshot.MaxPlayers) + (m_Snapshot.PasswordRequired ? " | password required (Phase 9 auth)" : ""));
+		std::string info = (m_Snapshot.IsHost ? "HOST" : "CLIENT") + std::string(" | ") + activity + " | slots " + std::to_string(m_Snapshot.MaxPlayers) + (m_Snapshot.PasswordRequired ? " | password required (Phase 9 auth)" : "");
+		if (!m_Snapshot.LocalManifestDigest.empty()) {
+			info += " | mods " + m_Snapshot.LocalManifestDigest.substr(0, 12);
+		}
+		m_RoomInfoLabel->SetText(info);
+	}
+}
+
+void MultiplayerMenuGUI::SetModSyncControlsVisible(bool visible) {
+	m_ModSyncControlsVisible = visible;
+	for (GUIControl* control: m_ModSyncControls) {
+		if (control) {
+			control->SetVisible(visible);
+		}
+	}
+}
+
+void MultiplayerMenuGUI::RefreshModSyncUi(bool force) {
+	const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+	const bool offer = snapshot.State == ModSyncState::OfferPending;
+	const bool progress = snapshot.State == ModSyncState::Transferring || snapshot.State == ModSyncState::Installing;
+	const bool terminal = snapshot.State == ModSyncState::CompletedRestartRequired || snapshot.State == ModSyncState::Declined || snapshot.State == ModSyncState::Failed;
+	const bool visible = m_Screen == Screen::Room && !snapshot.IsHost && (offer || progress || terminal);
+	const bool newOffer = offer && (snapshot.SessionId != m_LastModSyncSession || !m_WasOfferPending);
+	if (newOffer || snapshot.SessionId != m_LastModSyncSession) {
+		m_LastModSyncSession = snapshot.SessionId;
+		if (offer) {
+			m_ModSyncAllowOverwrite = false; // N4: reset on every new offer/transition, not only a session id change.
+		}
+	}
+	m_WasOfferPending = offer;
+	std::string signature = std::to_string(static_cast<int>(snapshot.State)) + "|" + std::to_string(snapshot.SessionId) + "|" + std::to_string(snapshot.FilesCompleted) + "/" + std::to_string(snapshot.FilesTotal) + "|" + std::to_string(snapshot.BytesCompleted) + "/" + std::to_string(snapshot.BytesTotal) + "|" + snapshot.StatusText + "|" + snapshot.ErrorDetail + "|" + (visible ? "1" : "0") + "|" + (m_ModSyncAllowOverwrite ? "1" : "0") + "|" + (snapshot.PreviewComplete ? "1" : "0");
+	for (const ModSyncModuleInfo& module: snapshot.Modules) {
+		signature += "|" + module.Name + ":" + (module.OverwriteNeeded ? "o" : "-") + (module.Accepted ? "a" : "-") + (module.Decided ? "d" : "-") + ":" + std::to_string(module.PreviewFiles.size()) + (module.PreviewTruncated ? "t" : "-") + (module.PreviewComplete ? "p" : "-");
+	}
+	if (!force && signature == m_ModSyncSignature) {
+		return;
+	}
+	m_ModSyncSignature = signature;
+	if (m_ModSyncControlsVisible != visible) {
+		SetModSyncControlsVisible(visible);
+	}
+	if (!visible) {
+		return;
+	}
+
+	bool anyOverwrite = false;
+	for (const ModSyncModuleInfo& module: snapshot.Modules) {
+		if (module.OverwriteNeeded) {
+			anyOverwrite = true;
+			break;
+		}
+	}
+	if (m_ModSyncTitle) {
+		m_ModSyncTitle->SetText(offer ? "M O D   S Y N C   O F F E R" : (snapshot.State == ModSyncState::CompletedRestartRequired ? "M O D S   I N S T A L L E D" : (snapshot.State == ModSyncState::Failed ? "M O D   S Y N C   F A I L E D" : "M O D   S Y N C")));
+	}
+	if (m_ModSyncInfoLabel) {
+		std::string info;
+		if (offer) {
+			if (!snapshot.PreviewComplete) {
+				info = "Loading file list...";
+				if (!snapshot.StatusText.empty()) {
+					info += " | " + snapshot.StatusText;
+				}
+			} else {
+				info = snapshot.StatusText.empty() ? "Host offers mod files. Accept or decline." : snapshot.StatusText;
+				if (anyOverwrite) {
+					info += " | Overwrite required for existing mod(s): enable Overwrite to accept them.";
+				}
+			}
+		} else if (progress) {
+			info = "Progress: " + std::to_string(snapshot.FilesCompleted) + "/" + std::to_string(snapshot.FilesTotal) + " files, " + std::to_string(snapshot.BytesCompleted) + "/" + std::to_string(snapshot.BytesTotal) + " bytes";
+			if (!snapshot.StatusText.empty()) {
+				info += " | " + snapshot.StatusText;
+			}
+		} else if (snapshot.State == ModSyncState::CompletedRestartRequired) {
+			info = snapshot.StatusText.empty() ? "Mods installed; restart and rejoin" : snapshot.StatusText;
+			info += " | Installed mods are enabled in Settings. Restart the game and rejoin the host.";
+		} else if (snapshot.State == ModSyncState::Failed) {
+			info = "Mod sync failed: " + (snapshot.ErrorDetail.empty() ? "unknown error" : snapshot.ErrorDetail);
+			info += " | Staging was cleaned; no partial module was installed.";
+		} else {
+			info = "Mod sync declined. No files were written and staging was cleaned.";
+		}
+		m_ModSyncInfoLabel->SetText(FlattenForLabel(info, 260));
+	}
+	if (m_ModSyncListBox) {
+		m_ModSyncListBox->BeginUpdate();
+		m_ModSyncListBox->ClearList();
+		for (const ModSyncModuleInfo& module: snapshot.Modules) {
+			std::string row = module.Name + "  |  " + std::to_string(module.FileCount) + " file(s), " + std::to_string(module.TotalBytes) + " bytes";
+			if (module.OverwriteNeeded) {
+				row += module.Accepted ? "  [OVERWRITE CONSENT]" : "  [OVERWRITE NEEDED]";
+			}
+			if (module.Decided) {
+				row += module.Accepted ? "  [ACCEPTED]" : "  [DECLINED]";
+			}
+			m_ModSyncListBox->AddItem(row, "", nullptr, nullptr, 0);
+			if (offer) {
+				// B9: bounded pre-consent file list (paths + sizes) with truncation indicator.
+				if (!module.PreviewComplete) {
+					m_ModSyncListBox->AddItem("  (loading file list...)", "", nullptr, nullptr, 0);
+				} else {
+					const size_t previewLimit = module.PreviewFiles.size();
+					for (size_t index = 0; index < previewLimit; ++index) {
+						m_ModSyncListBox->AddItem("  - " + module.PreviewFiles[index], "", nullptr, nullptr, 0);
+					}
+					if (module.PreviewTruncated) {
+						m_ModSyncListBox->AddItem("  ... showing " + std::to_string(previewLimit) + " of " + std::to_string(module.FileCount) + " files", "", nullptr, nullptr, 0);
+					}
+				}
+			}
+		}
+		m_ModSyncListBox->EndUpdate();
+	}
+	const bool previewReady = offer && snapshot.PreviewComplete && !snapshot.Modules.empty();
+	if (m_ButtonModSyncAccept) {
+		m_ButtonModSyncAccept->SetVisible(previewReady);
+		m_ButtonModSyncAccept->SetText((anyOverwrite && m_ModSyncAllowOverwrite) ? "Accept + Overwrite" : "Accept Mods");
+	}
+	if (m_ButtonModSyncOverwrite) {
+		m_ButtonModSyncOverwrite->SetVisible(previewReady && anyOverwrite);
+		m_ButtonModSyncOverwrite->SetText(m_ModSyncAllowOverwrite ? "Overwrite: ON (tap to disable)" : "Overwrite: OFF (tap to allow)");
+	}
+	if (m_ButtonModSyncDecline) {
+		m_ButtonModSyncDecline->SetVisible(true);
+		m_ButtonModSyncDecline->SetText(offer ? "Decline" : (progress ? "Cancel" : "Close"));
 	}
 }
 
@@ -1140,6 +1414,9 @@ void MultiplayerMenuGUI::OnEnterScreen() {
 }
 
 void MultiplayerMenuGUI::OnLeaveScreen() {
+	if (g_MultiplayerMan.GetModSyncSnapshot().State == ModSyncState::OfferPending) {
+		g_MultiplayerMan.DeclineModSync();
+	}
 	const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
 	if (snapshot.State != LobbyState::Idle) {
 		g_MultiplayerMan.LeaveLobby();

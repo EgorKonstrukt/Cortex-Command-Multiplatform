@@ -3,6 +3,7 @@
 
 #include "PresetMan.h"
 #include "DataModule.h"
+#include "ModManifest.h"
 #include "SceneObject.h"
 #include "Loadout.h"
 #include "ACraft.h"
@@ -23,8 +24,6 @@
 
 using namespace RTE;
 
-const std::array<std::string, 23> PresetMan::c_OfficialModules = {"Base.rte", "Coalition.rte", "Imperatus.rte", "Techion.rte", "Dummy.rte", "Ronin.rte", "Browncoats.rte", "Uzira.rte", "MuIlaak.rte", "Missions.rte",
-	"Ancients.rte", "Furry.rte", "Grey.rte", "Hunters.rte", "bf.rte", "biohazard.rte", "endlesswar.rte", "sergal.rte", "skaven.rte", "spf.rte", "untitled.rte", "vwa.rte", "xenobiology.rte"};
 const std::array<std::pair<std::string, std::string>, 3> PresetMan::c_UserdataModules = {{{c_UserScenesModuleName, "User Scenes"},
                                                                                           {c_UserConquestSavesModuleName, "Conquest Saves"},
                                                                                           {c_UserScriptedSavesModuleName, "Scripted Activity Saves"}}};
@@ -129,8 +128,8 @@ bool PresetMan::LoadAllDataModules() {
 	FindAndExtractZippedModules();
 
 	// Load all the official modules first!
-	for (const std::string& officialModule: c_OfficialModules) {
-		if (!LoadDataModule(officialModule, true, false, LoadingScreen::LoadingSplashProgressReport)) {
+	for (const std::string_view officialModule: ModManifest::OfficialModuleNames()) {
+		if (!LoadDataModule(std::string(officialModule), true, false, LoadingScreen::LoadingSplashProgressReport)) {
 			return false;
 		}
 	}
@@ -190,7 +189,8 @@ void PresetMan::WritePresetLoadProfile(const std::string& filePath) const {
 		return;
 	}
 	report << "Preset loading time by class, sorted by total time\n";
-	report << std::left << std::setw(48) << "Class" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Count" << std::setw(12) << "Avg us" << "\n";
+	report << std::left << std::setw(48) << "Class" << std::right << std::setw(12) << "Total ms" << std::setw(10) << "Count" << std::setw(12) << "Avg us"
+	       << "\n";
 	for (const auto& [className, timing]: sortedTimings) {
 		report << std::left << std::setw(48) << className << std::right << std::setw(12) << std::fixed << std::setprecision(3) << static_cast<double>(timing.TimeMicroseconds) / 1000.0 << std::setw(10) << timing.CallCount << std::setw(12)
 		       << std::setprecision(1) << (timing.CallCount > 0 ? static_cast<double>(timing.TimeMicroseconds) / static_cast<double>(timing.CallCount) : 0.0) << "\n";
@@ -286,7 +286,7 @@ int PresetMan::GetModuleIDFromPath(const std::string& dataPath) {
 }
 
 bool PresetMan::IsModuleOfficial(const std::string& moduleName) const {
-	return std::find(c_OfficialModules.begin(), c_OfficialModules.end(), moduleName) != c_OfficialModules.end();
+	return ModManifest::IsOfficialModuleName(moduleName);
 }
 
 bool PresetMan::IsModuleUserdata(const std::string& moduleName) const {

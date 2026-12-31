@@ -85,6 +85,8 @@ namespace RTE {
 		GUILabel* m_PasswordLabel = nullptr; //!< Phase 6 note label: password protection arrives in Phase 9 (no password input).
 		GUILabel* m_MaxPlayersLabel = nullptr;
 		GUITextBox* m_MaxPlayersTextBox = nullptr;
+		GUILabel* m_AllowModSyncLabel = nullptr;
+		GUIButton* m_ButtonAllowModSync = nullptr;
 		GUILabel* m_HostSetupStatusLabel = nullptr;
 		GUIButton* m_ButtonStartHost = nullptr;
 		GUIButton* m_ButtonHostSetupBack = nullptr;
@@ -112,10 +114,20 @@ namespace RTE {
 		GUIButton* m_ButtonLeaveRoom = nullptr;
 		GUILabel* m_RoomStatusLabel = nullptr;
 
+		// Phase 8 mod-sync prompt/progress overlay (Room screen; touch + mouse operable).
+		GUICollectionBox* m_ModSyncBox = nullptr;
+		GUILabel* m_ModSyncTitle = nullptr;
+		GUILabel* m_ModSyncInfoLabel = nullptr;
+		GUIListBox* m_ModSyncListBox = nullptr;
+		GUIButton* m_ButtonModSyncAccept = nullptr;
+		GUIButton* m_ButtonModSyncDecline = nullptr;
+		GUIButton* m_ButtonModSyncOverwrite = nullptr;
+
 		std::vector<ActivityChoice> m_ActivityChoices;
 		std::vector<GUIControl*> m_BrowserControls;
 		std::vector<GUIControl*> m_HostSetupControls;
 		std::vector<GUIControl*> m_RoomControls;
+		std::vector<GUIControl*> m_ModSyncControls;
 
 		std::string m_TransientStatus; //!< Short-lived event/notice text displayed alongside persistent status.
 		uint64_t m_TransientStatusExpiryMs = 0; //!< Steady-clock expiry timestamp for m_TransientStatus.
@@ -133,6 +145,12 @@ namespace RTE {
 		bool m_RefreshLobbyNeeded = true;
 		bool m_RefreshBrowserNeeded = true;
 		bool m_ForceRoomRefresh = false;
+		bool m_ModSyncAllowOverwrite = false;
+		bool m_ModSyncControlsVisible = false;
+		bool m_WasOfferPending = false;
+		bool m_HostAllowModSync = false;
+		uint32_t m_LastModSyncSession = 0;
+		std::string m_ModSyncSignature;
 
 		void Clear();
 		void Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput);
@@ -147,6 +165,8 @@ namespace RTE {
 		void SetTransientStatus(const std::string& text, uint64_t durationMs = 3000);
 		void RefreshStatus();
 		void RefreshSnapshot();
+		void RefreshModSyncUi(bool force);
+		void SetModSyncControlsVisible(bool visible);
 		void SubmitChat();
 		void StartHostFromSetup();
 		void StartJoinFromAddress(const std::string& address);

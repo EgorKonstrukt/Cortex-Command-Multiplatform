@@ -139,6 +139,17 @@ static std::string s_LobbyTestRole;
 static bool s_NetSelfTestFuzz = false;
 
 /// <summary>
+/// Phase 8: `-netselftest --manifest --modsync` pure manifest/sync checks (included by default; flags accepted).
+/// </summary>
+static bool s_NetSelfTestManifest = true;
+static bool s_NetSelfTestModSync = true;
+
+/// <summary>
+/// Phase 8 headless scripted mod-sync test role (-net-modsync-test <role>), empty when not requested.
+/// </summary>
+static std::string s_ModSyncTestRole;
+
+/// <summary>
 /// Phase 7: structured network log path (`-net-log <path>`), empty when disabled.
 /// </summary>
 static std::string s_NetLogPath;
@@ -448,6 +459,18 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 			System::EnableHeadlessMode();
 		} else if (currentArg == "--fuzz" || currentArg == "-fuzz") {
 			s_NetSelfTestFuzz = true;
+		} else if (currentArg == "--manifest" || currentArg == "-manifest") {
+			s_NetSelfTestManifest = true;
+		} else if (currentArg == "--modsync" || currentArg == "-modsync") {
+			s_NetSelfTestModSync = true;
+		} else if (currentArg == "-net-sync-mods") {
+			s_NetConfig.AllowModSync = true;
+		} else if (currentArg == "-net-modsync-test") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			s_ModSyncTestRole = argValue[++i];
+			System::EnableHeadlessMode();
 		} else if (currentArg == "-host") {
 			if (s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Client)) {
 				std::cerr << "Cannot combine -host and -net-join" << std::endl;
@@ -652,9 +675,32 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 		std::cerr << "-autostart requires dedicated host mode (-host)" << std::endl;
 		std::exit(EXIT_FAILURE);
 	}
+	if (s_NetConfig.AllowModSync && !(s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Host))) {
+		std::cerr << "-net-sync-mods requires host mode (-net-host or -host)" << std::endl;
+		std::exit(EXIT_FAILURE);
+	}
 	if (!s_LobbyTestRole.empty() && s_SawDedicatedHostArg) {
 		std::cerr << "Cannot combine -net-lobby-test with -host" << std::endl;
 		std::exit(EXIT_FAILURE);
+	}
+	if (!s_ModSyncTestRole.empty()) {
+		const bool validModSyncRole = s_ModSyncTestRole == "host" || s_ModSyncTestRole == "host-nosync" || s_ModSyncTestRole == "client-expect-mismatch" || s_ModSyncTestRole == "client-expect-manifest-fail" || s_ModSyncTestRole == "client-decline" || s_ModSyncTestRole == "client-accept" || s_ModSyncTestRole == "client-accept-overwrite" || s_ModSyncTestRole == "client-decline-overwrite";
+		if (!validModSyncRole) {
+			std::cerr << "Invalid -net-modsync-test role: " << s_ModSyncTestRole << " (allowed: host, host-nosync, client-expect-mismatch, client-expect-manifest-fail, client-decline, client-accept, client-accept-overwrite, client-decline-overwrite)" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+		if (s_SawDedicatedHostArg || s_SawNetHostArg) {
+			std::cerr << "Cannot combine -net-modsync-test with -host/-net-host" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+		if (!s_LobbyTestRole.empty()) {
+			std::cerr << "Cannot combine -net-modsync-test with -net-lobby-test" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
+		if (!s_NetReplayPath.empty()) {
+			std::cerr << "Cannot combine -net-modsync-test with -net-replay" << std::endl;
+			std::exit(EXIT_FAILURE);
+		}
 	}
 	if (s_DedicatedHostMode) {
 		// Dedicated -host default: 16 logical slots unless -net-slots requested an explicit layout.
@@ -1685,6 +1731,209 @@ static bool RunLobbyHeadlessTest(const std::string& role) {
 }
 
 /// <summary>
+/// Headless Phase 8 mod-sync scripted test role (`-net-modsync-test <role>`). Loopback only, isolated by
+/// temp settings (CCCP_SETTINGSPATH) and a python-managed temp mod under Mods/.
+/// Roles: host (offers sync), host-nosync (default typed ModMismatch reject), client-expect-mismatch,
+/// client-expect-manifest-fail (local manifest failure before zero-digest handshake), client-decline,
+/// client-accept (no overwrite consent), client-accept-overwrite, client-decline-overwrite.
+/// </summary>
+static bool RunModSyncHeadlessTest(const std::string& role) {
+	using Clock = std::chrono::steady_clock;
+	const auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+	auto waitFor = [&](auto&& predicate, int timeoutMs) -> bool {
+		const auto startTime = Clock::now();
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			if (predicate()) {
+				return true;
+			}
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			sleepMs(5);
+		}
+	};
+	auto pass = [&](const std::string& detail) {
+		std::cout << "MODSYNC_TEST_PASS " << role << " " << detail << std::endl;
+		return true;
+	};
+	auto fail = [&](const std::string& detail) {
+		std::cout << "MODSYNC_TEST_FAIL " << role << " " << detail << std::endl;
+		return false;
+	};
+	const std::string defaultName = role.rfind("client", 0) == 0 ? "Client" : "Host";
+	const std::string playerName = s_NetConfig.PlayerName.empty() ? defaultName : s_NetConfig.PlayerName;
+	g_MultiplayerMan.SetLocalInputProvider([](uint32_t, int, PlayerInputFrame& outFrame) { outFrame.Reset(); });
+
+	if (role == "host" || role == "host-nosync") {
+		LobbyHostConfig config;
+		config.Port = s_NetConfig.Port;
+		config.MaxPlayers = 2;
+		config.HostName = playerName;
+		config.ActivityType = s_NetConfig.ActivityType;
+		config.ActivityName = s_NetConfig.ActivityName;
+		config.ScenarioName = s_NetConfig.ScenarioName;
+		config.AllowModSync = role == "host";
+		if (!g_MultiplayerMan.StartHostingLobby(config)) {
+			return fail("StartHostingLobby failed");
+		}
+		if (role == "host-nosync") {
+			if (!waitFor([&]() { return g_MultiplayerMan.GetLobbySnapshot().ModMismatchCount > 0; }, 45000)) {
+				return fail("mismatched client was not rejected");
+			}
+			return pass("mismatch-rejected");
+		}
+		if (!waitFor(
+		        [&]() {
+			        const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+			        if (snapshot.State == ModSyncState::CompletedRestartRequired) {
+				        return true;
+			        }
+			        const LobbySnapshot lobby = g_MultiplayerMan.GetLobbySnapshot();
+			        return lobby.ModMismatchDetail.find("mods synced and verified") != std::string::npos || lobby.ModMismatchDetail.find("declined mod sync") != std::string::npos || lobby.ModMismatchDetail.find("mod sync failed") != std::string::npos || lobby.ModMismatchDetail.find("mod sync error") != std::string::npos;
+		        },
+		        60000)) {
+			const LobbySnapshot lobby = g_MultiplayerMan.GetLobbySnapshot();
+			return fail("no sync outcome detail=" + lobby.ModMismatchDetail);
+		}
+		const LobbySnapshot lobby = g_MultiplayerMan.GetLobbySnapshot();
+		if (lobby.ModMismatchDetail.find("mods synced and verified") != std::string::npos) {
+			return pass("synced digest=" + g_MultiplayerMan.GetLocalManifestDigestHex());
+		}
+		return pass("outcome=" + lobby.ModMismatchDetail);
+	}
+
+	LobbyJoinConfig config;
+	config.Address = s_NetConfig.JoinHostPort;
+	config.DefaultPort = s_NetConfig.Port;
+	config.PlayerName = playerName;
+	config.TimeoutMs = 30000;
+	if (!g_MultiplayerMan.StartJoiningLobby(config)) {
+		if (role == "client-expect-manifest-fail") {
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			if (current.ErrorDetail.find("manifest") != std::string::npos) {
+				return pass("manifest-failure");
+			}
+		}
+		return fail("StartJoiningLobby failed");
+	}
+
+	if (role == "client-expect-manifest-fail") {
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        return current.State == LobbyState::Error && current.ErrorDetail.find("manifest") != std::string::npos;
+		        },
+		        15000)) {
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			return fail("expected manifest failure: state=" + std::to_string(static_cast<int>(current.State)) + " detail=" + current.ErrorDetail);
+		}
+		return pass("manifest-failure");
+	}
+
+	if (role == "client-expect-mismatch") {
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        return current.State == LobbyState::Error && current.Failure == LobbyFailureReason::ModMismatch;
+		        },
+		        45000)) {
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			return fail("expected ModMismatch failure: state=" + std::to_string(static_cast<int>(current.State)) + " failure=" + std::to_string(static_cast<int>(current.Failure)) + " detail=" + current.ErrorDetail);
+		}
+		const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+		if (current.ModMismatchDetail.empty() || current.LocalManifestDigest.empty()) {
+			return fail("mismatch summary missing");
+		}
+		return pass("typed-error");
+	}
+
+	if (!waitFor(
+	        [&]() {
+		        const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		        return snapshot.State == ModSyncState::OfferPending || snapshot.State == ModSyncState::Failed;
+	        },
+	        45000)) {
+		return fail("no sync offer");
+	}
+	{
+		const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (snapshot.State == ModSyncState::Failed) {
+			return fail("sync failed before offer: " + snapshot.ErrorDetail);
+		}
+	}
+	if (role == "client-decline") {
+		if (!g_MultiplayerMan.DeclineModSync()) {
+			return fail("DeclineModSync failed");
+		}
+		if (!waitFor([&]() { return g_MultiplayerMan.GetModSyncSnapshot().State == ModSyncState::Declined; }, 5000)) {
+			return fail("decline not observed");
+		}
+		return pass("declined");
+	}
+	if (role == "client-accept" || role == "client-accept-overwrite" || role == "client-decline-overwrite") {
+		// Preview gating: host sends bounded pre-consent previews independent of Accept; wait until every
+		// offered module's preview file list has arrived before deciding/sending Accept.
+		if (!waitFor(
+		        [&]() {
+			        const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+			        return snapshot.State == ModSyncState::Failed || (snapshot.State == ModSyncState::OfferPending && snapshot.PreviewComplete);
+		        },
+		        30000)) {
+			const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+			return fail("preview file list did not complete: state=" + std::string(MultiplayerMan::ModSyncStateName(snapshot.State)) + " detail=" + snapshot.ErrorDetail);
+		}
+		const ModSyncSnapshot previewSnapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (previewSnapshot.State == ModSyncState::Failed) {
+			return fail("sync failed before preview complete: " + previewSnapshot.ErrorDetail);
+		}
+		if (previewSnapshot.Modules.empty()) {
+			return fail("offer has no modules after preview complete");
+		}
+		size_t previewFilesSeen = 0;
+		for (const ModSyncModuleInfo& module: previewSnapshot.Modules) {
+			if (!module.PreviewComplete || module.PreviewFiles.empty() || module.DigestHex.size() != 64) {
+				return fail("preview/file list missing for module " + module.Name);
+			}
+			if (module.PreviewTruncated != (module.FileCount > module.PreviewFiles.size())) {
+				return fail("preview truncation flag inconsistent for module " + module.Name);
+			}
+			previewFilesSeen += module.PreviewFiles.size();
+		}
+		const bool allowOverwrite = role == "client-accept-overwrite";
+		if (!g_MultiplayerMan.AcceptModSync(allowOverwrite)) {
+			return fail("AcceptModSync failed");
+		}
+		if (!waitFor(
+		        [&]() {
+			        const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+			        return snapshot.State == ModSyncState::CompletedRestartRequired || snapshot.State == ModSyncState::Failed || snapshot.State == ModSyncState::Declined;
+		        },
+		        60000)) {
+			const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+			return fail("sync did not finish: state=" + std::string(MultiplayerMan::ModSyncStateName(snapshot.State)) + " detail=" + snapshot.ErrorDetail);
+		}
+		const ModSyncSnapshot snapshot = g_MultiplayerMan.GetModSyncSnapshot();
+		if (role == "client-decline-overwrite") {
+			if (snapshot.State != ModSyncState::Declined) {
+				return fail("expected decline without overwrite consent: state=" + std::string(MultiplayerMan::ModSyncStateName(snapshot.State)) + " detail=" + snapshot.ErrorDetail);
+			}
+			return pass("declined-overwrite");
+		}
+		if (snapshot.State != ModSyncState::CompletedRestartRequired || !snapshot.RestartRequired) {
+			return fail("sync result state=" + std::string(MultiplayerMan::ModSyncStateName(snapshot.State)) + " detail=" + snapshot.ErrorDetail);
+		}
+		if (snapshot.FilesTotal == 0 || snapshot.FilesCompleted != snapshot.FilesTotal) {
+			return fail("file count mismatch " + std::to_string(snapshot.FilesCompleted) + "/" + std::to_string(snapshot.FilesTotal));
+		}
+		return pass("files=" + std::to_string(snapshot.FilesCompleted) + " preview=" + std::to_string(previewFilesSeen) + " bytes=" + std::to_string(snapshot.BytesCompleted) + " digest=" + g_MultiplayerMan.GetLocalManifestDigestHex());
+	}
+
+	return fail("unknown role");
+}
+
+/// <summary>
 /// Self-invoking lambda that installs exception handlers before Main is executed.
 /// </summary>
 static const bool RTESetExceptionHandlers = []() {
@@ -1769,7 +2018,7 @@ int main(int argc, char** argv) {
 	g_MultiplayerMan.Configure(s_NetConfig);
 
 	if (s_NetSelfTest) {
-		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz);
+		const bool netSelfTestPassed = NetSelfTest::Run(s_NetSelfTestFuzz, s_NetSelfTestManifest, s_NetSelfTestModSync);
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
@@ -1795,6 +2044,14 @@ int main(int argc, char** argv) {
 		allegro_exit();
 		SDL_Quit();
 		return lobbyTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+
+	if (!s_ModSyncTestRole.empty()) {
+		const bool modSyncTestPassed = RunModSyncHeadlessTest(s_ModSyncTestRole);
+		DestroyManagers();
+		allegro_exit();
+		SDL_Quit();
+		return modSyncTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 	}
 
 	if (!System::IsInExternalModuleValidationMode()) {
@@ -1851,6 +2108,7 @@ int main(int argc, char** argv) {
 					hostConfig.MaxPlayers = s_NetConfig.Humans;
 					hostConfig.RequireEncryption = s_NetConfig.RequireEncryption;
 					hostConfig.InputLogPath = s_NetConfig.InputLogPath;
+					hostConfig.AllowModSync = s_NetConfig.AllowModSync;
 					hostConfig.HostName = s_NetConfig.PlayerName.empty() ? "Host" : s_NetConfig.PlayerName;
 					hostConfig.ActivityType = s_NetConfig.ActivityType;
 					hostConfig.ActivityName = s_NetConfig.ActivityName;

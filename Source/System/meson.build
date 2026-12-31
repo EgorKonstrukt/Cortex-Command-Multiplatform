@@ -25,6 +25,9 @@ sources += files(
 'NetConnection.cpp',
 'NetLog.cpp',
 'NetSelfTest.cpp',
+'Sha256.cpp',
+'ModManifest.cpp',
+'ModSync.cpp',
 'PlayerInputFrame.cpp',
 'PlayerColorTable.cpp',
 'SelfTest.cpp',
@@ -45,6 +48,14 @@ sources += files(
 if host_machine.system() == 'android'
 sources += files('AndroidStorage.cpp', 'TouchControls.cpp')
 endif
+
+# Vendored SHA-256 implementation translation unit (isolated from the project PCH; no extra deps).
+sha256_impl_lib = static_library(
+  'Sha256Impl',
+  files('sha256_impl.cpp'),
+  include_directories: external_inc_dirs,
+)
+source_libs += sha256_impl_lib
 
 # Audio backend (vendored miniaudio + stb_vorbis) is built as a small static library without the
 # project's precompiled header, since miniaudio's implementation TU must be compiled standalone.

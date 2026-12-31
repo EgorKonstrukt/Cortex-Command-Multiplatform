@@ -116,13 +116,16 @@ void ScenarioGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	CreateActivityInfoBox();
 	CreateSceneInfoBox();
 
-	m_ActivityConfigBox = std::make_unique<ScenarioActivityConfigGUI>(m_GUIControlManager.get());
-
 	m_ZoomInButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonZoomIn"));
 	m_ZoomOutButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonZoomOut"));
 	m_ZoomFitButton = dynamic_cast<GUIButton*>(m_GUIControlManager->GetControl("ButtonZoomFit"));
 	m_TouchHintLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTouchHint"));
 	ApplyTouchLayout();
+
+	// Construct the Activity config box only after ApplyTouchLayout() has positioned the config root containers: its constructor calls LayoutTouchConfig(),
+	// which lays out children using absolute TouchUI coordinates. Constructing it before ApplyTouchLayout() shifts the config root a second time,
+	// pushing the rightmost AI Skill sliders and the Start Game button outside the root hit/clip rect.
+	m_ActivityConfigBox = std::make_unique<ScenarioActivityConfigGUI>(m_GUIControlManager.get());
 }
 
 void ScenarioGUI::ApplyTouchLayout() {

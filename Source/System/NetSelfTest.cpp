@@ -1,12 +1,17 @@
 #include "NetSelfTest.h"
 
 #include "GameVersion.h"
+#include "ModManifest.h"
+#include "ModSync.h"
 #include "NetConnection.h"
 #include "NetLog.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
+#include "Sha256.h"
+#include "System.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +22,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -2435,13 +2441,844 @@ namespace {
 		Check(autoPingOk, "Established connections send an immediate Ping so the host samples RTT/jitter before computing D");
 	}
 
+	NetProtocol::ModManifestDigest DigestOfByte(uint8_t value) {
+		NetProtocol::ModManifestDigest digest{};
+		digest.fill(value);
+		return digest;
+	}
+
+	ModManifest::ModuleRecord MakeTestModule(const std::string& name, ModManifest::ModuleKind kind, const std::vector<std::pair<std::string, uint8_t>>& files) {
+		ModManifest::ModuleRecord module;
+		module.Name = name;
+		module.Kind = kind;
+		for (const auto& [path, hashByte]: files) {
+			ModManifest::FileRecord file;
+			file.Path = path;
+			file.Size = static_cast<uint64_t>(path.size()) + static_cast<uint64_t>(hashByte);
+			file.Hash = DigestOfByte(hashByte);
+			module.Files.push_back(std::move(file));
+		}
+		ModManifest::CanonicalizeModule(module);
+		return module;
+	}
+
+	void TestPhase8Sha256AndManifest() {
+		auto digestHex = [](const std::string& input) {
+			const Sha256::Digest digest = Sha256::HashBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(input.data()), input.size()));
+			return Sha256::ToHex(digest);
+		};
+		Check(Sha256::ToHex(Sha256::HashBytes(std::span<const uint8_t>())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "SHA-256 empty string FIPS vector");
+		Check(digestHex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 'abc' FIPS vector");
+		Check(digestHex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "SHA-256 two-block FIPS vector");
+
+		{
+			Sha256::Hasher hasher;
+			std::array<uint8_t, 1000> chunk{};
+			chunk.fill(0x61);
+			for (int index = 0; index < 1000; ++index) {
+				hasher.Update(chunk.data(), chunk.size());
+			}
+			Check(Sha256::ToHex(hasher.Final()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 1,000,000 'a' bytes streaming vector");
+		}
+		{
+			const std::vector<uint8_t> zeros55(55, 0);
+			const std::vector<uint8_t> zeros56(56, 0);
+			const std::vector<uint8_t> zeros57(57, 0);
+			const std::vector<uint8_t> zeros64(64, 0);
+			Check(Sha256::ToHex(Sha256::HashBytes(zeros55)) == "02779466cdec163811d078815c633f21901413081449002f24aa3e80f0b88ef7", "SHA-256 55 zero-byte padding boundary vector");
+			Check(Sha256::ToHex(Sha256::HashBytes(zeros56)) == "d4817aa5497628e7c77e6b606107042bbba3130888c5f47a375e6179be789fbb", "SHA-256 56 zero-byte padding boundary vector");
+			Check(Sha256::ToHex(Sha256::HashBytes(zeros57)) == "65a16cb7861335d5ace3c60718b5052e44660726da4cd13bb745381b235a1785", "SHA-256 57 zero-byte padding boundary vector");
+			Check(Sha256::ToHex(Sha256::HashBytes(zeros64)) == "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b", "SHA-256 64 zero-byte block vector");
+		}
+		{
+			Sha256::Digest parsed{};
+			Check(Sha256::FromHex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", parsed) && Sha256::ToHex(parsed) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 hex round-trip");
+			Check(!Sha256::FromHex("xyz", parsed) && !Sha256::FromHex(std::string(64, 'g'), parsed), "SHA-256 hex parser rejects invalid input");
+		}
+
+		const ModManifest::ModuleRecord baseA = MakeTestModule("Base.rte", ModManifest::ModuleKind::Official, {{"Scripts/b.lua", 2}, {"Index.ini", 1}});
+		const ModManifest::ModuleRecord baseB = MakeTestModule("Base.rte", ModManifest::ModuleKind::Official, {{"Index.ini", 1}, {"Scripts/b.lua", 2}});
+		Check(baseA.Files.size() == 2 && baseA.Files[0].Path == "Index.ini" && baseA.Files[1].Path == "Scripts/b.lua" && Sha256::Equal(baseA.Digest, baseB.Digest), "manifest canonical file ordering is stable and digest order-independent");
+		ModManifest::ModuleRecord baseChanged = baseA;
+		baseChanged.Files[0].Hash[0] ^= 0x01;
+		ModManifest::CanonicalizeModule(baseChanged);
+		Check(!Sha256::Equal(baseA.Digest, baseChanged.Digest), "one-byte file change alters the module digest");
+
+		const ModManifest::ModuleRecord userMod = MakeTestModule("TestMod.rte", ModManifest::ModuleKind::User, {{"Data/Hello.txt", 7}});
+		ModManifest::Manifest manifestForward;
+		manifestForward.Modules = {baseA, userMod};
+		ModManifest::CanonicalizeManifest(manifestForward);
+		ModManifest::Manifest manifestReverse;
+		manifestReverse.Modules = {userMod, baseA};
+		ModManifest::CanonicalizeManifest(manifestReverse);
+		Check(Sha256::Equal(manifestForward.Digest, manifestReverse.Digest) && manifestForward.Digest != NetProtocol::ModManifestDigest(), "overall manifest digest is independent of module input order");
+
+		ModManifest::Manifest manifestUserChanged = manifestForward;
+		manifestUserChanged.Modules[1].Files[0].Hash[0] ^= 0x01;
+		ModManifest::CanonicalizeManifest(manifestUserChanged);
+		Check(!Sha256::Equal(manifestForward.Digest, manifestUserChanged.Digest), "changed user file alters the overall manifest digest");
+
+		Check(ModManifest::IsVolatilePath(".hidden/x") && ModManifest::IsVolatilePath("a/.x") && ModManifest::IsVolatilePath("a/Log.log") && ModManifest::IsVolatilePath("Thumbs.db") && ModManifest::IsVolatilePath("!NEW") && !ModManifest::IsVolatilePath("Scripts/Test.lua"), "manifest excludes volatile/hidden/log files");
+		Check(ModManifest::IsSafeModuleName("TestMod.rte") && !ModManifest::IsSafeModuleName("../x.rte") && !ModManifest::IsSafeModuleName("a/b.rte") && !ModManifest::IsSafeModuleName("") && !ModManifest::IsSafeModuleName(std::string(65, 'a')), "manifest module name validation");
+
+		ModManifest::Manifest localClient;
+		localClient.Modules = {baseA};
+		ModManifest::CanonicalizeManifest(localClient);
+		const ModManifest::DiffSummary addedDiff = ModManifest::Diff(localClient, manifestForward);
+		Check(addedDiff.ModulesAdded == 1 && addedDiff.ModulesRemoved == 0 && addedDiff.FilesAdded == 1 && addedDiff.AddedModules.size() == 1 && addedDiff.AddedModules[0] == "TestMod.rte", "diff summary reports added module/file for sync UI");
+		const ModManifest::DiffSummary removedDiff = ModManifest::Diff(manifestForward, localClient);
+		Check(removedDiff.ModulesRemoved == 1 && removedDiff.FilesRemoved == 1, "diff summary reports removed module/file");
+		const ModManifest::DiffSummary sameDiff = ModManifest::Diff(manifestForward, manifestForward);
+		Check(sameDiff.Identical() && sameDiff.Format(4).find("mods +0 -0 ~0") != std::string::npos, "diff summary identical manifests and header format");
+		const ModManifest::DiffSummary changedDiff = ModManifest::Diff(manifestForward, manifestUserChanged);
+		Check(changedDiff.ModulesChanged == 1 && changedDiff.FilesChanged == 1, "diff summary reports changed file hash");
+
+		// Phase 8 wire codec vectors.
+		const uint16_t firstSyncId = static_cast<uint16_t>(NetProtocol::MessageType::ModManifestRequest);
+		const uint16_t lastSyncId = static_cast<uint16_t>(NetProtocol::MessageType::ModSyncProgress);
+		bool allSyncIdsKnown = true;
+		for (uint16_t id = firstSyncId; id <= lastSyncId; ++id) {
+			allSyncIdsKnown = allSyncIdsKnown && NetProtocol::IsKnownMessageType(id) && NetProtocol::IsModSyncControlMessageType(id);
+		}
+		Check(firstSyncId == 0x0501 && lastSyncId == 0x050E && allSyncIdsKnown && !NetProtocol::IsKnownMessageType(0x0500) && !NetProtocol::IsKnownMessageType(0x050F) && !NetProtocol::IsKnownMessageType(0x0801) && !NetProtocol::IsModSyncControlMessageType(0x0401), "Phase 8 mod-sync IDs 0x0501-0x050E are known; 0x0500/0x050F/0x0801 remain rejected");
+
+		{
+			NetProtocol::ModManifestRequestMessage request;
+			request.RequestId = 7;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModManifestRequestMessage decoded;
+			Check(NetProtocol::EncodeModManifestRequestPayload(request, payload) && NetProtocol::DecodeModManifestRequestPayload(Bytes(payload), decoded) && decoded.RequestId == 7, "ModManifestRequest round-trip");
+			auto truncated = payload;
+			truncated.pop_back();
+			auto trailing = payload;
+			trailing.push_back(0);
+			NetProtocol::ModManifestRequestMessage badFlags = request;
+			badFlags.Flags = 1;
+			std::vector<uint8_t> ignoredPayload;
+			Check(!NetProtocol::DecodeModManifestRequestPayload(Bytes(truncated), decoded) && !NetProtocol::DecodeModManifestRequestPayload(Bytes(trailing), decoded) && !NetProtocol::EncodeModManifestRequestPayload(badFlags, ignoredPayload), "ModManifestRequest rejects truncated/trailing/bad flags");
+		}
+		{
+			NetProtocol::ModManifestResponseMessage response;
+			response.RequestId = 3;
+			response.OverallDigest = DigestOfByte(9);
+			NetProtocol::ModManifestModuleSummary module;
+			module.Kind = NetProtocol::c_ModSyncKindUser;
+			module.Name = "TestMod.rte";
+			module.Digest = DigestOfByte(8);
+			module.FileCount = 2;
+			module.TotalBytes = 123;
+			response.Modules.push_back(module);
+			std::vector<uint8_t> payload;
+			NetProtocol::ModManifestResponseMessage decoded;
+			Check(NetProtocol::EncodeModManifestResponsePayload(response, payload) && NetProtocol::DecodeModManifestResponsePayload(Bytes(payload), decoded) && decoded.Modules.size() == 1 && decoded.Modules[0].Name == "TestMod.rte" && decoded.OverallDigest == response.OverallDigest, "ModManifestResponse round-trip");
+			NetProtocol::ModManifestResponseMessage bad = response;
+			bad.Modules[0].Name = "../evil.rte";
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects traversal module names");
+			bad = response;
+			bad.Modules[0].Kind = 5;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects invalid module kind");
+			bad = response;
+			bad.Modules[0].FileCount = NetProtocol::c_MaxManifestSummaryFilesPerModule + 1;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects summary file count above manifest limit");
+			bad = response;
+			bad.Modules[0].TotalBytes = NetProtocol::c_MaxManifestSummaryBytesPerModule + 1;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects summary bytes above manifest limit");
+			bad = response;
+			bad.ManifestVersion = 2;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects unsupported manifest version");
+			bad = response;
+			bad.Flags = 0x02;
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects unknown flags");
+			bad = response;
+			NetProtocol::ModManifestModuleSummary duplicateCase = response.Modules[0];
+			duplicateCase.Name = "testmod.rte";
+			bad.Modules.push_back(duplicateCase);
+			Check(!NetProtocol::EncodeModManifestResponsePayload(bad, badPayload), "ModManifestResponse rejects case-insensitive duplicate module names");
+			// Stock Data/Base.rte scale (4418 files, 183,550,055 bytes) must encode/decode (manifest caps, not sync caps).
+			NetProtocol::ModManifestResponseMessage stockScale;
+			stockScale.RequestId = 11;
+			stockScale.OverallDigest = DigestOfByte(12);
+			NetProtocol::ModManifestModuleSummary baseSummary = module;
+			baseSummary.Kind = NetProtocol::c_ModSyncKindOfficial;
+			baseSummary.Name = "Base.rte";
+			baseSummary.FileCount = 4418;
+			baseSummary.TotalBytes = 183550055ULL;
+			stockScale.Modules.push_back(baseSummary);
+			std::vector<uint8_t> stockPayload;
+			NetProtocol::ModManifestResponseMessage stockDecoded;
+			Check(NetProtocol::EncodeModManifestResponsePayload(stockScale, stockPayload) && NetProtocol::DecodeModManifestResponsePayload(Bytes(stockPayload), stockDecoded) && stockDecoded.Modules.size() == 1 && stockDecoded.Modules[0].FileCount == 4418 && stockDecoded.Modules[0].TotalBytes == 183550055ULL, "ModManifestResponse encodes stock Data/Base.rte scale summary (4418 files / 183,550,055 bytes)");
+			baseSummary.FileCount = static_cast<uint32_t>(ModManifest::c_MaxFilesPerModule);
+			baseSummary.TotalBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+			stockScale.Modules[0] = baseSummary;
+			Check(NetProtocol::EncodeModManifestResponsePayload(stockScale, stockPayload), "ModManifestResponse encodes maximum documented manifest summary limits");
+		}
+		{
+			NetProtocol::ModSyncOfferMessage offer;
+			offer.SessionId = 0x51;
+			offer.OfferId = 2;
+			offer.HostManifestDigest = DigestOfByte(1);
+			offer.ClientManifestDigest = DigestOfByte(2);
+			NetProtocol::ModSyncOfferModule module;
+			module.Name = "TestMod.rte";
+			module.Digest = DigestOfByte(3);
+			module.FileCount = 1;
+			module.TotalBytes = 16;
+			module.OverwriteNeeded = true;
+			offer.Modules.push_back(module);
+			offer.TotalFiles = 1;
+			offer.TotalBytes = 16;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncOfferMessage decoded;
+			Check(NetProtocol::EncodeModSyncOfferPayload(offer, payload) && NetProtocol::DecodeModSyncOfferPayload(Bytes(payload), decoded) && decoded.Modules.size() == 1 && decoded.Modules[0].OverwriteNeeded && decoded.SessionId == 0x51, "ModSyncOffer round-trip");
+			NetProtocol::ModSyncOfferMessage bad = offer;
+			bad.SessionId = 0;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncOfferPayload(bad, badPayload), "ModSyncOffer rejects zero session id");
+			bad = offer;
+			bad.Modules[0].Kind = NetProtocol::c_ModSyncKindOfficial;
+			Check(!NetProtocol::EncodeModSyncOfferPayload(bad, badPayload), "ModSyncOffer rejects official/unknown module kind");
+			bad = offer;
+			bad.TotalFiles = 2;
+			Check(!NetProtocol::EncodeModSyncOfferPayload(bad, badPayload), "ModSyncOffer rejects inconsistent total file count");
+			auto truncated = payload;
+			truncated.resize(payload.size() / 2);
+			Check(!NetProtocol::DecodeModSyncOfferPayload(Bytes(truncated), decoded), "ModSyncOffer decode rejects truncation");
+		}
+		{
+			NetProtocol::ModSyncModuleFilesMessage files;
+			files.SessionId = 0x51;
+			files.ModuleName = "TestMod.rte";
+			files.StartIndex = 0;
+			files.TotalCount = 1;
+			NetProtocol::ModSyncFileEntry entry;
+			entry.Path = "Data/Hello.txt";
+			entry.Size = 11;
+			entry.Hash = DigestOfByte(4);
+			files.Files.push_back(entry);
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncModuleFilesMessage decoded;
+			Check(NetProtocol::EncodeModSyncModuleFilesPayload(files, payload) && NetProtocol::DecodeModSyncModuleFilesPayload(Bytes(payload), decoded) && decoded.Files.size() == 1 && decoded.Files[0].Path == "Data/Hello.txt", "ModSyncModuleFiles round-trip");
+			NetProtocol::ModSyncModuleFilesMessage bad = files;
+			bad.Files[0].Path = "../evil.txt";
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects traversal paths");
+			bad = files;
+			bad.TotalCount = 0;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects zero total count");
+			bad = files;
+			bad.Files.push_back(entry);
+			bad.Files[1].Path = "Data/Other.txt";
+			bad.TotalCount = 1;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects entry count exceeding total count");
+			bad = files;
+			bad.StartIndex = 1;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects start index beyond total");
+			bad = files;
+			bad.Flags = 0x01; // Preview flag requires startIndex 0 (already 0) and <=16 entries.
+			Check(NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles accepts pre-consent preview flag");
+			bad.StartIndex = 0;
+			bad.Flags = 0x02;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects unknown flags");
+			bad.Flags = 0x01;
+			bad.StartIndex = 1;
+			bad.TotalCount = 2;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles rejects preview with non-zero start index");
+			// Multi-message protocol: StartIndex=0, TotalCount=2, one entry is valid; a later message continues at 1.
+			bad = files;
+			bad.TotalCount = 2;
+			Check(NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles accepts first chunk of a multi-message file list");
+			bad.StartIndex = 1;
+			Check(NetProtocol::EncodeModSyncModuleFilesPayload(bad, badPayload), "ModSyncModuleFiles accepts continuation chunk");
+			// F4 caps: max 16 entries per message and encoded payload <= 2048 bytes.
+			NetProtocol::ModSyncModuleFilesMessage capped;
+			capped.SessionId = 0x51;
+			capped.ModuleName = "TestMod.rte";
+			capped.StartIndex = 0;
+			capped.TotalCount = 17;
+			for (int index = 0; index < 17; ++index) {
+				NetProtocol::ModSyncFileEntry cappedEntry;
+				cappedEntry.Path = "Files/F" + std::to_string(index) + ".txt";
+				cappedEntry.Size = 1;
+				cappedEntry.Hash = DigestOfByte(4);
+				capped.Files.push_back(cappedEntry);
+			}
+			std::vector<uint8_t> cappedPayload;
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(capped, cappedPayload), "ModSyncModuleFiles rejects 17 entries above 16-entry list cap");
+			capped.Files.pop_back();
+			capped.TotalCount = 16;
+			capped.Flags = 0x01;
+			Check(NetProtocol::EncodeModSyncModuleFilesPayload(capped, cappedPayload), "ModSyncModuleFiles accepts 16 short preview entries");
+			NetProtocol::ModSyncModuleFilesMessage longPaths;
+			longPaths.SessionId = 0x51;
+			longPaths.ModuleName = "TestMod.rte";
+			longPaths.StartIndex = 0;
+			longPaths.TotalCount = 16;
+			longPaths.Flags = 0x01;
+			for (int index = 0; index < 16; ++index) {
+				NetProtocol::ModSyncFileEntry longEntry;
+				const std::string suffix = std::to_string(index);
+				longEntry.Path = "Files/" + suffix + std::string(240 - 6 - suffix.size() - 4, 'a') + ".txt";
+				longEntry.Size = 1;
+				longEntry.Hash = DigestOfByte(4);
+				longPaths.Files.push_back(longEntry);
+			}
+			Check(!NetProtocol::EncodeModSyncModuleFilesPayload(longPaths, cappedPayload), "ModSyncModuleFiles rejects preview payload above 2048-byte cap");
+			Check(NetProtocol::c_MaxSyncOfferModules * NetProtocol::c_MaxSyncModuleFilesPayloadBytes + 8192 < NetProtocol::c_MaxInboundQueuedBytes, "Preview burst (16 modules x 2048 bytes plus offer/manifest headroom) fits bounded inbound control queue");
+		}
+		{
+			NetProtocol::ModSyncAcceptMessage accept;
+			accept.SessionId = 0x51;
+			accept.AcceptedMask = 0x01;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncAcceptMessage decoded;
+			Check(NetProtocol::EncodeModSyncAcceptPayload(accept, payload) && NetProtocol::DecodeModSyncAcceptPayload(Bytes(payload), decoded) && decoded.AcceptedMask == 1, "ModSyncAccept round-trip");
+			accept.AcceptedMask = 0;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncAcceptPayload(accept, badPayload), "ModSyncAccept rejects zero mask");
+			accept.AcceptedMask = 1U << 16;
+			Check(!NetProtocol::EncodeModSyncAcceptPayload(accept, badPayload), "ModSyncAccept rejects mask above 16 modules");
+			accept.AcceptedMask = 0x01;
+		}
+		{
+			NetProtocol::ModSyncDeclineMessage decline;
+			decline.SessionId = 0x51;
+			decline.Reason = "declined by user";
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncDeclineMessage decoded;
+			Check(NetProtocol::EncodeModSyncDeclinePayload(decline, payload) && NetProtocol::DecodeModSyncDeclinePayload(Bytes(payload), decoded) && decoded.Reason == "declined by user", "ModSyncDecline round-trip");
+			auto trailing = payload;
+			trailing.push_back(0);
+			Check(!NetProtocol::DecodeModSyncDeclinePayload(Bytes(trailing), decoded), "ModSyncDecline rejects trailing bytes");
+		}
+		{
+			NetProtocol::ModSyncChunkRequestMessage request;
+			request.SessionId = 0x51;
+			request.ModuleName = "TestMod.rte";
+			request.Path = "Data/Hello.txt";
+			request.Offset = 5;
+			request.Length = 6;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncChunkRequestMessage decoded;
+			Check(NetProtocol::EncodeModSyncChunkRequestPayload(request, payload) && NetProtocol::DecodeModSyncChunkRequestPayload(Bytes(payload), decoded) && decoded.Offset == 5 && decoded.Length == 6, "ModSyncChunkRequest round-trip");
+			request.Path = "C:/x";
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncChunkRequestPayload(request, badPayload), "ModSyncChunkRequest rejects drive-letter path");
+			request.Path = "Data/Hello.txt";
+			request.Length = NetProtocol::c_MaxSyncChunkBytes + 1;
+			Check(!NetProtocol::EncodeModSyncChunkRequestPayload(request, badPayload), "ModSyncChunkRequest rejects oversize chunk length");
+			request.Length = 6;
+			request.Offset = NetProtocol::c_MaxSyncFileBytes;
+			Check(!NetProtocol::EncodeModSyncChunkRequestPayload(request, badPayload), "ModSyncChunkRequest rejects offset beyond max file size");
+		}
+		{
+			NetProtocol::ModSyncChunkMessage chunk;
+			chunk.SessionId = 0x51;
+			chunk.ModuleName = "TestMod.rte";
+			chunk.Path = "Data/Hello.txt";
+			chunk.Offset = 0;
+			chunk.Bytes = {1, 2, 3, 4};
+			chunk.ChunkHash = DigestOfByte(5);
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncChunkMessage decoded;
+			Check(NetProtocol::EncodeModSyncChunkPayload(chunk, payload) && NetProtocol::DecodeModSyncChunkPayload(Bytes(payload), decoded) && decoded.Bytes.size() == 4 && decoded.ChunkHash == chunk.ChunkHash, "ModSyncChunk round-trip");
+			auto truncated = payload;
+			truncated.resize(payload.size() - 4);
+			Check(!NetProtocol::DecodeModSyncChunkPayload(Bytes(truncated), decoded), "ModSyncChunk decode rejects truncation");
+			NetProtocol::ModSyncChunkMessage bad = chunk;
+			bad.Bytes.clear();
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncChunkPayload(bad, badPayload), "ModSyncChunk rejects empty bytes");
+			bad = chunk;
+			bad.Bytes.assign(NetProtocol::c_MaxSyncChunkBytes + 1, 0x11);
+			Check(!NetProtocol::EncodeModSyncChunkPayload(bad, badPayload), "ModSyncChunk rejects oversize chunk bytes");
+		}
+		{
+			NetProtocol::ModSyncFileCompleteMessage complete;
+			complete.SessionId = 0x51;
+			complete.ModuleName = "TestMod.rte";
+			complete.Path = "Data/Hello.txt";
+			complete.FileHash = DigestOfByte(6);
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncFileCompleteMessage decoded;
+			Check(NetProtocol::EncodeModSyncFileCompletePayload(complete, payload) && NetProtocol::DecodeModSyncFileCompletePayload(Bytes(payload), decoded) && decoded.Path == complete.Path, "ModSyncFileComplete round-trip");
+		}
+		{
+			NetProtocol::ModSyncCompleteMessage complete;
+			complete.SessionId = 0x51;
+			complete.Result = 0;
+			complete.NewManifestDigest = DigestOfByte(7);
+			complete.Detail = "mods installed; restart and rejoin";
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncCompleteMessage decoded;
+			Check(NetProtocol::EncodeModSyncCompletePayload(complete, payload) && NetProtocol::DecodeModSyncCompletePayload(Bytes(payload), decoded) && decoded.Result == 0 && decoded.NewManifestDigest == complete.NewManifestDigest, "ModSyncComplete round-trip");
+			complete.Result = 2;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncCompletePayload(complete, badPayload), "ModSyncComplete rejects invalid result");
+		}
+		{
+			NetProtocol::ModSyncErrorMessage error;
+			error.SessionId = 0x51;
+			error.Code = NetProtocol::ModSyncErrorCode::DigestMismatch;
+			error.Detail = "digest mismatch";
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncErrorMessage decoded;
+			Check(NetProtocol::EncodeModSyncErrorPayload(error, payload) && NetProtocol::DecodeModSyncErrorPayload(Bytes(payload), decoded) && decoded.Code == NetProtocol::ModSyncErrorCode::DigestMismatch, "ModSyncError round-trip");
+			error.Code = NetProtocol::ModSyncErrorCode::Count;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncErrorPayload(error, badPayload), "ModSyncError rejects unknown codes");
+		}
+		{
+			NetProtocol::ModSyncOverwriteConsentMessage consent;
+			consent.SessionId = 0x51;
+			consent.ModuleName = "TestMod.rte";
+			consent.Allow = 1;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncOverwriteConsentMessage decoded;
+			Check(NetProtocol::EncodeModSyncOverwriteConsentPayload(consent, payload) && NetProtocol::DecodeModSyncOverwriteConsentPayload(Bytes(payload), decoded) && decoded.Allow == 1, "ModSyncOverwriteConsent round-trip");
+			consent.Allow = 2;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncOverwriteConsentPayload(consent, badPayload), "ModSyncOverwriteConsent rejects invalid allow value");
+		}
+		{
+			NetProtocol::ModSyncResultMessage result;
+			result.SessionId = 0x51;
+			result.Result = static_cast<uint8_t>(NetProtocol::ModSyncResultCode::RestartRequired);
+			result.HostManifestDigest = DigestOfByte(3);
+			result.Detail = "mods installed; restart and rejoin";
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncResultMessage decoded;
+			Check(NetProtocol::EncodeModSyncResultPayload(result, payload) && NetProtocol::DecodeModSyncResultPayload(Bytes(payload), decoded) && decoded.Result == result.Result, "ModSyncResult round-trip");
+			result.Result = static_cast<uint8_t>(NetProtocol::ModSyncResultCode::Count);
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncResultPayload(result, badPayload), "ModSyncResult rejects unknown result codes");
+		}
+		{
+			NetProtocol::ModSyncProgressMessage progress;
+			progress.SessionId = 0x51;
+			progress.FilesVerified = 1;
+			progress.FilesTotal = 2;
+			progress.BytesVerified = 10;
+			progress.BytesTotal = 20;
+			std::vector<uint8_t> payload;
+			NetProtocol::ModSyncProgressMessage decoded;
+			Check(NetProtocol::EncodeModSyncProgressPayload(progress, payload) && NetProtocol::DecodeModSyncProgressPayload(Bytes(payload), decoded) && decoded.FilesTotal == 2 && decoded.BytesTotal == 20, "ModSyncProgress round-trip");
+			progress.FilesVerified = 3;
+			std::vector<uint8_t> badPayload;
+			Check(!NetProtocol::EncodeModSyncProgressPayload(progress, badPayload), "ModSyncProgress rejects verified > total");
+		}
+	}
+
+	void TestPhase8ModSyncFilesystem() {
+		namespace fs = std::filesystem;
+		ModSync::PathStatus status = ModSync::PathStatus::Ok;
+		Check(!ModSync::ValidateRelativePath("../x", status) && status == ModSync::PathStatus::Traversal, "ModSync path rejects traversal");
+		Check(!ModSync::ValidateRelativePath("C:/x", status) && status == ModSync::PathStatus::DriveLetter, "ModSync path rejects drive letters");
+		Check(!ModSync::ValidateRelativePath("C:\\x", status) && status == ModSync::PathStatus::DriveLetter, "ModSync path rejects backslash drive paths");
+		Check(!ModSync::ValidateRelativePath("/abs", status) && status == ModSync::PathStatus::Absolute, "ModSync path rejects absolute paths");
+		Check(!ModSync::ValidateRelativePath("//server/share", status) && status == ModSync::PathStatus::Unc, "ModSync path rejects UNC paths");
+		Check(!ModSync::ValidateRelativePath("a/../../b", status) && status == ModSync::PathStatus::Traversal, "ModSync path rejects embedded traversal");
+		Check(!ModSync::ValidateRelativePath("a//b", status) && status == ModSync::PathStatus::EmptyComponent, "ModSync path rejects empty components");
+		Check(!ModSync::ValidateRelativePath("", status) && status == ModSync::PathStatus::Empty, "ModSync path rejects empty paths");
+		Check(!ModSync::ValidateRelativePath("a/./b", status) && status == ModSync::PathStatus::DotComponent, "ModSync path rejects dot components");
+		Check(!ModSync::ValidateRelativePath("a/b ", status) && status == ModSync::PathStatus::TrailingDotOrSpace, "ModSync path rejects trailing space");
+		Check(!ModSync::ValidateRelativePath("CON", status) && status == ModSync::PathStatus::ReservedName, "ModSync path rejects reserved device names");
+		Check(!ModSync::ValidateRelativePath("a/b\x01.txt", status) && status == ModSync::PathStatus::ControlChar, "ModSync path rejects control characters");
+		Check(!ModSync::ValidateRelativePath("a/\xC2\x80.txt", status) && status == ModSync::PathStatus::ControlChar, "ModSync path rejects C1 control characters");
+		Check(!ModSync::ValidateRelativePath(".hidden/x", status) && status == ModSync::PathStatus::HiddenComponent, "ModSync path rejects hidden components");
+		Check(!ModSync::ValidateRelativePath("Files/Thumbs.db", status) && status == ModSync::PathStatus::VolatilePath, "ModSync path rejects volatile manifest-excluded files");
+		Check(!ModSync::ValidateRelativePath("Files/Log.log", status) && status == ModSync::PathStatus::VolatilePath, "ModSync path rejects volatile .log file");
+		Check(!ModSync::ValidateRelativePath("Files/CONIN$/x", status) && status == ModSync::PathStatus::ReservedName, "ModSync path rejects CONIN$ reserved name");
+		Check(!ModSync::ValidateRelativePath("Files/COM0", status) && status == ModSync::PathStatus::ReservedName && !ModSync::ValidateRelativePath("Files/LPT0", status) && status == ModSync::PathStatus::ReservedName, "ModSync path rejects COM0/LPT0 reserved names");
+		Check(!ModSync::ValidateModuleName(".hidden.rte", status) && !ModSync::ValidateModuleName("COM0.rte", status), "ModSync module name rejects hidden/reserved names");
+		Check(!ModSync::ValidateRelativePath("a/b*c.txt", status) && status == ModSync::PathStatus::InvalidChar, "ModSync path rejects Windows-invalid characters");
+		Check(!ModSync::ValidateRelativePath("a\\b", status) && status == ModSync::PathStatus::Backslash, "ModSync path rejects backslashes");
+		Check(!ModSync::ValidateRelativePath(std::string(245, 'a'), status) && status == ModSync::PathStatus::TooLong, "ModSync path rejects overlong paths");
+		{
+			std::string deep = "a";
+			for (int index = 0; index < 17; ++index) {
+				deep += "/a";
+			}
+			Check(!ModSync::ValidateRelativePath(deep, status) && status == ModSync::PathStatus::TooManyComponents, "ModSync path rejects too many components");
+		}
+		Check(ModSync::ValidateRelativePath("Files/Hello.txt", status) && status == ModSync::PathStatus::Ok, "ModSync path accepts canonical relative paths");
+
+		Check(ModSync::ValidateModuleName("TestMod.rte", status) && !ModSync::ValidateModuleName("BadName", status) && !ModSync::ValidateModuleName("../Evil.rte", status) && !ModSync::ValidateModuleName("a/b.rte", status) && !ModSync::ValidateModuleName(std::string(80, 'x'), status), "ModSync module name validation");
+		Check(ModSync::IsOfficialModuleName("Base.rte") && ModSync::IsOfficialModuleName("base.rte") && !ModSync::IsOfficialModuleName("TestMod.rte"), "ModSync official module guard (case-insensitive, shared with PresetMan)");
+
+		std::string firstPath;
+		std::string secondPath;
+		Check(ModSync::HasCaseInsensitiveCollision({"Files/A.txt", "Files/a.txt"}, firstPath, secondPath) && !ModSync::HasCaseInsensitiveCollision({"Files/A.txt", "Files/B.txt"}, firstPath, secondPath), "ModSync case-insensitive path collision detection");
+		Check(ModSync::ValidateChunkRange(10, 0, 10) && ModSync::ValidateChunkRange(10, 9, 1) && !ModSync::ValidateChunkRange(10, 10, 1) && !ModSync::ValidateChunkRange(10, 5, 6) && !ModSync::ValidateChunkRange(10, 0, 0) && !ModSync::ValidateChunkRange(10, 0, ModSync::c_MaxChunkBytes + 1), "ModSync chunk range validation");
+		{
+			ModSync::ChunkIdentity chunkA{0x51, "TestMod.rte", "Files/Hello.txt", 16, 14, DigestOfByte(3)};
+			ModSync::ChunkIdentity chunkB = chunkA;
+			Check(ModSync::MatchesChunkIdentity(chunkA, chunkB), "ModSync chunk duplicate identity matches identical session/module/path/offset/length/hash");
+			chunkB.Offset = 30;
+			Check(!ModSync::MatchesChunkIdentity(chunkA, chunkB), "ModSync chunk duplicate identity rejects offset mismatch");
+			chunkB = chunkA;
+			chunkB.ChunkHash[0] ^= 0x01;
+			Check(!ModSync::MatchesChunkIdentity(chunkA, chunkB), "ModSync chunk duplicate identity rejects hash mismatch");
+			chunkB = chunkA;
+			chunkB.SessionId = 0x52;
+			Check(!ModSync::MatchesChunkIdentity(chunkA, chunkB), "ModSync chunk duplicate identity rejects session mismatch");
+		}
+
+		auto hashOf = [](const std::string& text) {
+			return Sha256::HashBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+		};
+		auto moduleDigestOf = [](const std::string& moduleName, const std::string& path, uint64_t size, const Sha256::Digest& hash) {
+			ModManifest::ModuleRecord record;
+			record.Name = moduleName;
+			record.Kind = ModManifest::ModuleKind::User;
+			ModManifest::FileRecord file;
+			file.Path = path;
+			file.Size = size;
+			file.Hash = hash;
+			record.Files.push_back(file);
+			ModManifest::CanonicalizeModule(record);
+			return record.Digest;
+		};
+
+		const std::string hello1 = "hello world";
+		const std::string hello2 = "hello world v2";
+		const Sha256::Digest hash1 = hashOf(hello1);
+		const Sha256::Digest hash2 = hashOf(hello2);
+		const Sha256::Digest moduleDigest1 = moduleDigestOf("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1);
+		const Sha256::Digest moduleDigest2 = moduleDigestOf("SelftestMod.rte", "Files/Hello.txt", hello2.size(), hash2);
+
+		const uint64_t unique = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+		const std::string tempRoot = System::GetWorkingDirectory() + System::GetUserdataDirectory() + "modsync_selftest_" + std::to_string(unique);
+		const std::string modsRoot = tempRoot + "/Mods/";
+		std::error_code ec;
+		fs::create_directories(fs::path(modsRoot), ec);
+		if (ec) {
+			Check(false, "ModSync selftest temp directory creation");
+			return;
+		}
+		const std::string stagingRoot = ModSync::GetStagingRoot(modsRoot);
+		std::string rootError;
+		const bool prepareRootOk = ModSync::PrepareStagingRoot(modsRoot, rootError);
+		Check(prepareRootOk && fs::is_directory(fs::path(stagingRoot)), "ModSync staging root is created under Mods/.staging");
+		Check(!ModSync::HasCaseInsensitiveEntry(tempRoot + "/missing_parent", "SelftestMod.rte"), "ModSync case-insensitive entry check treats missing parent as no child");
+		Check(!ModSync::HasCaseInsensitiveEntry(modsRoot, "OtherMod.rte"), "ModSync case-insensitive entry check returns false when no colliding child exists");
+		{
+			// F9: enumeration cap fail-closed check (4097 entries > 4096 cap, no case collision).
+			const std::string capParent = tempRoot + "/cap_parent";
+			std::error_code capEc;
+			fs::create_directories(fs::path(capParent), capEc);
+			bool capFixtureCreated = !capEc;
+			for (size_t index = 0; index < 4097 && capFixtureCreated; ++index) {
+				std::ofstream capFile(fs::path(capParent) / ("entry_" + std::to_string(index) + ".txt"), std::ios::binary | std::ios::trunc);
+				if (!capFile) {
+					capFixtureCreated = false;
+				}
+			}
+			Check(capFixtureCreated, "ModSync case-insensitive scan-cap fixture created");
+			Check(ModSync::HasCaseInsensitiveEntry(capParent, "Missing.rte"), "ModSync case-insensitive entry check fails closed when the 4096-entry scan cap is reached");
+		}
+
+		std::string error;
+		{
+			ModSync::ClientStaging staging;
+			Check(staging.Begin(modsRoot, 0x51, error), "ModSync staging session begins");
+			Check(!staging.PrepareModule("Base.rte", error) && !staging.PrepareModule("../Evil.rte", error), "ModSync refuses official and traversal module targets");
+			Check(staging.PrepareModule("SelftestMod.rte", error), "ModSync prepares user module staging directory");
+			Check(!staging.PrepareFile("SelftestMod.rte", "../evil.txt", 1, hash1, error) && !staging.PrepareFile("SelftestMod.rte", "C:/evil.txt", 1, hash1, error) && !staging.PrepareFile("SelftestMod.rte", "/abs.txt", 1, hash1, error), "ModSync rejects traversal/absolute file paths before writing");
+			Check(!staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", ModSync::c_MaxFileBytes + 1, hash1, error), "ModSync rejects oversized file declarations");
+			Check(staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1, error), "ModSync prepares expected file in staging");
+			Check(!staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1, error) && !staging.PrepareFile("SelftestMod.rte", "files/hello.txt", hello1.size(), hash1, error), "ModSync rejects duplicate and case-colliding staged paths");
+			Sha256::Digest wrongHash = hash1;
+			wrongHash[0] ^= 0xFF;
+			Check(!staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), wrongHash, error), "ModSync rejects wrong chunk hash");
+			Check(!staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 1, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, error), "ModSync rejects non-sequential chunk offset");
+			Check(staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), 5, hashOf("hello"), error) && staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 5, reinterpret_cast<const uint8_t*>(hello1.data() + 5), hello1.size() - 5, hashOf(" world"), error), "ModSync accepts verified sequential chunks");
+			Check(staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error), "ModSync verifies complete file SHA-256");
+			ModSync::InstallResult installResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("SelftestMod.rte", moduleDigest1, false, installResult, error) && installResult == ModSync::InstallResult::OkInstalled, "ModSync installs verified module atomically into Mods/<module>");
+			staging.Cleanup();
+			Check(!fs::exists(fs::path(ModSync::GetSessionStagingDir(modsRoot, 0x51))), "ModSync cleans staging session directory after install");
+			const std::string installedPath = modsRoot + "SelftestMod.rte/Files/Hello.txt";
+			Check(fs::exists(fs::path(installedPath)) && fs::is_regular_file(fs::path(installedPath)), "ModSync installed file exists only under target module");
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error2;
+			Check(staging.Begin(modsRoot, 0x52, error2) && staging.PrepareModule("SelftestMod.rte", error2) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1, error2) && staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, error2) && staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error2), "ModSync stages identical existing module content");
+			ModSync::InstallResult sameResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("SelftestMod.rte", moduleDigest1, false, sameResult, error2) && sameResult == ModSync::InstallResult::OkSameContent, "ModSync detects identical existing target without overwrite consent");
+			staging.Cleanup();
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error3;
+			Check(staging.Begin(modsRoot, 0x53, error3) && staging.PrepareModule("SelftestMod.rte", error3) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello2.size(), hash2, error3) && staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello2.data()), hello2.size(), hash2, error3) && staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error3), "ModSync stages differing module content");
+			ModSync::InstallResult consentResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("SelftestMod.rte", moduleDigest2, false, consentResult, error3) && consentResult == ModSync::InstallResult::RequiresOverwriteConsent, "ModSync requires explicit consent before overwriting differing target");
+			staging.Cleanup();
+			Check(!fs::exists(fs::path(ModSync::GetSessionStagingDir(modsRoot, 0x53))), "ModSync cleans staging after consent refusal");
+			std::ifstream existingFile(modsRoot + "SelftestMod.rte/Files/Hello.txt", std::ios::binary);
+			std::string existingContent{std::istreambuf_iterator<char>(existingFile), std::istreambuf_iterator<char>()};
+			Check(existingContent == hello1, "ModSync leaves prior target content untouched without consent");
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error4;
+			Check(staging.Begin(modsRoot, 0x54, error4) && staging.PrepareModule("SelftestMod.rte", error4) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello2.size(), hash2, error4) && staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello2.data()), hello2.size(), hash2, error4) && staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error4), "ModSync restages differing module with consent");
+			ModSync::InstallResult overwriteResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("SelftestMod.rte", moduleDigest2, true, overwriteResult, error4) && overwriteResult == ModSync::InstallResult::OkInstalled, "ModSync atomically overwrites differing target with explicit consent");
+			staging.Cleanup();
+			std::ifstream updatedFile(modsRoot + "SelftestMod.rte/Files/Hello.txt", std::ios::binary);
+			std::string updatedContent{std::istreambuf_iterator<char>(updatedFile), std::istreambuf_iterator<char>()};
+			Check(updatedContent == hello2, "ModSync overwritten target contains verified content");
+			Check(!fs::exists(fs::path(ModSync::GetBackupRoot(modsRoot))) || fs::is_empty(fs::path(ModSync::GetBackupRoot(modsRoot))), "ModSync overwrite backup lives outside staging and is removed on success");
+		}
+		{
+			// B1: zero-byte files are created/verified as empty staged files and included in the module digest.
+			const Sha256::Digest emptyHash = Sha256::HashBytes(std::span<const uint8_t>());
+			ModManifest::ModuleRecord zeroRecord;
+			zeroRecord.Name = "ZeroMod.rte";
+			zeroRecord.Kind = ModManifest::ModuleKind::User;
+			ModManifest::FileRecord emptyFileRecord;
+			emptyFileRecord.Path = "Empty.txt";
+			emptyFileRecord.Size = 0;
+			emptyFileRecord.Hash = emptyHash;
+			ModManifest::FileRecord helloFileRecord;
+			helloFileRecord.Path = "Files/Hello.txt";
+			helloFileRecord.Size = hello1.size();
+			helloFileRecord.Hash = hash1;
+			zeroRecord.Files.push_back(emptyFileRecord);
+			zeroRecord.Files.push_back(helloFileRecord);
+			ModManifest::CanonicalizeModule(zeroRecord);
+			ModSync::ClientStaging staging;
+			std::string zeroError;
+			Check(staging.Begin(modsRoot, 0x58, zeroError) && staging.PrepareModule("ZeroMod.rte", zeroError) && staging.PrepareFile("ZeroMod.rte", "Empty.txt", 0, emptyHash, zeroError) && staging.PrepareFile("ZeroMod.rte", "Files/Hello.txt", hello1.size(), hash1, zeroError), "ModSync stages zero-byte file declaration");
+			Check(staging.FinishFile("ZeroMod.rte", "Empty.txt", zeroError), "ModSync verifies zero-byte staged file with empty SHA-256");
+			Check(staging.ApplyChunk("ZeroMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, zeroError) && staging.FinishFile("ZeroMod.rte", "Files/Hello.txt", zeroError), "ModSync stages companion file for zero-byte module");
+			ModSync::InstallResult zeroResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("ZeroMod.rte", zeroRecord.Digest, false, zeroResult, zeroError) && zeroResult == ModSync::InstallResult::OkInstalled, "ModSync installs module containing a zero-byte file");
+			staging.Cleanup();
+			std::error_code zeroEc;
+			Check(fs::exists(fs::path(modsRoot + "ZeroMod.rte/Empty.txt")) && fs::is_regular_file(fs::path(modsRoot + "ZeroMod.rte/Empty.txt")) && fs::file_size(fs::path(modsRoot + "ZeroMod.rte/Empty.txt"), zeroEc) == 0, "ModSync installed zero-byte file exists and is empty");
+			ModManifest::ModuleRecord installedZero;
+			std::string scanZeroError;
+			Check(ModManifest::ScanModuleDirectory(modsRoot + "ZeroMod.rte", "ZeroMod.rte", ModManifest::ModuleKind::User, "Mods/ZeroMod.rte", installedZero, scanZeroError) && Sha256::Equal(installedZero.Digest, zeroRecord.Digest), "ModManifest ScanModuleDirectory digest matches zero-byte module digest");
+		}
+		{
+			// B3: pre-existing backup path is never silently overwritten/deleted; install fails closed and retains it.
+			ModSync::ClientStaging staging;
+			std::string backupError;
+			Check(staging.Begin(modsRoot, 0x5B, backupError) && staging.PrepareModule("SelftestMod.rte", backupError) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1, backupError) && staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, backupError) && staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", backupError), "ModSync stages overwrite vector with pre-existing backup");
+			const std::string backupDir = ModSync::GetSessionBackupDir(modsRoot, 0x5B);
+			std::error_code backupEc;
+			fs::create_directories(fs::path(backupDir), backupEc);
+			const std::string backupFile = backupDir + "/SelftestMod.rte.backup";
+			{
+				std::ofstream existingBackup(backupFile, std::ios::binary | std::ios::trunc);
+				existingBackup << "prior-backup";
+			}
+			ModSync::InstallResult backupResult = ModSync::InstallResult::Failed;
+			Check(!staging.FinalizeModule("SelftestMod.rte", moduleDigest1, true, backupResult, backupError), "ModSync refuses to overwrite a pre-existing backup path");
+			std::ifstream backupContentFile(backupFile, std::ios::binary);
+			std::string backupContent{std::istreambuf_iterator<char>(backupContentFile), std::istreambuf_iterator<char>()};
+			Check(backupContent == "prior-backup", "ModSync retains pre-existing backup content on failure");
+			std::ifstream targetAfterFailure(modsRoot + "SelftestMod.rte/Files/Hello.txt", std::ios::binary);
+			std::string targetText{std::istreambuf_iterator<char>(targetAfterFailure), std::istreambuf_iterator<char>()};
+			Check(targetText == hello2, "ModSync leaves target untouched when backup path conflicts");
+			staging.Cleanup();
+		}
+		{
+			// B4: stale non-empty session staging dir is cleared safely and starts empty.
+			const std::string staleDir = ModSync::GetSessionStagingDir(modsRoot, 0x59);
+			std::error_code staleEc;
+			fs::create_directories(fs::path(staleDir) / "OldMod.rte", staleEc);
+			{
+				std::ofstream staleFile(staleDir + "/OldMod.rte/Stale.txt", std::ios::binary | std::ios::trunc);
+				staleFile << "stale";
+			}
+			ModSync::ClientStaging staging;
+			std::string staleError;
+			Check(staging.Begin(modsRoot, 0x59, staleError), "ModSync Begin clears stale staging session safely");
+			Check(!fs::exists(fs::path(staleDir) / "OldMod.rte"), "ModSync stale staging file removed before new session");
+			Check(fs::is_empty(fs::path(staleDir)), "ModSync new staging session directory starts empty");
+			staging.Cleanup();
+		}
+		{
+			// B4: FinalizeModule rejects extra files in the staged module directory.
+			ModSync::ClientStaging staging;
+			std::string extraError;
+			Check(staging.Begin(modsRoot, 0x5A, extraError) && staging.PrepareModule("ExtraMod.rte", extraError) && staging.PrepareFile("ExtraMod.rte", "Files/Hello.txt", hello1.size(), hash1, extraError) && staging.ApplyChunk("ExtraMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, extraError) && staging.FinishFile("ExtraMod.rte", "Files/Hello.txt", extraError), "ModSync stages module before extra-file rejection test");
+			const Sha256::Digest extraModuleDigest = moduleDigestOf("ExtraMod.rte", "Files/Hello.txt", hello1.size(), hash1);
+			const std::string extraStaged = ModSync::GetSessionStagingDir(modsRoot, 0x5A) + "/ExtraMod.rte/Extra.txt";
+			{
+				std::ofstream extraFile(extraStaged, std::ios::binary | std::ios::trunc);
+				extraFile << "unexpected";
+			}
+			ModSync::InstallResult extraResult = ModSync::InstallResult::Failed;
+			Check(!staging.FinalizeModule("ExtraMod.rte", extraModuleDigest, false, extraResult, extraError), "ModSync FinalizeModule rejects extra staged file");
+			Check(!fs::exists(fs::path(modsRoot + "ExtraMod.rte")), "ModSync extra-file rejection does not install module");
+			staging.Cleanup();
+		}
+		{
+			// F7: FinalizeModule rejects unexpected empty/extra directories in the staged module tree.
+			ModSync::ClientStaging staging;
+			std::string extraDirError;
+			Check(staging.Begin(modsRoot, 0x5D, extraDirError) && staging.PrepareModule("ExtraDirMod.rte", extraDirError) && staging.PrepareFile("ExtraDirMod.rte", "Files/Hello.txt", hello1.size(), hash1, extraDirError) && staging.ApplyChunk("ExtraDirMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, extraDirError) && staging.FinishFile("ExtraDirMod.rte", "Files/Hello.txt", extraDirError), "ModSync stages module before extra-directory rejection test");
+			const Sha256::Digest extraDirDigest = moduleDigestOf("ExtraDirMod.rte", "Files/Hello.txt", hello1.size(), hash1);
+			std::error_code extraDirEc;
+			fs::create_directory(fs::path(ModSync::GetSessionStagingDir(modsRoot, 0x5D) + "/ExtraDirMod.rte/UnexpectedEmptyDir"), extraDirEc);
+			Check(!extraDirEc, "ModSync extra-directory fixture created");
+			ModSync::InstallResult extraDirResult = ModSync::InstallResult::Failed;
+			Check(!staging.FinalizeModule("ExtraDirMod.rte", extraDirDigest, false, extraDirResult, extraDirError), "ModSync FinalizeModule rejects unexpected empty staged directory");
+			Check(!fs::exists(fs::path(modsRoot + "ExtraDirMod.rte")), "ModSync unexpected-directory rejection does not install module");
+			staging.Cleanup();
+		}
+		{
+			// F8: overwrite a regular-file target (backup file cleanup uses fs::remove, no residue).
+			const std::string fileTarget = modsRoot + "FileTarget.rte";
+			{
+				std::ofstream oldTarget(fileTarget, std::ios::binary | std::ios::trunc);
+				oldTarget << "old-file-target";
+			}
+			const Sha256::Digest fileTargetDigest = moduleDigestOf("FileTarget.rte", "Files/Hello.txt", hello1.size(), hash1);
+			ModSync::ClientStaging staging;
+			std::string fileTargetError;
+			Check(staging.Begin(modsRoot, 0x5E, fileTargetError) && staging.PrepareModule("FileTarget.rte", fileTargetError) && staging.PrepareFile("FileTarget.rte", "Files/Hello.txt", hello1.size(), hash1, fileTargetError) && staging.ApplyChunk("FileTarget.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, fileTargetError) && staging.FinishFile("FileTarget.rte", "Files/Hello.txt", fileTargetError), "ModSync stages regular-file target overwrite vector");
+			ModSync::InstallResult fileTargetResult = ModSync::InstallResult::Failed;
+			Check(staging.FinalizeModule("FileTarget.rte", fileTargetDigest, false, fileTargetResult, fileTargetError) && fileTargetResult == ModSync::InstallResult::RequiresOverwriteConsent, "ModSync regular-file target requires overwrite consent");
+			Check(fs::is_regular_file(fs::path(fileTarget)), "ModSync regular-file target untouched without consent");
+			Check(staging.FinalizeModule("FileTarget.rte", fileTargetDigest, true, fileTargetResult, fileTargetError) && fileTargetResult == ModSync::InstallResult::OkInstalled, "ModSync overwrites regular-file target with verified directory");
+			Check(fs::is_directory(fs::path(fileTarget)) && fs::is_regular_file(fs::path(fileTarget + "/Files/Hello.txt")), "ModSync regular-file target replaced by module directory");
+			// Scope the residue check to this session's backup dir: B3 deliberately retains its own
+			// failed backup under Mods/.backup/0000005b/, so the shared backup root is not empty here.
+			const std::string fileTargetBackupDir = ModSync::GetSessionBackupDir(modsRoot, 0x5E);
+			Check(!fs::exists(fs::path(fileTargetBackupDir)) || fs::is_empty(fs::path(fileTargetBackupDir)), "ModSync regular-file backup removed without residue");
+			staging.Cleanup();
+		}
+		{
+			// F2: SweepStaleStaging preserves recent and active-session directories, sweeps old ones.
+			const std::string sweepModsRoot = tempRoot + "/SweepMods/";
+			std::error_code sweepEc;
+			fs::create_directories(fs::path(sweepModsRoot) / ".staging", sweepEc);
+			const std::string oldSweepDir = ModSync::GetStagingRoot(sweepModsRoot) + "/" + "000000aa";
+			const std::string recentSweepDir = ModSync::GetStagingRoot(sweepModsRoot) + "/" + "000000ab";
+			const std::string activeSweepDir = ModSync::GetStagingRoot(sweepModsRoot) + "/" + "000000ac";
+			fs::create_directories(fs::path(oldSweepDir) / "OldMod.rte", sweepEc);
+			fs::create_directories(fs::path(recentSweepDir) / "RecentMod.rte", sweepEc);
+			fs::create_directories(fs::path(activeSweepDir) / "ActiveMod.rte", sweepEc);
+			{
+				std::ofstream oldFile(oldSweepDir + "/OldMod.rte/old.txt", std::ios::binary | std::ios::trunc);
+				oldFile << "old";
+				std::ofstream recentFile(recentSweepDir + "/RecentMod.rte/recent.txt", std::ios::binary | std::ios::trunc);
+				recentFile << "recent";
+				std::ofstream activeFile(activeSweepDir + "/ActiveMod.rte/active.txt", std::ios::binary | std::ios::trunc);
+				activeFile << "active";
+			}
+			const fs::file_time_type oldTime = fs::file_time_type::clock::now() - std::chrono::seconds(static_cast<std::chrono::seconds::rep>(ModSync::c_StaleStagingAgeSeconds + 120));
+			std::error_code oldTimeEc;
+			fs::last_write_time(fs::path(oldSweepDir), oldTime, oldTimeEc);
+			std::error_code activeTimeEc;
+			fs::last_write_time(fs::path(activeSweepDir), oldTime, activeTimeEc);
+			Check(!sweepEc && !oldTimeEc && !activeTimeEc, "ModSync stale-sweep fixture timestamps set");
+			ModSync::SweepStaleStaging(sweepModsRoot, 32, ModSync::c_StaleStagingAgeSeconds, 0xAC);
+			Check(!fs::exists(fs::path(oldSweepDir)), "ModSync SweepStaleStaging removes old stale session directory");
+			Check(fs::exists(fs::path(recentSweepDir)), "ModSync SweepStaleStaging preserves recent session directory (possible active process)");
+			Check(fs::exists(fs::path(activeSweepDir)), "ModSync SweepStaleStaging never removes active session directory");
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error5;
+			const std::string otherData = "other-data";
+			Check(staging.Begin(modsRoot, 0x55, error5) && staging.PrepareModule("SelftestMod.rte", error5) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", otherData.size(), hash1, error5), "ModSync stages wrong-file-hash vector");
+			Check(staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(otherData.data()), otherData.size(), hashOf(otherData), error5), "ModSync accepts valid chunk before final hash check");
+			Check(!staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error5), "ModSync rejects file whose final SHA-256 differs from manifest");
+			staging.Cleanup();
+			Check(!fs::exists(fs::path(ModSync::GetSessionStagingDir(modsRoot, 0x55))), "ModSync cleans staging after file hash failure");
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error6;
+			const std::string full = "0123456789";
+			Check(staging.Begin(modsRoot, 0x56, error6) && staging.PrepareModule("SelftestMod.rte", error6) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", full.size(), hashOf(full), error6), "ModSync stages truncated-transfer vector");
+			Check(staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>("0123"), 4, hashOf("0123"), error6), "ModSync accepts partial chunk");
+			Check(!staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error6), "ModSync rejects truncated file at completion");
+			staging.Cleanup();
+		}
+		{
+			ModSync::ClientStaging staging;
+			std::string error7;
+			Check(staging.Begin(modsRoot, 0x57, error7) && staging.PrepareModule("SelftestMod.rte", error7) && staging.PrepareFile("SelftestMod.rte", "Files/Hello.txt", hello1.size(), hash1, error7), "ModSync stages module-digest-mismatch vector");
+			Check(staging.ApplyChunk("SelftestMod.rte", "Files/Hello.txt", 0, reinterpret_cast<const uint8_t*>(hello1.data()), hello1.size(), hash1, error7) && staging.FinishFile("SelftestMod.rte", "Files/Hello.txt", error7), "ModSync completes file for module digest vector");
+			ModSync::InstallResult digestResult = ModSync::InstallResult::Failed;
+			Sha256::Digest wrongModuleDigest = moduleDigest1;
+			wrongModuleDigest[0] ^= 0x01;
+			Check(!staging.FinalizeModule("SelftestMod.rte", wrongModuleDigest, true, digestResult, error7), "ModSync rejects module whose staged content does not match offered module digest");
+			staging.Cleanup();
+		}
+		{
+			std::vector<uint8_t> chunkBytes;
+			Sha256::Digest chunkHash{};
+			std::string readError;
+			Check(ModSync::ReadChunkFromModule(modsRoot, "SelftestMod.rte", "Files/Hello.txt", 0, 5, chunkBytes, chunkHash, readError) && chunkBytes.size() == 5 && std::string(chunkBytes.begin(), chunkBytes.end()) == "hello" && Sha256::Equal(chunkHash, hashOf("hello")), "ModSync host reads bounded chunk with per-chunk SHA-256");
+			Check(!ModSync::ReadChunkFromModule(modsRoot, "SelftestMod.rte", "../escape.txt", 0, 1, chunkBytes, chunkHash, readError), "ModSync host rejects traversal reads");
+			Check(!ModSync::ReadChunkFromModule(modsRoot, "SelftestMod.rte", "Files/Hello.txt", 1000, 1, chunkBytes, chunkHash, readError), "ModSync host rejects out-of-range chunk reads");
+			Check(!ModSync::ReadChunkFromModule(modsRoot, "Base.rte", "Index.ini", 0, 1, chunkBytes, chunkHash, readError), "ModSync host never serves official modules");
+		}
+
+		{
+			// N11: manifest cache round-trip / corrupt / truncated / tampered/trailing rejection.
+			const std::string cachePath = tempRoot + "/modmanifest_selftest.cache";
+			std::vector<ModManifest::ModuleRecord> cacheModules = {MakeTestModule("CacheMod.rte", ModManifest::ModuleKind::User, {{"Files/A.txt", 3}, {"Index.ini", 1}})};
+			std::string cacheError;
+			Check(ModManifest::SaveCache(cachePath, cacheModules, cacheError), "ModManifest cache saves atomically");
+			std::vector<ModManifest::ModuleRecord> loadedCache;
+			Check(ModManifest::LoadCache(cachePath, loadedCache, cacheError) && loadedCache.size() == 1 && loadedCache[0].Name == "CacheMod.rte" && Sha256::Equal(loadedCache[0].Digest, cacheModules[0].Digest), "ModManifest cache round-trips module digests");
+			{
+				std::ifstream cacheFile(cachePath, std::ios::binary);
+				std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(cacheFile)), std::istreambuf_iterator<char>());
+				if (bytes.size() > 8) {
+					bytes[4] ^= 0xFF; // Tamper version header.
+				}
+				const std::string tamperedPath = tempRoot + "/modmanifest_tampered.cache";
+				std::ofstream tampered(tamperedPath, std::ios::binary | std::ios::trunc);
+				tampered.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				tampered.close();
+				Check(!ModManifest::LoadCache(tamperedPath, loadedCache, cacheError), "ModManifest cache rejects tampered header");
+			}
+			{
+				std::ifstream cacheFile(cachePath, std::ios::binary);
+				std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(cacheFile)), std::istreambuf_iterator<char>());
+				const std::string truncatedPath = tempRoot + "/modmanifest_truncated.cache";
+				std::ofstream truncatedFile(truncatedPath, std::ios::binary | std::ios::trunc);
+				const size_t keep = bytes.size() > 4 ? bytes.size() / 2 : bytes.size();
+				truncatedFile.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(keep));
+				truncatedFile.close();
+				Check(!ModManifest::LoadCache(truncatedPath, loadedCache, cacheError), "ModManifest cache rejects truncated file");
+			}
+			{
+				std::ifstream cacheFile(cachePath, std::ios::binary);
+				std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(cacheFile)), std::istreambuf_iterator<char>());
+				bytes.push_back(0x7F); // Trailing byte after valid records.
+				const std::string trailingPath = tempRoot + "/modmanifest_trailing.cache";
+				std::ofstream trailingFile(trailingPath, std::ios::binary | std::ios::trunc);
+				trailingFile.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				trailingFile.close();
+				Check(!ModManifest::LoadCache(trailingPath, loadedCache, cacheError), "ModManifest cache rejects trailing bytes");
+			}
+		}
+
+		std::error_code cleanupError;
+		fs::remove_all(fs::path(tempRoot), cleanupError);
+		Check(!fs::exists(fs::path(tempRoot)), "ModSync selftest temp directory cleaned up");
+	}
+
 } // namespace
 
-bool NetSelfTest::Run(bool includeFuzz) {
+bool NetSelfTest::Run(bool includeFuzz, bool includeManifest, bool includeModSync) {
 	s_AllPassed = true;
 	s_CheckCount = 0;
 	s_CheckFailedCount = 0;
-	std::cout << "[netselftest] Starting Phase 4/5/6/7 network self-test\n";
+	std::cout << "[netselftest] Starting Phase 4/5/6/7/8 network self-test\n";
 	if (!NetSocket::InitializeSockets()) {
 		Check(false, "socket runtime initializes");
 		std::cerr << "[netselftest] FAILED\n";
@@ -2464,6 +3301,12 @@ bool NetSelfTest::Run(bool includeFuzz) {
 	TestPhase6LobbyProtocol();
 	TestPhase7Hardening();
 	TestNetLogAndAutoPing();
+	if (includeManifest) {
+		TestPhase8Sha256AndManifest();
+	}
+	if (includeModSync) {
+		TestPhase8ModSyncFilesystem();
+	}
 	if (includeFuzz) {
 		TestPhase7FuzzVectors();
 	}

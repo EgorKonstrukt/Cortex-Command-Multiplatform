@@ -45,6 +45,7 @@ namespace RTE {
 		m_LastPingSequence = 0;
 		m_LastPingSentUs = 0;
 		m_HasOutstandingPing = false;
+		m_ModSyncPending = false;
 	}
 
 	void NetConnection::ResetSessionState() {
@@ -56,6 +57,9 @@ namespace RTE {
 		m_HasReject = false;
 		m_RejectDetail.clear();
 		m_RemotePlayerName.clear();
+		m_RemoteManifestDigest.fill(0);
+		m_ModSyncPending = false;
+		m_ModSyncAttempts = 0;
 		m_StateStartUs = 0;
 		m_LastReceiveUs = 0;
 		m_NextHeartbeatUs = 0;
@@ -266,6 +270,13 @@ namespace RTE {
 		m_MaxPendingSendBytes = maxBytes;
 	}
 
+	void NetConnection::ExtendHandshakeTimeout(uint64_t timeoutMs) {
+		m_HandshakeTimeoutUs = timeoutMs * 1000ULL;
+		if (m_State == State::Handshaking) {
+			m_StateStartUs = NetProtocol::GetMonotonicTimeMicroseconds();
+		}
+	}
+
 	bool NetConnection::EnqueueFrame(uint16_t messageType, const uint8_t* payload, size_t payloadSize) {
 		std::vector<uint8_t> frame;
 		if (!NetProtocol::EncodeFrame(messageType, payload, payloadSize, frame)) {
@@ -416,8 +427,10 @@ namespace RTE {
 			case NetProtocol::MessageType::Disconnect:
 				return HandleDisconnect(payload, payloadSize, nowUs);
 			default: {
-				if (NetProtocol::IsMatchControlMessageType(messageType) || NetProtocol::IsLobbyControlMessageType(messageType)) {
-					if (m_State != State::Established) {
+				const bool modSyncType = NetProtocol::IsModSyncControlMessageType(messageType);
+				if (NetProtocol::IsMatchControlMessageType(messageType) || NetProtocol::IsLobbyControlMessageType(messageType) || modSyncType) {
+					const bool allowedBeforeEstablished = modSyncType && m_State == State::Handshaking;
+					if (m_State != State::Established && !allowedBeforeEstablished) {
 						FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "control message before handshake", State::ProtocolError, nowUs);
 						return false;
 					}
@@ -432,6 +445,7 @@ namespace RTE {
 					}
 					m_InboundQueueBytes += payloadSize;
 					m_InboundQueue.push_back(std::move(queued));
+					m_LastReceiveUs = nowUs;
 					return true;
 				}
 				FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "unknown message type", State::ProtocolError, nowUs);
@@ -455,12 +469,33 @@ namespace RTE {
 			return false;
 		}
 		m_RemotePlayerName = request.PlayerName;
+		m_RemoteManifestDigest = request.ModManifestDigest;
 		NetProtocol::HandshakeRejectReason rejectReason = NetProtocol::HandshakeRejectReason::ProtocolError;
 		if (!NetProtocol::ValidateHandshakeRequest(request, m_AdmissionPolicy, rejectReason)) {
-			const std::string detail = std::string("handshake rejected: ") + NetProtocol::HandshakeRejectReasonName(rejectReason);
+			if (rejectReason == NetProtocol::HandshakeRejectReason::ModMismatch && m_AdmissionPolicy.AllowModSync && m_ModSyncAttempts < 2) {
+				// Phase 8: keep the connection in Handshaking so the host can exchange manifests and offer
+				// explicit opt-in verified sync before any admission decision (owner polls IsModSyncPending()).
+				++m_ModSyncAttempts;
+				m_ModSyncPending = true;
+				m_LastReceiveUs = nowUs;
+				return true;
+			}
+			std::string detail = std::string("handshake rejected: ") + NetProtocol::HandshakeRejectReasonName(rejectReason);
+			if (rejectReason == NetProtocol::HandshakeRejectReason::ModMismatch) {
+				// Include the host manifest digest so the client can show a visible mismatch reason.
+				static constexpr char c_HexDigits[] = "0123456789abcdef";
+				std::string hostDigestHex;
+				hostDigestHex.reserve(NetProtocol::c_DigestBytes * 2);
+				for (const uint8_t digestByte: m_AdmissionPolicy.ModManifestDigest) {
+					hostDigestHex.push_back(c_HexDigits[(digestByte >> 4) & 0x0FU]);
+					hostDigestHex.push_back(c_HexDigits[digestByte & 0x0FU]);
+				}
+				detail += " hostDigest=" + hostDigestHex;
+			}
 			FailWithReject(rejectReason, detail, State::Rejected, nowUs);
 			return false;
 		}
+		m_ModSyncPending = false;
 		NetProtocol::HandshakeResponse response;
 		response.Magic = NetProtocol::c_ProtocolMagic;
 		response.ProtocolVersion = NetProtocol::c_ProtocolVersion;

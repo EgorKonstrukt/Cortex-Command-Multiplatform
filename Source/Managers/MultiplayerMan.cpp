@@ -4,11 +4,17 @@
 #include "ConsoleMan.h"
 #include "DeterminismChecker.h"
 #include "GameVersion.h"
+#include "ModManifest.h"
+#include "ModSync.h"
 #include "NetConnection.h"
 #include "NetLog.h"
 #include "NetProtocol.h"
 #include "NetSocket.h"
+#include "PresetMan.h"
+#include "SettingsMan.h"
+#include "Sha256.h"
 #include "SimConfig.h"
+#include "System.h"
 #include "UInputMan.h"
 
 #include <algorithm>
@@ -145,6 +151,27 @@ namespace {
 		}
 	}
 
+	std::string DigestHex(const NetProtocol::ModManifestDigest& digest) {
+		return Sha256::ToHex(digest);
+	}
+
+	std::string ShortHexText(const std::string& hex, size_t maxChars = 16) {
+		if (hex.size() <= maxChars) {
+			return hex;
+		}
+		return hex.substr(0, maxChars) + "..";
+	}
+
+	size_t CountAcceptedModules(const std::vector<bool>& accepted) {
+		size_t count = 0;
+		for (const bool value: accepted) {
+			if (value) {
+				++count;
+			}
+		}
+		return count;
+	}
+
 } // namespace
 
 namespace RTE {
@@ -172,6 +199,43 @@ namespace RTE {
 			NetProtocol::TokenBucketRateLimiter OrderRequestLimiter{NetProtocol::c_OrderRequestRateBurst, NetProtocol::c_OrderRequestRatePerSecond};
 			uint32_t LastOrderRequestSequence = 0;
 			bool LoggedRateLimit = false;
+			// Phase 8 pending mod-sync negotiation state (connection kept in Handshaking on ModMismatch).
+			bool ModSyncPending = false;
+			bool ModSyncMismatchRecorded = false;
+			bool ModSyncOfferSent = false;
+			bool ModSyncClientManifestReceived = false;
+			bool ModSyncAccepted = false;
+			bool ModSyncCompleteReceived = false;
+			uint32_t ModSyncSessionId = 0;
+			uint32_t ModSyncOfferId = 0;
+			std::vector<NetProtocol::ModSyncOfferModule> ModSyncOfferModules;
+			std::map<std::string, std::vector<NetProtocol::ModSyncFileEntry>> ModSyncOfferFiles;
+			std::vector<bool> ModSyncAcceptedModules;
+			std::vector<bool> ModSyncConsentNeeded;
+			std::vector<bool> ModSyncConsentReceived;
+			std::vector<bool> ModSyncConsentAllowed;
+			std::vector<bool> ModSyncDeclinedModules;
+			std::vector<bool> ModSyncFilesSent;
+			std::vector<uint32_t> ModSyncFilesNextIndex;
+			size_t ModSyncPreviewNextModule = 0;
+			uint64_t ModSyncLastFileListSentUs = 0;
+			uint32_t ModSyncFilesVerified = 0;
+			uint64_t ModSyncBytesVerified = 0;
+			uint32_t ModSyncTotalFiles = 0;
+			uint64_t ModSyncTotalBytes = 0;
+			std::set<std::string> ModSyncVerifiedPaths;
+			// Host duplicate-chunk cache: retries of the same request return the identical cached chunk.
+			bool ModSyncLastChunkValid = false;
+			uint32_t ModSyncLastChunkSession = 0;
+			std::string ModSyncLastChunkModule;
+			std::string ModSyncLastChunkPath;
+			uint64_t ModSyncLastChunkOffset = 0;
+			uint32_t ModSyncLastChunkLength = 0;
+			std::vector<uint8_t> ModSyncLastChunkBytes;
+			Sha256::Digest ModSyncLastChunkHash{};
+			uint64_t ModSyncLastActivityUs = 0;
+			NetProtocol::TokenBucketRateLimiter ModSyncChunkLimiter{NetProtocol::c_ModSyncChunkRateBurst, NetProtocol::c_ModSyncChunkRatePerSecond};
+			NetProtocol::TokenBucketRateLimiter ModSyncControlLimiter{NetProtocol::c_ModSyncControlRateBurst, NetProtocol::c_ModSyncControlRatePerSecond};
 		};
 
 		struct PendingTick {
@@ -364,6 +428,75 @@ namespace RTE {
 		std::vector<DiscoveredHost> DiscoveredHosts;
 		NetProtocol::TokenBucketRateLimiter DiscoveryResponseLimiter{32, 16};
 
+		// Phase 8 manifest / verified mod sync state.
+		bool LocalManifestReady = false;
+		bool LocalManifestFailed = false; //!< Latched failure (never exposes a zero digest as ready).
+		ModManifest::Manifest LocalManifest;
+		std::string LocalManifestHex;
+		std::string LocalManifestError;
+		bool HostModSyncEnabled = false;
+		bool ModSyncSessionSeedInitialized = false;
+		uint32_t NextModSyncSessionId = 1;
+		uint32_t NextModSyncOfferId = 1;
+		uint32_t ModMismatchCount = 0;
+		std::string ModMismatchDetail;
+		std::vector<std::string> ModMismatchLines;
+		std::string SyncModsRoot;
+		struct ClientSyncModule {
+			NetProtocol::ModSyncOfferModule Offer;
+			bool OverwriteNeeded = false;
+			bool Accepted = false;
+			bool Decided = false;
+			bool OverwriteConsent = false;
+			bool Declined = false;
+			bool FilesReceived = false;
+			bool Prepared = false;
+			bool Installed = false;
+			bool PreviewReceived = false;
+			bool PreviewComplete = false;
+			std::vector<NetProtocol::ModSyncFileEntry> Files;
+			std::vector<NetProtocol::ModSyncFileEntry> PreviewFiles; //!< Bounded pre-consent file list preview.
+		};
+		ModSyncState SyncState = ModSyncState::Idle;
+		bool SyncIsHost = false;
+		uint32_t SyncSessionId = 0;
+		uint32_t SyncOfferId = 0;
+		uint32_t SyncRequestId = 1;
+		NetProtocol::ModManifestDigest SyncHostManifestDigest{};
+		NetProtocol::ModManifestDigest SyncClientManifestDigest{};
+		std::vector<ClientSyncModule> SyncModules;
+		ModSync::ClientStaging SyncStaging;
+		bool SyncStagingBegun = false;
+		uint64_t SyncLastActivityUs = 0;
+		uint64_t SyncAwaitingChunkSentUs = 0;
+		uint64_t SyncResultDeadlineUs = 0;
+		uint32_t SyncFilesTotal = 0;
+		uint32_t SyncFilesCompleted = 0;
+		uint64_t SyncBytesTotal = 0;
+		uint64_t SyncBytesCompleted = 0;
+		uint32_t SyncFilesVerified = 0;
+		uint64_t SyncBytesVerified = 0;
+		std::string SyncStatusText;
+		std::string SyncErrorDetail;
+		bool SyncRestartRequired = false;
+		bool SyncWaitingForResult = false;
+		size_t SyncCurrentModuleIndex = 0;
+		size_t SyncCurrentFileIndex = 0;
+		uint64_t SyncCurrentFileOffset = 0;
+		bool SyncAwaitingChunk = false;
+		uint64_t SyncAwaitingChunkOffset = 0;
+		uint32_t SyncAwaitingChunkLength = 0;
+		// Last applied chunk (duplicate retry tolerance; still rejects mismatched hash/offset).
+		bool SyncLastChunkValid = false;
+		uint32_t SyncLastChunkSession = 0;
+		std::string SyncLastChunkModule;
+		std::string SyncLastChunkPath;
+		uint64_t SyncLastChunkOffset = 0;
+		uint32_t SyncLastChunkLength = 0;
+		Sha256::Digest SyncLastChunkHash{};
+		NetProtocol::TokenBucketRateLimiter SyncControlLimiter{NetProtocol::c_ModSyncControlRateBurst, NetProtocol::c_ModSyncControlRatePerSecond};
+		std::vector<std::string> SyncInstalledModules;
+
 		// Errors/status counters.
 		bool FatalError = false;
 		bool HostLost = false;
@@ -489,7 +622,1752 @@ namespace RTE {
 			ZeroPassword();
 			HostDiscoveryLockRequested = false;
 			StopDiscoveryInternal();
+			ResetClientSync();
+			ClearModMismatchLines();
+			HostModSyncEnabled = false;
+			LocalManifestReady = false;
+			LocalManifestFailed = false;
+			ModSync::SweepStaleStaging(System::GetWorkingDirectory() + System::GetModDirectory());
 			UpdateMulticastLock();
+		}
+
+		// ---------------- Phase 8 manifest / verified mod sync helpers ----------------
+
+		void UpdateSyncModsRoot() {
+			if (SyncModsRoot.empty()) {
+				SyncModsRoot = System::GetWorkingDirectory() + System::GetModDirectory();
+			}
+		}
+
+		void ClearModMismatchLines() {
+			ModMismatchCount = 0;
+			ModMismatchDetail.clear();
+			ModMismatchLines.clear();
+		}
+
+		void RecordModMismatchLine(const std::string& line) {
+			++ModMismatchCount;
+			if (ModMismatchLines.size() >= 8) {
+				ModMismatchLines.erase(ModMismatchLines.begin());
+			}
+			ModMismatchLines.push_back(line);
+			ModMismatchDetail.clear();
+			for (const std::string& entry: ModMismatchLines) {
+				if (!ModMismatchDetail.empty()) {
+					ModMismatchDetail += "\n";
+				}
+				ModMismatchDetail += entry;
+			}
+			RTE::NetLog::Instance().LogFields(0, "mod_mismatch", {{"detail", line}});
+		}
+
+		void EnsureLocalManifest(bool forceRecompute, bool reload = false) {
+			if ((LocalManifestReady || LocalManifestFailed) && !forceRecompute && !reload) {
+				return;
+			}
+			ModManifest::Manifest manifest;
+			std::string error;
+			if (!ModManifest::ComputeActiveManifest(manifest, error, forceRecompute)) {
+				LocalManifest = ModManifest::Manifest();
+				LocalManifest.Digest.fill(0);
+				LocalManifestHex.clear(); // Never present a zero digest as a valid manifest.
+				LocalManifestError = error.empty() ? "manifest computation failed" : error;
+				LocalManifestReady = false;
+				LocalManifestFailed = true;
+				RTE::NetLog::Instance().LogFields(0, "manifest_error", {{"detail", LocalManifestError}});
+				return;
+			}
+			LocalManifest = std::move(manifest);
+			LocalManifestHex = Sha256::ToHex(LocalManifest.Digest);
+			LocalManifestError.clear();
+			LocalManifestReady = true;
+			LocalManifestFailed = false;
+			RTE::NetLog::Instance().LogFields(0, "mod_manifest", {{"modules", std::to_string(LocalManifest.Modules.size())}, {"digest", ShortHexText(LocalManifestHex, 16)}});
+		}
+
+		NetProtocol::ModManifestResponseMessage BuildLocalManifestResponse(uint32_t requestId) {
+			EnsureLocalManifest(false);
+			NetProtocol::ModManifestResponseMessage response;
+			if (!LocalManifestReady || LocalManifestFailed) {
+				response.Magic = 0; // Encode fails closed rather than transmitting a zero placeholder digest.
+				return response;
+			}
+			response.RequestId = requestId;
+			response.ManifestVersion = LocalManifest.Version;
+			response.OverallDigest = LocalManifest.Digest;
+			const std::vector<ModManifest::ModuleSummary> summaries = ModManifest::Summarize(LocalManifest);
+			const size_t limit = std::min(summaries.size(), NetProtocol::c_MaxManifestResponseModules);
+			if (summaries.size() > limit) {
+				response.Flags |= 0x01;
+			}
+			response.Modules.reserve(limit);
+			for (size_t index = 0; index < limit; ++index) {
+				const ModManifest::ModuleSummary& summary = summaries[index];
+				NetProtocol::ModManifestModuleSummary module;
+				module.Kind = summary.Kind == ModManifest::ModuleKind::Official ? NetProtocol::c_ModSyncKindOfficial : NetProtocol::c_ModSyncKindUser;
+				module.Name = summary.Name;
+				module.Digest = summary.Digest;
+				module.FileCount = summary.FileCount;
+				module.TotalBytes = summary.TotalBytes;
+				response.Modules.push_back(std::move(module));
+			}
+			return response;
+		}
+
+		ModManifest::Manifest MakeManifestView(const NetProtocol::ModManifestResponseMessage& message) {
+			ModManifest::Manifest view;
+			view.Version = message.ManifestVersion;
+			view.Digest = message.OverallDigest;
+			view.Modules.reserve(message.Modules.size());
+			for (const NetProtocol::ModManifestModuleSummary& summary: message.Modules) {
+				ModManifest::ModuleRecord module;
+				module.Name = summary.Name;
+				module.Kind = summary.Kind == NetProtocol::c_ModSyncKindOfficial ? ModManifest::ModuleKind::Official : ModManifest::ModuleKind::User;
+				module.Digest = summary.Digest;
+				module.TotalBytes = summary.TotalBytes;
+				module.Files.reserve(summary.FileCount > 0 && summary.FileCount <= 4 ? summary.FileCount : 0);
+				// File-level details are intentionally absent in the summary; Diff reports module-level changes.
+				view.Modules.push_back(std::move(module));
+			}
+			return view;
+		}
+
+		void ResetClientSync() {
+			if (SyncStagingBegun) {
+				SyncStaging.Cleanup();
+				SyncStagingBegun = false;
+			}
+			SyncState = ModSyncState::Idle;
+			SyncIsHost = false;
+			SyncSessionId = 0;
+			SyncOfferId = 0;
+			SyncHostManifestDigest.fill(0);
+			SyncClientManifestDigest.fill(0);
+			SyncModules.clear();
+			SyncFilesTotal = 0;
+			SyncFilesCompleted = 0;
+			SyncBytesTotal = 0;
+			SyncBytesCompleted = 0;
+			SyncFilesVerified = 0;
+			SyncBytesVerified = 0;
+			SyncStatusText.clear();
+			SyncErrorDetail.clear();
+			SyncRestartRequired = false;
+			SyncWaitingForResult = false;
+			SyncCurrentModuleIndex = 0;
+			SyncCurrentFileIndex = 0;
+			SyncCurrentFileOffset = 0;
+			SyncAwaitingChunk = false;
+			SyncAwaitingChunkOffset = 0;
+			SyncAwaitingChunkLength = 0;
+			SyncAwaitingChunkSentUs = 0;
+			SyncResultDeadlineUs = 0;
+			SyncLastActivityUs = 0;
+			SyncLastChunkValid = false;
+			SyncLastChunkSession = 0;
+			SyncLastChunkModule.clear();
+			SyncLastChunkPath.clear();
+			SyncLastChunkOffset = 0;
+			SyncLastChunkLength = 0;
+			SyncLastChunkHash.fill(0);
+			SyncControlLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_ModSyncControlRateBurst, NetProtocol::c_ModSyncControlRatePerSecond);
+			SyncInstalledModules.clear();
+		}
+
+		bool IsClientModSyncActive() const {
+			return SyncState == ModSyncState::WaitingForOffer || SyncState == ModSyncState::OfferPending || SyncState == ModSyncState::Transferring || SyncState == ModSyncState::Installing;
+		}
+
+		bool IsClientModSyncTerminal() const {
+			return SyncState == ModSyncState::Declined || SyncState == ModSyncState::CompletedRestartRequired || SyncState == ModSyncState::Failed;
+		}
+
+		bool AllClientPreviewsComplete() const {
+			if (SyncModules.empty()) {
+				return false;
+			}
+			for (const ClientSyncModule& module: SyncModules) {
+				if (!module.PreviewComplete) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		bool ClientAwaitingConsentDecision() const {
+			return SyncState == ModSyncState::OfferPending && AllClientPreviewsComplete();
+		}
+
+		void TouchClientSync(uint64_t nowUs) {
+			SyncLastActivityUs = nowUs;
+			if (ClientConnection && !ClientConnection->IsEstablished()) {
+				// Prompt completion of the preview list hands off to the consent/decision window instead of
+				// the 30 s idle window so the user can read the preview before Accept/Decline.
+				if (ClientAwaitingConsentDecision()) {
+					ClientConnection->ExtendHandshakeTimeout(NetProtocol::c_ModSyncConsentTimeoutMs + 5000);
+				} else {
+					ClientConnection->ExtendHandshakeTimeout(NetProtocol::c_ModSyncIdleTimeoutMs + 5000);
+				}
+			}
+		}
+
+		bool HostAwaitingConsentDecision(const HostPeer& peer) const {
+			return peer.ModSyncPending && peer.ModSyncOfferSent && !peer.ModSyncAccepted && !peer.ModSyncCompleteReceived && !peer.ModSyncOfferModules.empty() && peer.ModSyncPreviewNextModule >= peer.ModSyncOfferModules.size();
+		}
+
+		void TouchHostPeerSync(HostPeer& peer, uint64_t nowUs) {
+			peer.ModSyncLastActivityUs = nowUs;
+			if (peer.Conn && !peer.Conn->IsEstablished()) {
+				if (HostAwaitingConsentDecision(peer)) {
+					peer.Conn->ExtendHandshakeTimeout(NetProtocol::c_ModSyncConsentTimeoutMs + 5000);
+				} else {
+					peer.Conn->ExtendHandshakeTimeout(NetProtocol::c_ModSyncIdleTimeoutMs + 5000);
+				}
+			}
+		}
+
+		void ClearHostPeerSyncOfferState(HostPeer& peer) {
+			peer.ModSyncOfferSent = false;
+			peer.ModSyncClientManifestReceived = false;
+			peer.ModSyncAccepted = false;
+			peer.ModSyncCompleteReceived = false;
+			peer.ModSyncOfferModules.clear();
+			peer.ModSyncOfferFiles.clear();
+			peer.ModSyncAcceptedModules.clear();
+			peer.ModSyncConsentNeeded.clear();
+			peer.ModSyncConsentReceived.clear();
+			peer.ModSyncConsentAllowed.clear();
+			peer.ModSyncDeclinedModules.clear();
+			peer.ModSyncFilesSent.clear();
+			peer.ModSyncFilesNextIndex.clear();
+			peer.ModSyncFilesVerified = 0;
+			peer.ModSyncBytesVerified = 0;
+			peer.ModSyncTotalFiles = 0;
+			peer.ModSyncTotalBytes = 0;
+			peer.ModSyncVerifiedPaths.clear();
+			peer.ModSyncPreviewNextModule = 0;
+			peer.ModSyncLastFileListSentUs = 0;
+			peer.ModSyncOfferId = 0;
+			peer.ModSyncLastChunkValid = false;
+			peer.ModSyncLastChunkSession = 0;
+			peer.ModSyncLastChunkModule.clear();
+			peer.ModSyncLastChunkPath.clear();
+			peer.ModSyncLastChunkOffset = 0;
+			peer.ModSyncLastChunkLength = 0;
+			peer.ModSyncLastChunkBytes.clear();
+			peer.ModSyncLastChunkHash.fill(0);
+		}
+
+		void ResetHostPeerSyncAll(HostPeer& peer) {
+			ClearHostPeerSyncOfferState(peer);
+			peer.ModSyncPending = false;
+			peer.ModSyncMismatchRecorded = false;
+			peer.ModSyncSessionId = 0;
+			peer.ModSyncLastActivityUs = 0;
+		}
+
+		void SendHostModSyncError(HostPeer& peer, NetProtocol::ModSyncErrorCode code, const std::string& detail) {
+			if (!peer.Conn) {
+				return;
+			}
+			NetProtocol::ModSyncErrorMessage error;
+			error.SessionId = peer.ModSyncSessionId;
+			error.Code = code;
+			error.Detail = detail;
+			std::vector<uint8_t> payload;
+			if (NetProtocol::EncodeModSyncErrorPayload(error, payload)) {
+				peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncError), payload);
+			}
+		}
+
+		void AbortHostPeerModSync(HostPeer& peer, NetProtocol::ModSyncErrorCode code, const std::string& detail, uint64_t nowUs) {
+			SendHostModSyncError(peer, code, detail);
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " mod sync failed: " + NetProtocol::ModSyncErrorCodeName(code) + (detail.empty() ? std::string() : (" " + detail)));
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_abort", {{"slot", std::to_string(peer.Slot)}, {"code", NetProtocol::ModSyncErrorCodeName(code)}, {"detail", detail}});
+			peer.ModSyncLastActivityUs = nowUs;
+			if (peer.Conn) {
+				peer.Conn->RequestDisconnect(0, "mod sync ended");
+			}
+			peer.RemoveRequested = true;
+		}
+
+		void HostInitPendingModSync(HostPeer& peer, uint64_t nowUs) {
+			UpdateSyncModsRoot();
+			ClearHostPeerSyncOfferState(peer);
+			peer.ModSyncPending = true;
+			peer.ModSyncChunkLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_ModSyncChunkRateBurst, NetProtocol::c_ModSyncChunkRatePerSecond);
+			peer.ModSyncControlLimiter = NetProtocol::TokenBucketRateLimiter(NetProtocol::c_ModSyncControlRateBurst, NetProtocol::c_ModSyncControlRatePerSecond);
+			if (!ModSyncSessionSeedInitialized) {
+				// Host process-unique non-zero session id seed (avoids stale client staging dir reuse across runs).
+				NextModSyncSessionId = (static_cast<uint32_t>(NetProtocol::GetMonotonicTimeMicroseconds()) & 0x7FFFFFFFU) | 1U;
+				ModSyncSessionSeedInitialized = true;
+			}
+			peer.ModSyncSessionId = NextModSyncSessionId++;
+			if (NextModSyncSessionId == 0) {
+				NextModSyncSessionId = 1;
+			}
+			peer.ModSyncLastActivityUs = nowUs;
+			if (peer.Conn) {
+				peer.Conn->ExtendHandshakeTimeout(NetProtocol::c_ModSyncHandshakeTimeoutMs);
+			}
+			NetProtocol::ModManifestRequestMessage request;
+			request.RequestId = 1;
+			request.Flags = 0;
+			std::vector<uint8_t> payload;
+			if (peer.Conn && NetProtocol::EncodeModManifestRequestPayload(request, payload)) {
+				peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModManifestRequest), payload);
+			}
+			NetProtocol::ModManifestDigest clientDigest{};
+			if (peer.Conn) {
+				clientDigest = peer.Conn->GetRemoteManifestDigest();
+			}
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " manifest mismatch (client " + ShortHexText(DigestHex(clientDigest), 12) + " host " + ShortHexText(LocalManifestHex, 12) + "); requesting manifest for opt-in sync");
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_pending", {{"slot", std::to_string(peer.Slot)}, {"session", std::to_string(peer.ModSyncSessionId)}});
+		}
+
+		bool HostSendModManifestResponse(HostPeer& peer, uint32_t requestId) {
+			if (!peer.Conn) {
+				RTE::NetLog::Instance().LogFields(0, "manifest_response_error", {{"slot", std::to_string(peer.Slot)}, {"stage", "no_connection"}});
+				return false;
+			}
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				RTE::NetLog::Instance().LogFields(0, "manifest_response_error", {{"slot", std::to_string(peer.Slot)}, {"stage", "local_manifest_unavailable"}, {"detail", LocalManifestError}});
+				return false;
+			}
+			const NetProtocol::ModManifestResponseMessage response = BuildLocalManifestResponse(requestId);
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModManifestResponsePayload(response, payload)) {
+				RTE::NetLog::Instance().LogFields(0, "manifest_response_error", {{"slot", std::to_string(peer.Slot)}, {"stage", "encode"}});
+				return false;
+			}
+			if (!peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModManifestResponse), payload)) {
+				RTE::NetLog::Instance().LogFields(0, "manifest_response_error", {{"slot", std::to_string(peer.Slot)}, {"stage", "send"}});
+				return false;
+			}
+			return true;
+		}
+
+		bool HostSendNextModuleFileList(HostPeer& peer, size_t moduleIndex, uint64_t nowUs) {
+			if (moduleIndex >= peer.ModSyncOfferModules.size() || moduleIndex >= peer.ModSyncFilesNextIndex.size()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "invalid module index", nowUs);
+				return false;
+			}
+			const std::string moduleName = peer.ModSyncOfferModules[moduleIndex].Name;
+			const auto filesIt = peer.ModSyncOfferFiles.find(moduleName);
+			if (filesIt == peer.ModSyncOfferFiles.end() || filesIt->second.empty() || filesIt->second.size() > NetProtocol::c_MaxSyncFilesPerModule) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "offered file list missing", nowUs);
+				return false;
+			}
+			const std::vector<NetProtocol::ModSyncFileEntry>& files = filesIt->second;
+			const uint32_t total = static_cast<uint32_t>(files.size());
+			const uint32_t index = peer.ModSyncFilesNextIndex[moduleIndex];
+			if (index >= total) {
+				peer.ModSyncFilesSent[moduleIndex] = true;
+				return true;
+			}
+			// Send one bounded file-list message per pump so the client's inbound queue (64 KiB) and
+			// memory stay bounded even for modules with thousands of files.
+			uint32_t chunkSize = std::min<uint32_t>(static_cast<uint32_t>(NetProtocol::c_MaxSyncFilesPerListMessage), total - index);
+			bool sentChunk = false;
+			while (chunkSize >= 1) {
+				NetProtocol::ModSyncModuleFilesMessage message;
+				message.SessionId = peer.ModSyncSessionId;
+				message.ModuleName = moduleName;
+				message.StartIndex = index;
+				message.TotalCount = total;
+				message.Files.assign(files.begin() + static_cast<std::ptrdiff_t>(index), files.begin() + static_cast<std::ptrdiff_t>(index + chunkSize));
+				std::vector<uint8_t> payload;
+				if (NetProtocol::EncodeModSyncModuleFilesPayload(message, payload)) {
+					if (peer.Conn && peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncModuleFiles), payload)) {
+						sentChunk = true;
+						peer.ModSyncLastFileListSentUs = nowUs;
+						peer.ModSyncFilesNextIndex[moduleIndex] = index + chunkSize;
+						if (peer.ModSyncFilesNextIndex[moduleIndex] >= total) {
+							peer.ModSyncFilesSent[moduleIndex] = true;
+						}
+						break;
+					}
+					AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "failed to send module file list", nowUs);
+					return false;
+				}
+				--chunkSize;
+			}
+			if (!sentChunk) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::LimitsExceeded, "module file list cannot be encoded", nowUs);
+				return false;
+			}
+			TouchHostPeerSync(peer, nowUs);
+			if (peer.ModSyncFilesSent[moduleIndex]) {
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_files", {{"slot", std::to_string(peer.Slot)}, {"module", moduleName}, {"files", std::to_string(total)}});
+			}
+			return true;
+		}
+
+		bool HostSendNextModulePreview(HostPeer& peer, uint64_t nowUs) {
+			if (peer.ModSyncPreviewNextModule >= peer.ModSyncOfferModules.size()) {
+				return true;
+			}
+			const size_t moduleIndex = peer.ModSyncPreviewNextModule;
+			const std::string moduleName = peer.ModSyncOfferModules[moduleIndex].Name;
+			const auto filesIt = peer.ModSyncOfferFiles.find(moduleName);
+			if (filesIt == peer.ModSyncOfferFiles.end() || filesIt->second.empty()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "preview file list missing", nowUs);
+				return false;
+			}
+			const std::vector<NetProtocol::ModSyncFileEntry>& files = filesIt->second;
+			size_t previewCount = std::min<size_t>(files.size(), NetProtocol::c_MaxSyncModulePreviewEntries);
+			NetProtocol::ModSyncModuleFilesMessage message;
+			message.SessionId = peer.ModSyncSessionId;
+			message.ModuleName = moduleName;
+			message.StartIndex = 0;
+			message.TotalCount = static_cast<uint32_t>(files.size());
+			message.Flags = 0x01; // Pre-consent preview (no file contents; consent UI display only).
+			bool sentPreview = false;
+			while (previewCount >= 1) {
+				message.Files.assign(files.begin(), files.begin() + static_cast<std::ptrdiff_t>(previewCount));
+				std::vector<uint8_t> payload;
+				if (NetProtocol::EncodeModSyncModuleFilesPayload(message, payload)) {
+					if (!peer.Conn || !peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncModuleFiles), payload)) {
+						AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "failed to send module file preview", nowUs);
+						return false;
+					}
+					sentPreview = true;
+					break;
+				}
+				--previewCount;
+			}
+			if (!sentPreview) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::LimitsExceeded, "module file preview cannot be encoded", nowUs);
+				return false;
+			}
+			++peer.ModSyncPreviewNextModule;
+			TouchHostPeerSync(peer, nowUs);
+			return true;
+		}
+
+		void HostTryStartModuleFiles(HostPeer& peer, uint64_t nowUs) {
+			if (!peer.ModSyncAccepted || peer.ModSyncCompleteReceived || !peer.ModSyncOfferSent) {
+				return;
+			}
+			const size_t moduleCount = peer.ModSyncOfferModules.size();
+			size_t acceptedCount = 0;
+			size_t unresolvedConsent = 0;
+			for (size_t index = 0; index < moduleCount; ++index) {
+				if (!peer.ModSyncAcceptedModules[index]) {
+					continue;
+				}
+				if (peer.ModSyncConsentNeeded[index]) {
+					if (!peer.ModSyncConsentReceived[index]) {
+						++unresolvedConsent;
+						continue;
+					}
+					if (!peer.ModSyncConsentAllowed[index]) {
+						peer.ModSyncAcceptedModules[index] = false;
+						peer.ModSyncDeclinedModules[index] = true;
+						continue;
+					}
+				}
+				++acceptedCount;
+			}
+			if (unresolvedConsent > 0) {
+				return;
+			}
+			if (acceptedCount == 0) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::Declined, "no accepted modules remain after overwrite consent", nowUs);
+				return;
+			}
+			if (peer.ModSyncLastFileListSentUs != 0 && nowUs >= peer.ModSyncLastFileListSentUs && nowUs - peer.ModSyncLastFileListSentUs < NetProtocol::c_ModSyncFileListIntervalMs * 1000ULL) {
+				return; // Pace bounded file-list frames per peer (slow-client inbound queue safety).
+			}
+			for (size_t index = 0; index < moduleCount; ++index) {
+				if (!peer.ModSyncAcceptedModules[index] || peer.ModSyncFilesSent[index]) {
+					continue;
+				}
+				// One bounded file-list message per trigger/poll keeps the client inbound queue bounded.
+				if (!HostSendNextModuleFileList(peer, index, nowUs)) {
+					return;
+				}
+				break;
+			}
+			TouchHostPeerSync(peer, nowUs);
+		}
+
+		void HostHandleClientManifestResponse(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModManifestResponseMessage response;
+			if (!NetProtocol::DecodeModManifestResponsePayload(AsBytes(payload), response)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed ManifestResponse", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || peer.ModSyncOfferSent || peer.ModSyncClientManifestReceived) {
+				return;
+			}
+			peer.ModSyncClientManifestReceived = true;
+			TouchHostPeerSync(peer, nowUs);
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "host manifest unavailable: " + LocalManifestError, nowUs);
+				return;
+			}
+			const ModManifest::Manifest clientView = MakeManifestView(response);
+			const ModManifest::DiffSummary diff = ModManifest::Diff(clientView, LocalManifest);
+
+			// N2: pre-reject differences that sync cannot repair (official module mismatches or extra
+			// client-only user modules) before offering/installing anything.
+			const bool clientSummaryTruncated = (response.Flags & 0x01U) != 0;
+			bool hasUnsyncableDiff = false;
+			for (const ModManifest::ModuleRecord& hostModule: LocalManifest.Modules) {
+				const ModManifest::ModuleRecord* clientModule = ModManifest::FindModule(clientView, hostModule.Name, hostModule.Kind);
+				if (hostModule.Kind == ModManifest::ModuleKind::Official) {
+					if (clientModule == nullptr) {
+						if (!clientSummaryTruncated) {
+							hasUnsyncableDiff = true;
+							break;
+						}
+					} else if (!Sha256::Equal(clientModule->Digest, hostModule.Digest)) {
+						hasUnsyncableDiff = true;
+						break;
+					}
+				}
+			}
+			if (!hasUnsyncableDiff) {
+				for (const ModManifest::ModuleRecord& clientModule: clientView.Modules) {
+					const ModManifest::ModuleRecord* hostModule = ModManifest::FindModule(LocalManifest, clientModule.Name, clientModule.Kind);
+					if (clientModule.Kind == ModManifest::ModuleKind::Official && hostModule == nullptr) {
+						hasUnsyncableDiff = true;
+						break;
+					}
+					if (clientModule.Kind == ModManifest::ModuleKind::User && hostModule == nullptr) {
+						hasUnsyncableDiff = true; // Client-only mod cannot be removed by host sync.
+						break;
+					}
+				}
+			}
+			if (hasUnsyncableDiff) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NoSyncableModules, "manifest differences include official data or client-only mods that cannot be synced", nowUs);
+				return;
+			}
+
+			NetProtocol::ModSyncOfferMessage offer;
+			offer.SessionId = peer.ModSyncSessionId;
+			offer.OfferId = NextModSyncOfferId++;
+			if (NextModSyncOfferId == 0) {
+				NextModSyncOfferId = 1;
+			}
+			offer.HostManifestDigest = LocalManifest.Digest;
+			offer.ClientManifestDigest = response.OverallDigest;
+			uint64_t totalBytes = 0;
+			uint32_t totalFiles = 0;
+			bool limitsExceeded = false;
+			for (const ModManifest::ModuleRecord& module: LocalManifest.Modules) {
+				if (module.Kind != ModManifest::ModuleKind::User) {
+					continue;
+				}
+				const ModManifest::ModuleRecord* clientModule = ModManifest::FindModule(clientView, module.Name, ModManifest::ModuleKind::User);
+				if (clientModule && Sha256::Equal(clientModule->Digest, module.Digest)) {
+					continue;
+				}
+				if (module.Files.empty() || module.Files.size() > NetProtocol::c_MaxSyncFilesPerModule || module.TotalBytes > NetProtocol::c_MaxSyncTotalBytes) {
+					limitsExceeded = true;
+					break;
+				}
+				if (offer.Modules.size() >= NetProtocol::c_MaxSyncOfferModules) {
+					limitsExceeded = true;
+					break;
+				}
+				if (static_cast<uint64_t>(totalFiles) + module.Files.size() > NetProtocol::c_MaxSyncTotalFiles || totalBytes + module.TotalBytes > NetProtocol::c_MaxSyncTotalBytes) {
+					limitsExceeded = true;
+					break;
+				}
+				for (const ModManifest::FileRecord& file: module.Files) {
+					ModSync::PathStatus pathStatus = ModSync::PathStatus::Ok;
+					if (file.Size > NetProtocol::c_MaxSyncFileBytes || !ModSync::ValidateRelativePath(file.Path, pathStatus)) {
+						limitsExceeded = true;
+						break;
+					}
+				}
+				if (limitsExceeded) {
+					break;
+				}
+				NetProtocol::ModSyncOfferModule offerModule;
+				offerModule.Kind = NetProtocol::c_ModSyncKindUser;
+				offerModule.Name = module.Name;
+				offerModule.Digest = module.Digest;
+				offerModule.FileCount = static_cast<uint32_t>(module.Files.size());
+				offerModule.TotalBytes = module.TotalBytes;
+				offerModule.OverwriteNeeded = clientModule != nullptr && !Sha256::Equal(clientModule->Digest, module.Digest);
+				totalFiles += offerModule.FileCount;
+				totalBytes += offerModule.TotalBytes;
+				offer.Modules.push_back(std::move(offerModule));
+			}
+			if (limitsExceeded) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::LimitsExceeded, "sync offer exceeds file/size/module limits", nowUs);
+				return;
+			}
+			if (offer.Modules.empty()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NoSyncableModules, "no syncable non-official module differences (official data or extra mods mismatch)", nowUs);
+				return;
+			}
+			offer.TotalFiles = totalFiles;
+			offer.TotalBytes = totalBytes;
+			for (const NetProtocol::ModSyncOfferModule& offerModule: offer.Modules) {
+				const ModManifest::ModuleRecord* module = ModManifest::FindModule(LocalManifest, offerModule.Name, ModManifest::ModuleKind::User);
+				std::vector<NetProtocol::ModSyncFileEntry> files;
+				if (module) {
+					files.reserve(module->Files.size());
+					for (const ModManifest::FileRecord& file: module->Files) {
+						NetProtocol::ModSyncFileEntry entry;
+						entry.Path = file.Path;
+						entry.Size = file.Size;
+						entry.Hash = file.Hash;
+						files.push_back(std::move(entry));
+					}
+				}
+				peer.ModSyncOfferFiles[offerModule.Name] = std::move(files);
+			}
+			std::vector<uint8_t> offerPayload;
+			if (!NetProtocol::EncodeModSyncOfferPayload(offer, offerPayload)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "failed to encode SyncOffer", nowUs);
+				return;
+			}
+			if (!HostSendModManifestResponse(peer, 0)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "host failed to encode/send ManifestResponse", nowUs);
+				return;
+			}
+			if (!peer.Conn || !peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncOffer), offerPayload)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "failed to send SyncOffer", nowUs);
+				return;
+			}
+			peer.ModSyncOfferModules = offer.Modules;
+			peer.ModSyncOfferId = offer.OfferId;
+			peer.ModSyncOfferSent = true;
+			peer.ModSyncTotalFiles = totalFiles;
+			peer.ModSyncTotalBytes = totalBytes;
+			const size_t moduleCount = offer.Modules.size();
+			peer.ModSyncAcceptedModules.assign(moduleCount, false);
+			peer.ModSyncConsentNeeded.assign(moduleCount, false);
+			peer.ModSyncConsentReceived.assign(moduleCount, false);
+			peer.ModSyncConsentAllowed.assign(moduleCount, false);
+			peer.ModSyncDeclinedModules.assign(moduleCount, false);
+			peer.ModSyncFilesSent.assign(moduleCount, false);
+			peer.ModSyncFilesNextIndex.assign(moduleCount, 0);
+			peer.ModSyncPreviewNextModule = 0;
+			TouchHostPeerSync(peer, nowUs);
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " manifest mismatch (" + diff.Format(0) + "); offered " + std::to_string(moduleCount) + " module(s), " + std::to_string(totalFiles) + " file(s)");
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_offer", {{"slot", std::to_string(peer.Slot)}, {"modules", std::to_string(moduleCount)}, {"files", std::to_string(totalFiles)}, {"bytes", std::to_string(totalBytes)}});
+		}
+
+		void HostHandleClientAccept(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncAcceptMessage accept;
+			if (!NetProtocol::DecodeModSyncAcceptPayload(AsBytes(payload), accept)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncAccept", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || !peer.ModSyncOfferSent || peer.ModSyncAccepted || peer.ModSyncCompleteReceived) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncAccept", nowUs);
+				return;
+			}
+			if (accept.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncAccept session mismatch", nowUs);
+				return;
+			}
+			if (peer.ModSyncOfferModules.empty() || (accept.AcceptedMask >> peer.ModSyncOfferModules.size()) != 0) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "SyncAccept mask out of range", nowUs);
+				return;
+			}
+			peer.ModSyncAccepted = true;
+			size_t acceptedCount = 0;
+			for (size_t index = 0; index < peer.ModSyncOfferModules.size(); ++index) {
+				const bool bit = (accept.AcceptedMask & (1U << index)) != 0;
+				peer.ModSyncAcceptedModules[index] = bit;
+				peer.ModSyncDeclinedModules[index] = !bit;
+				if (bit) {
+					++acceptedCount;
+					if (peer.ModSyncOfferModules[index].OverwriteNeeded) {
+						peer.ModSyncConsentNeeded[index] = true;
+					}
+				}
+			}
+			TouchHostPeerSync(peer, nowUs);
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_accept", {{"slot", std::to_string(peer.Slot)}, {"modules", std::to_string(acceptedCount)}});
+			HostTryStartModuleFiles(peer, nowUs);
+		}
+
+		void HostHandleOverwriteConsent(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncOverwriteConsentMessage consent;
+			if (!NetProtocol::DecodeModSyncOverwriteConsentPayload(AsBytes(payload), consent)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed OverwriteConsent", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || !peer.ModSyncOfferSent || !peer.ModSyncAccepted || peer.ModSyncCompleteReceived) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected OverwriteConsent", nowUs);
+				return;
+			}
+			if (consent.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "OverwriteConsent session mismatch", nowUs);
+				return;
+			}
+			size_t moduleIndex = peer.ModSyncOfferModules.size();
+			for (size_t index = 0; index < peer.ModSyncOfferModules.size(); ++index) {
+				if (peer.ModSyncOfferModules[index].Name == consent.ModuleName) {
+					moduleIndex = index;
+					break;
+				}
+			}
+			if (moduleIndex >= peer.ModSyncOfferModules.size()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NotOffered, "OverwriteConsent for non-offered module", nowUs);
+				return;
+			}
+			if (!peer.ModSyncAcceptedModules[moduleIndex]) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected OverwriteConsent module", nowUs);
+				return;
+			}
+			if (peer.ModSyncConsentReceived[moduleIndex]) {
+				return; // Idempotent duplicate consent frame.
+			}
+			// The client may know of an inactive/disabled on-disk target the host manifest did not see;
+			// accept its explicit per-module decision for any accepted offered module.
+			peer.ModSyncConsentNeeded[moduleIndex] = true;
+			peer.ModSyncConsentReceived[moduleIndex] = true;
+			peer.ModSyncConsentAllowed[moduleIndex] = consent.Allow != 0;
+			if (consent.Allow == 0) {
+				peer.ModSyncAcceptedModules[moduleIndex] = false;
+				peer.ModSyncDeclinedModules[moduleIndex] = true;
+			}
+			TouchHostPeerSync(peer, nowUs);
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_consent", {{"slot", std::to_string(peer.Slot)}, {"module", consent.ModuleName}, {"allow", consent.Allow != 0 ? "1" : "0"}});
+			HostTryStartModuleFiles(peer, nowUs);
+		}
+
+		void HostHandleDecline(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncDeclineMessage decline;
+			if (!NetProtocol::DecodeModSyncDeclinePayload(AsBytes(payload), decline)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncDecline", nowUs);
+				return;
+			}
+			if (decline.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncDecline session mismatch", nowUs);
+				return;
+			}
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " declined mod sync" + (decline.Reason.empty() ? std::string() : (": " + decline.Reason)));
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_declined", {{"slot", std::to_string(peer.Slot)}, {"reason", decline.Reason}});
+			peer.ModSyncLastActivityUs = nowUs;
+			if (peer.Conn) {
+				peer.Conn->RequestDisconnect(0, "mod sync declined");
+			}
+			peer.RemoveRequested = true;
+		}
+
+		void HostHandleChunkRequest(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncChunkRequestMessage request;
+			if (!NetProtocol::DecodeModSyncChunkRequestPayload(AsBytes(payload), request)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed ChunkRequest", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || !peer.ModSyncOfferSent || !peer.ModSyncAccepted || peer.ModSyncCompleteReceived) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected ChunkRequest", nowUs);
+				return;
+			}
+			if (request.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "ChunkRequest session mismatch", nowUs);
+				return;
+			}
+			size_t moduleIndex = peer.ModSyncOfferModules.size();
+			for (size_t index = 0; index < peer.ModSyncOfferModules.size(); ++index) {
+				if (peer.ModSyncOfferModules[index].Name == request.ModuleName) {
+					moduleIndex = index;
+					break;
+				}
+			}
+			if (moduleIndex >= peer.ModSyncOfferModules.size() || !peer.ModSyncAcceptedModules[moduleIndex] || !peer.ModSyncFilesSent[moduleIndex]) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NotOffered, "ChunkRequest for non-accepted module", nowUs);
+				return;
+			}
+			if (peer.ModSyncConsentNeeded[moduleIndex] && (!peer.ModSyncConsentReceived[moduleIndex] || !peer.ModSyncConsentAllowed[moduleIndex])) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::ConsentRequired, "overwrite consent missing", nowUs);
+				return;
+			}
+			const auto filesIt = peer.ModSyncOfferFiles.find(request.ModuleName);
+			if (filesIt == peer.ModSyncOfferFiles.end()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NotOffered, "module file list missing", nowUs);
+				return;
+			}
+			const NetProtocol::ModSyncFileEntry* fileEntry = nullptr;
+			for (const NetProtocol::ModSyncFileEntry& entry: filesIt->second) {
+				if (entry.Path == request.Path) {
+					fileEntry = &entry;
+					break;
+				}
+			}
+			if (fileEntry == nullptr) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadPath, "ChunkRequest for non-offered path", nowUs);
+				return;
+			}
+			if (!ModSync::ValidateChunkRange(fileEntry->Size, request.Offset, request.Length)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "ChunkRequest out of range", nowUs);
+				return;
+			}
+			if (!peer.ModSyncChunkLimiter.Consume(nowUs, 1)) {
+				++RateLimitedMessages;
+				RTE::NetLog::Instance().LogFields(0, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "mod_sync_chunk"}});
+				return;
+			}
+			std::vector<uint8_t> bytes;
+			Sha256::Digest chunkHash{};
+			const bool cachedMatch = peer.ModSyncLastChunkValid && peer.ModSyncLastChunkSession == peer.ModSyncSessionId && peer.ModSyncLastChunkModule == request.ModuleName && peer.ModSyncLastChunkPath == request.Path && peer.ModSyncLastChunkOffset == request.Offset && peer.ModSyncLastChunkLength == request.Length;
+			if (cachedMatch) {
+				// Retried identical request (client resend loop): return the identical chunk bytes/hash.
+				bytes = peer.ModSyncLastChunkBytes;
+				chunkHash = peer.ModSyncLastChunkHash;
+			} else {
+				std::string readError;
+				if (!ModSync::ReadChunkFromModule(SyncModsRoot, request.ModuleName, request.Path, request.Offset, request.Length, bytes, chunkHash, readError)) {
+					AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadPath, readError, nowUs);
+					return;
+				}
+				peer.ModSyncLastChunkValid = true;
+				peer.ModSyncLastChunkSession = peer.ModSyncSessionId;
+				peer.ModSyncLastChunkModule = request.ModuleName;
+				peer.ModSyncLastChunkPath = request.Path;
+				peer.ModSyncLastChunkOffset = request.Offset;
+				peer.ModSyncLastChunkLength = request.Length;
+				peer.ModSyncLastChunkBytes = bytes;
+				peer.ModSyncLastChunkHash = chunkHash;
+			}
+			NetProtocol::ModSyncChunkMessage chunk;
+			chunk.SessionId = peer.ModSyncSessionId;
+			chunk.ModuleName = request.ModuleName;
+			chunk.Path = request.Path;
+			chunk.Offset = request.Offset;
+			chunk.Bytes = std::move(bytes);
+			chunk.ChunkHash = chunkHash;
+			std::vector<uint8_t> chunkPayload;
+			if (!NetProtocol::EncodeModSyncChunkPayload(chunk, chunkPayload) || !peer.Conn || !peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncChunk), chunkPayload)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "failed to send Chunk", nowUs);
+				return;
+			}
+			TouchHostPeerSync(peer, nowUs);
+		}
+
+		void HostHandleFileComplete(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncFileCompleteMessage complete;
+			if (!NetProtocol::DecodeModSyncFileCompletePayload(AsBytes(payload), complete)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncFileComplete", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || !peer.ModSyncOfferSent || !peer.ModSyncAccepted || peer.ModSyncCompleteReceived) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncFileComplete", nowUs);
+				return;
+			}
+			if (complete.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncFileComplete session mismatch", nowUs);
+				return;
+			}
+			const auto filesIt = peer.ModSyncOfferFiles.find(complete.ModuleName);
+			if (filesIt == peer.ModSyncOfferFiles.end()) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NotOffered, "SyncFileComplete for non-offered module", nowUs);
+				return;
+			}
+			const NetProtocol::ModSyncFileEntry* fileEntry = nullptr;
+			for (const NetProtocol::ModSyncFileEntry& entry: filesIt->second) {
+				if (entry.Path == complete.Path) {
+					fileEntry = &entry;
+					break;
+				}
+			}
+			if (fileEntry == nullptr) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::NotOffered, "SyncFileComplete for non-offered path", nowUs);
+				return;
+			}
+			if (!Sha256::Equal(fileEntry->Hash, complete.FileHash)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::FileHashMismatch, "SyncFileComplete hash mismatch", nowUs);
+				return;
+			}
+			const std::string key = complete.ModuleName + "/" + complete.Path;
+			if (peer.ModSyncVerifiedPaths.insert(key).second) {
+				++peer.ModSyncFilesVerified;
+				peer.ModSyncBytesVerified += fileEntry->Size;
+				NetProtocol::ModSyncProgressMessage progress;
+				progress.SessionId = peer.ModSyncSessionId;
+				progress.FilesVerified = peer.ModSyncFilesVerified;
+				progress.FilesTotal = peer.ModSyncTotalFiles;
+				progress.BytesVerified = peer.ModSyncBytesVerified;
+				progress.BytesTotal = peer.ModSyncTotalBytes;
+				std::vector<uint8_t> progressPayload;
+				if (peer.Conn && NetProtocol::EncodeModSyncProgressPayload(progress, progressPayload)) {
+					peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncProgress), progressPayload);
+				}
+				if (peer.ModSyncFilesVerified <= 4 || peer.ModSyncFilesVerified % 32 == 0 || peer.ModSyncFilesVerified >= progress.FilesTotal) {
+					RTE::NetLog::Instance().LogFields(0, "mod_sync_progress", {{"slot", std::to_string(peer.Slot)}, {"files", std::to_string(peer.ModSyncFilesVerified) + "/" + std::to_string(progress.FilesTotal)}, {"bytes", std::to_string(peer.ModSyncBytesVerified) + "/" + std::to_string(progress.BytesTotal)}});
+				}
+			}
+			TouchHostPeerSync(peer, nowUs);
+		}
+
+		void HostHandleSyncComplete(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncCompleteMessage complete;
+			if (!NetProtocol::DecodeModSyncCompletePayload(AsBytes(payload), complete)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncComplete", nowUs);
+				return;
+			}
+			if (!peer.ModSyncPending || !peer.ModSyncOfferSent || !peer.ModSyncAccepted || peer.ModSyncCompleteReceived) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncComplete", nowUs);
+				return;
+			}
+			if (complete.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncComplete session mismatch", nowUs);
+				return;
+			}
+			peer.ModSyncCompleteReceived = true;
+			TouchHostPeerSync(peer, nowUs);
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "host manifest unavailable: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError), nowUs);
+				return;
+			}
+			if (complete.Result != 0) {
+				NetProtocol::ModSyncResultMessage result;
+				result.SessionId = peer.ModSyncSessionId;
+				result.Result = static_cast<uint8_t>(NetProtocol::ModSyncResultCode::Failed);
+				result.HostManifestDigest = LocalManifest.Digest;
+				result.Detail = complete.Detail.empty() ? "client reported sync failure" : complete.Detail;
+				std::vector<uint8_t> resultPayload;
+				if (peer.Conn && NetProtocol::EncodeModSyncResultPayload(result, resultPayload)) {
+					peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncResult), resultPayload);
+				}
+				RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " mod sync failed on client: " + result.Detail);
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_failed", {{"slot", std::to_string(peer.Slot)}, {"detail", result.Detail}});
+				if (peer.Conn) {
+					peer.Conn->RequestDisconnect(0, "mod sync failed");
+				}
+				peer.RemoveRequested = true;
+				return;
+			}
+			EnsureLocalManifest(false);
+			if (!Sha256::Equal(complete.NewManifestDigest, LocalManifest.Digest)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::DigestMismatch, "installed manifest still differs from host", nowUs);
+				return;
+			}
+			// Phase 8 documented reload fallback: in-process PresetMan reload in the lobby is not attempted;
+			// the host confirms the verified install, keeps its slot policy and asks the client to restart/rejoin.
+			NetProtocol::ModSyncResultMessage result;
+			result.SessionId = peer.ModSyncSessionId;
+			result.Result = static_cast<uint8_t>(NetProtocol::ModSyncResultCode::RestartRequired);
+			result.HostManifestDigest = LocalManifest.Digest;
+			result.Detail = "mods installed; restart and rejoin";
+			std::vector<uint8_t> resultPayload;
+			if (peer.Conn && NetProtocol::EncodeModSyncResultPayload(result, resultPayload)) {
+				peer.Conn->SendControlMessage(static_cast<uint16_t>(NetProtocol::MessageType::ModSyncResult), resultPayload);
+			}
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " mods synced and verified; restart and rejoin");
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_complete", {{"slot", std::to_string(peer.Slot)}, {"digest", ShortHexText(LocalManifestHex, 16)}});
+			if (peer.Conn) {
+				peer.Conn->RequestDisconnect(0, "mods installed; restart and rejoin");
+			}
+			peer.RemoveRequested = true;
+		}
+
+		void HostHandleSyncError(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncErrorMessage error;
+			if (!NetProtocol::DecodeModSyncErrorPayload(AsBytes(payload), error)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed ModSyncError", nowUs);
+				return;
+			}
+			if (peer.ModSyncSessionId != 0 && error.SessionId != peer.ModSyncSessionId) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::SessionMismatch, "ModSyncError session mismatch", nowUs);
+				return;
+			}
+			RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " mod sync error: " + NetProtocol::ModSyncErrorCodeName(error.Code) + (error.Detail.empty() ? std::string() : (" " + error.Detail)));
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_error", {{"slot", std::to_string(peer.Slot)}, {"code", NetProtocol::ModSyncErrorCodeName(error.Code)}, {"detail", error.Detail}});
+			peer.ModSyncLastActivityUs = nowUs;
+			if (peer.Conn) {
+				peer.Conn->RequestDisconnect(0, "mod sync error");
+			}
+			peer.RemoveRequested = true;
+		}
+
+		void HostHandleManifestRequest(HostPeer& peer, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModManifestRequestMessage request;
+			if (!NetProtocol::DecodeModManifestRequestPayload(AsBytes(payload), request)) {
+				AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::BadRequest, "malformed ManifestRequest", nowUs);
+				return;
+			}
+			if (!HostSendModManifestResponse(peer, request.RequestId)) {
+				if (peer.ModSyncPending) {
+					AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::InternalError, "host failed to encode/send ManifestResponse", nowUs);
+				}
+				return;
+			}
+			if (peer.ModSyncPending) {
+				TouchHostPeerSync(peer, nowUs);
+			}
+		}
+
+		bool SendClientControlMessage(NetProtocol::MessageType type, const std::vector<uint8_t>& payload) {
+			if (!ClientConnection) {
+				return false;
+			}
+			return ClientConnection->SendControlMessage(static_cast<uint16_t>(type), payload);
+		}
+
+		bool SendClientManifestResponse(uint32_t requestId, uint64_t nowUs, std::string& outError) {
+			outError.clear();
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				outError = "local manifest unavailable: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError);
+				return false;
+			}
+			const NetProtocol::ModManifestResponseMessage response = BuildLocalManifestResponse(requestId);
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModManifestResponsePayload(response, payload)) {
+				outError = "failed to encode ManifestResponse";
+				return false;
+			}
+			if (!SendClientControlMessage(NetProtocol::MessageType::ModManifestResponse, payload)) {
+				outError = "failed to send ManifestResponse";
+				return false;
+			}
+			TouchClientSync(nowUs);
+			return true;
+		}
+
+		void FailClientModSync(NetProtocol::ModSyncErrorCode code, const std::string& detail, uint64_t nowUs, bool sendError = true) {
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_failed", {{"code", NetProtocol::ModSyncErrorCodeName(code)}, {"detail", detail}});
+			if (sendError && SyncSessionId != 0) {
+				NetProtocol::ModSyncErrorMessage error;
+				error.SessionId = SyncSessionId;
+				error.Code = code;
+				error.Detail = detail;
+				std::vector<uint8_t> payload;
+				if (NetProtocol::EncodeModSyncErrorPayload(error, payload)) {
+					SendClientControlMessage(NetProtocol::MessageType::ModSyncError, payload);
+				}
+			}
+			if (SyncStagingBegun) {
+				SyncStaging.Cleanup();
+				SyncStagingBegun = false;
+			}
+			SyncState = ModSyncState::Failed;
+			SyncErrorDetail = detail.empty() ? std::string(NetProtocol::ModSyncErrorCodeName(code)) : detail;
+			SyncStatusText = "Mod sync failed: " + SyncErrorDetail;
+			SyncRestartRequired = false;
+			SyncWaitingForResult = false;
+			SyncAwaitingChunk = false;
+			SyncLastActivityUs = nowUs;
+			if (ClientConnection) {
+				ClientConnection->RequestDisconnect(0, "mod sync failed");
+			}
+		}
+
+		bool ClientDeclineInternal(const std::string& reason, uint64_t nowUs) {
+			NetProtocol::ModSyncDeclineMessage decline;
+			decline.SessionId = SyncSessionId;
+			decline.Reason = reason;
+			std::vector<uint8_t> payload;
+			if (SyncSessionId != 0 && NetProtocol::EncodeModSyncDeclinePayload(decline, payload)) {
+				SendClientControlMessage(NetProtocol::MessageType::ModSyncDecline, payload);
+			}
+			if (SyncStagingBegun) {
+				SyncStaging.Cleanup();
+				SyncStagingBegun = false;
+			}
+			SyncState = ModSyncState::Declined;
+			SyncStatusText = "Mod sync declined";
+			SyncRestartRequired = false;
+			SyncWaitingForResult = false;
+			SyncAwaitingChunk = false;
+			SyncLastActivityUs = nowUs;
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_declined_sent", {{"reason", reason}});
+			if (ClientConnection) {
+				ClientConnection->RequestDisconnect(0, "mod sync declined");
+			}
+			return true;
+		}
+
+		bool ClientSendAcceptDecisions(uint64_t nowUs) {
+			if (SyncState != ModSyncState::OfferPending || !ClientConnection || SyncSessionId == 0 || !AllClientPreviewsComplete()) {
+				return false;
+			}
+			uint32_t acceptedMask = 0;
+			size_t acceptedCount = 0;
+			for (size_t index = 0; index < SyncModules.size(); ++index) {
+				ClientSyncModule& module = SyncModules[index];
+				const bool accept = module.Accepted && (!module.OverwriteNeeded || module.OverwriteConsent);
+				module.Decided = true;
+				if (accept) {
+					module.Accepted = true;
+					module.Declined = false;
+					acceptedMask |= (1U << index);
+					++acceptedCount;
+				} else {
+					module.Accepted = false;
+					module.Declined = true;
+				}
+			}
+			if (acceptedCount == 0) {
+				return ClientDeclineInternal("declined by user", nowUs);
+			}
+			NetProtocol::ModSyncAcceptMessage accept;
+			accept.SessionId = SyncSessionId;
+			accept.AcceptedMask = acceptedMask;
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModSyncAcceptPayload(accept, payload) || !SendClientControlMessage(NetProtocol::MessageType::ModSyncAccept, payload)) {
+				return false;
+			}
+			for (const ClientSyncModule& module: SyncModules) {
+				if (!module.Accepted) {
+					continue;
+				}
+				// N1: acknowledge host-flagged overwrite-needed modules explicitly even when the local
+				// target resolved identical (no actual overwrite needed), so the host is never left
+				// waiting for a consent frame that the client would otherwise not send.
+				const bool consentResolved = module.OverwriteNeeded && module.OverwriteConsent;
+				const bool ackHostFlag = module.Offer.OverwriteNeeded && !module.OverwriteNeeded;
+				if (!consentResolved && !ackHostFlag) {
+					continue;
+				}
+				NetProtocol::ModSyncOverwriteConsentMessage consent;
+				consent.SessionId = SyncSessionId;
+				consent.ModuleName = module.Offer.Name;
+				consent.Allow = 1;
+				std::vector<uint8_t> consentPayload;
+				if (!NetProtocol::EncodeModSyncOverwriteConsentPayload(consent, consentPayload) || !SendClientControlMessage(NetProtocol::MessageType::ModSyncOverwriteConsent, consentPayload)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, "failed to send OverwriteConsent", nowUs);
+					return false;
+				}
+			}
+			SyncState = ModSyncState::Transferring;
+			SyncStatusText = "Receiving mods...";
+			SyncLastActivityUs = nowUs;
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_accept_sent", {{"modules", std::to_string(acceptedCount)}, {"files", std::to_string(SyncFilesTotal)}, {"bytes", std::to_string(SyncBytesTotal)}});
+			TouchClientSync(nowUs);
+			return true;
+		}
+
+		void HandleClientManifestRequest(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModManifestRequestMessage request;
+			if (!NetProtocol::DecodeModManifestRequestPayload(AsBytes(payload), request)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed ManifestRequest", nowUs);
+				return;
+			}
+			const bool pendingHandshake = ClientConnection && !ClientConnection->IsEstablished();
+			if (!pendingHandshake && SyncState == ModSyncState::Idle) {
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_stray", {{"type", "ManifestRequest"}});
+				return; // Stray post-handshake frame from an established host: ignore safely.
+			}
+			if (pendingHandshake && SyncState == ModSyncState::Idle) {
+				SyncState = ModSyncState::WaitingForOffer;
+				SyncIsHost = false;
+				SyncLastActivityUs = nowUs;
+			}
+			std::string sendError;
+			if (!SendClientManifestResponse(request.RequestId, nowUs, sendError)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, sendError, nowUs);
+			}
+		}
+
+		void HandleClientManifestResponse(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModManifestResponseMessage response;
+			if (!NetProtocol::DecodeModManifestResponsePayload(AsBytes(payload), response)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed ManifestResponse", nowUs);
+				return;
+			}
+			const bool pendingHandshake = ClientConnection && !ClientConnection->IsEstablished();
+			if (pendingHandshake && SyncState == ModSyncState::Idle) {
+				SyncState = ModSyncState::WaitingForOffer;
+				SyncIsHost = false;
+			}
+			if (SyncState == ModSyncState::WaitingForOffer || SyncState == ModSyncState::OfferPending) {
+				SyncHostManifestDigest = response.OverallDigest;
+				EnsureLocalManifest(false);
+				if (!LocalManifestReady || LocalManifestFailed) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, "local manifest unavailable: " + LocalManifestError, nowUs);
+					return;
+				}
+				const ModManifest::DiffSummary diff = ModManifest::Diff(LocalManifest, MakeManifestView(response));
+				SyncStatusText = "Manifest mismatch: " + diff.Format(0);
+				TouchClientSync(nowUs);
+			}
+		}
+
+		void HandleClientSyncOffer(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncOfferMessage offer;
+			if (!NetProtocol::DecodeModSyncOfferPayload(AsBytes(payload), offer)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncOffer", nowUs);
+				return;
+			}
+			if (ClientConnection && ClientConnection->IsEstablished()) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncOffer after handshake", nowUs);
+				return;
+			}
+			if (SyncState != ModSyncState::Idle && SyncState != ModSyncState::WaitingForOffer) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncOffer state", nowUs);
+				return;
+			}
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, "local manifest unavailable (offer blocked): " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError), nowUs);
+				return;
+			}
+			if (!Sha256::Equal(offer.ClientManifestDigest, LocalManifest.Digest)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "host offer references a different local manifest; retry", nowUs);
+				return;
+			}
+			UpdateSyncModsRoot();
+			SyncIsHost = false;
+			SyncSessionId = offer.SessionId;
+			SyncOfferId = offer.OfferId;
+			SyncHostManifestDigest = offer.HostManifestDigest;
+			SyncClientManifestDigest = offer.ClientManifestDigest;
+			SyncFilesTotal = offer.TotalFiles;
+			SyncBytesTotal = offer.TotalBytes;
+			SyncFilesCompleted = 0;
+			SyncFilesVerified = 0;
+			SyncBytesCompleted = 0;
+			SyncBytesVerified = 0;
+			SyncInstalledModules.clear();
+			SyncLastChunkValid = false;
+			SyncLastChunkSession = 0;
+			SyncModules.clear();
+			SyncModules.reserve(offer.Modules.size());
+			std::set<std::string> seenOfferNamesLower;
+			for (const NetProtocol::ModSyncOfferModule& offerModule: offer.Modules) {
+				std::string loweredName = offerModule.Name;
+				std::transform(loweredName.begin(), loweredName.end(), loweredName.begin(), [](unsigned char character) { return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); });
+				if (!seenOfferNamesLower.insert(loweredName).second) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "offer contains case-insensitive duplicate module names", nowUs);
+					return;
+				}
+				if (ModSync::HasCaseInsensitiveEntry(SyncModsRoot, offerModule.Name)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, "install target collides case-insensitively with existing module", nowUs);
+					return;
+				}
+				ClientSyncModule module;
+				module.Offer = offerModule;
+				bool overwriteNeeded = offerModule.OverwriteNeeded;
+				const std::string targetPath = SyncModsRoot + offerModule.Name;
+				bool targetExists = false;
+				if (ModSync::IsSymlinkOrReparse(targetPath, targetExists)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, "install target is a symlink/reparse point", nowUs);
+					return;
+				}
+				if (targetExists) {
+					ModManifest::ModuleRecord existingRecord;
+					std::string scanError;
+					const bool sameContent = ModManifest::ScanModuleDirectory(targetPath, offerModule.Name, ModManifest::ModuleKind::User, "Mods/" + offerModule.Name, existingRecord, scanError) && Sha256::Equal(existingRecord.Digest, offerModule.Digest);
+					if (!sameContent) {
+						overwriteNeeded = true;
+					} else {
+						overwriteNeeded = false; // Identical existing target needs no overwrite consent.
+					}
+				}
+				module.OverwriteNeeded = overwriteNeeded;
+				module.PreviewComplete = offerModule.FileCount == 0;
+				SyncModules.push_back(std::move(module));
+			}
+			ModManifest::Manifest hostView;
+			hostView.Digest = offer.HostManifestDigest;
+			for (const ClientSyncModule& module: SyncModules) {
+				ModManifest::ModuleRecord record;
+				record.Name = module.Offer.Name;
+				record.Kind = ModManifest::ModuleKind::User;
+				record.Digest = module.Offer.Digest;
+				record.TotalBytes = module.Offer.TotalBytes;
+				hostView.Modules.push_back(std::move(record));
+			}
+			const ModManifest::DiffSummary diff = ModManifest::Diff(LocalManifest, hostView);
+			SyncState = ModSyncState::OfferPending;
+			SyncRestartRequired = false;
+			SyncWaitingForResult = false;
+			SyncAwaitingChunk = false;
+			SyncResultDeadlineUs = 0;
+			SyncLastChunkValid = false;
+			SyncStatusText = "Mods differ: host offers " + std::to_string(SyncModules.size()) + " module(s), " + std::to_string(SyncFilesTotal) + " file(s), " + std::to_string(SyncBytesTotal) + " bytes";
+			RecordModMismatchLine("host " + ShortHexText(DigestHex(offer.HostManifestDigest), 12) + " diff: " + diff.Format(0));
+			TouchClientSync(nowUs);
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_offer_received", {{"session", std::to_string(SyncSessionId)}, {"modules", std::to_string(SyncModules.size())}, {"files", std::to_string(SyncFilesTotal)}, {"bytes", std::to_string(SyncBytesTotal)}});
+		}
+
+		void HandleClientSyncModuleFiles(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncModuleFilesMessage list;
+			if (!NetProtocol::DecodeModSyncModuleFilesPayload(AsBytes(payload), list)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed SyncModuleFiles", nowUs);
+				return;
+			}
+			if (list.SessionId != SyncSessionId) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncModuleFiles session mismatch", nowUs);
+				return;
+			}
+			const bool isPreview = (list.Flags & 0x01U) != 0;
+			if (isPreview && SyncState != ModSyncState::OfferPending) {
+				if (SyncState == ModSyncState::Transferring || SyncState == ModSyncState::Installing || SyncState == ModSyncState::CompletedRestartRequired) {
+					TouchClientSync(nowUs);
+				} else if (SyncState != ModSyncState::Declined && SyncState != ModSyncState::Failed) {
+					RTE::NetLog::Instance().LogFields(0, "mod_sync_stray", {{"type", "Preview"}});
+				}
+				return; // Late/stray pre-consent preview: ignore safely (never fails an active/installed sync).
+			}
+			if (SyncState != ModSyncState::Transferring && SyncState != ModSyncState::OfferPending) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "unexpected SyncModuleFiles", nowUs);
+				return;
+			}
+			ClientSyncModule* module = nullptr;
+			for (ClientSyncModule& candidate: SyncModules) {
+				if (candidate.Offer.Name == list.ModuleName) {
+					module = &candidate;
+					break;
+				}
+			}
+			if (module == nullptr) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::NotOffered, "SyncModuleFiles for non-offered module", nowUs);
+				return;
+			}
+			if (SyncState == ModSyncState::OfferPending) {
+				// Bounded pre-consent file-list preview (consent UI shows paths/sizes before Accept).
+				if (!isPreview || list.StartIndex != 0 || list.TotalCount != module->Offer.FileCount || list.Files.size() > NetProtocol::c_MaxSyncModulePreviewEntries || list.Files.size() > list.TotalCount) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "invalid preview file list", nowUs);
+					return;
+				}
+				if (!module->PreviewReceived || list.Files.size() > module->PreviewFiles.size()) {
+					module->PreviewFiles = list.Files;
+					module->PreviewReceived = true;
+				}
+				module->PreviewComplete = true;
+				TouchClientSync(nowUs);
+				return;
+			}
+			if (!module->Accepted || (module->OverwriteNeeded && !module->OverwriteConsent)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::NotOffered, "SyncModuleFiles for non-accepted module", nowUs);
+				return;
+			}
+			if (list.TotalCount != module->Offer.FileCount || list.StartIndex != module->Files.size() || module->FilesReceived) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "SyncModuleFiles out of order or size mismatch", nowUs);
+				return;
+			}
+			size_t totalFiles = 0;
+			uint64_t totalBytes = 0;
+			for (const ClientSyncModule& candidate: SyncModules) {
+				totalFiles += candidate.Files.size();
+				totalBytes += candidate.Offer.TotalBytes;
+			}
+			(void)totalBytes;
+			if (static_cast<uint64_t>(totalFiles) + list.Files.size() > NetProtocol::c_MaxSyncTotalFiles) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::LimitsExceeded, "sync file count exceeds limit", nowUs);
+				return;
+			}
+			for (const NetProtocol::ModSyncFileEntry& entry: list.Files) {
+				std::string loweredNew = entry.Path;
+				std::transform(loweredNew.begin(), loweredNew.end(), loweredNew.begin(), [](unsigned char character) { return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); });
+				for (const NetProtocol::ModSyncFileEntry& existing: module->Files) {
+					std::string loweredExisting = existing.Path;
+					std::transform(loweredExisting.begin(), loweredExisting.end(), loweredExisting.begin(), [](unsigned char character) { return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); });
+					if (loweredExisting == loweredNew) {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, "duplicate file path (case-insensitive)", nowUs);
+						return;
+					}
+					if (loweredNew.size() > loweredExisting.size() && loweredNew.compare(0, loweredExisting.size(), loweredExisting) == 0 && loweredNew[loweredExisting.size()] == '/') {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, "file/directory path conflict", nowUs);
+						return;
+					}
+					if (loweredExisting.size() > loweredNew.size() && loweredExisting.compare(0, loweredNew.size(), loweredNew) == 0 && loweredExisting[loweredNew.size()] == '/') {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, "directory/file path conflict", nowUs);
+						return;
+					}
+				}
+				module->Files.push_back(entry);
+			}
+			if (module->Files.size() == list.TotalCount) {
+				module->FilesReceived = true;
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_files_received", {{"module", module->Offer.Name}, {"files", std::to_string(module->Files.size())}});
+			}
+			TouchClientSync(nowUs);
+		}
+
+		bool SendClientChunkRequest(const ClientSyncModule& module, const NetProtocol::ModSyncFileEntry& file, uint64_t offset, uint32_t length) {
+			NetProtocol::ModSyncChunkRequestMessage request;
+			request.SessionId = SyncSessionId;
+			request.ModuleName = module.Offer.Name;
+			request.Path = file.Path;
+			request.Offset = offset;
+			request.Length = length;
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModSyncChunkRequestPayload(request, payload)) {
+				return false;
+			}
+			return SendClientControlMessage(NetProtocol::MessageType::ModSyncChunkRequest, payload);
+		}
+
+		bool SendClientFileComplete(const ClientSyncModule& module, const NetProtocol::ModSyncFileEntry& file) {
+			NetProtocol::ModSyncFileCompleteMessage complete;
+			complete.SessionId = SyncSessionId;
+			complete.ModuleName = module.Offer.Name;
+			complete.Path = file.Path;
+			complete.FileHash = file.Hash;
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModSyncFileCompletePayload(complete, payload)) {
+				return false;
+			}
+			return SendClientControlMessage(NetProtocol::MessageType::ModSyncFileComplete, payload);
+		}
+
+		void HandleClientSyncChunk(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncChunkMessage chunk;
+			if (!NetProtocol::DecodeModSyncChunkPayload(AsBytes(payload), chunk)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed Chunk", nowUs);
+				return;
+			}
+			// Duplicate retry tolerance (checked before the Transferring state gate): an identical already-applied
+			// chunk (same session/module/path/offset/length/hash) is ignored in Transferring, Installing, and
+			// CompletedRestartRequired (a retried final-chunk duplicate can arrive after CompleteClientSync), but
+			// a tampered/mismatched duplicate hash/offset still fails closed.
+			if (SyncLastChunkValid) {
+				const ModSync::ChunkIdentity lastChunk{SyncLastChunkSession, SyncLastChunkModule, SyncLastChunkPath, SyncLastChunkOffset, SyncLastChunkLength, SyncLastChunkHash};
+				const ModSync::ChunkIdentity incomingChunk{chunk.SessionId, chunk.ModuleName, chunk.Path, chunk.Offset, static_cast<uint32_t>(chunk.Bytes.size()), chunk.ChunkHash};
+				if (ModSync::MatchesChunkIdentity(lastChunk, incomingChunk)) {
+					if (!ModSync::VerifyChunkHash(std::span<const uint8_t>(chunk.Bytes.data(), chunk.Bytes.size()), chunk.ChunkHash)) {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::ChunkHashMismatch, "duplicate chunk hash mismatch", nowUs);
+						return;
+					}
+					if (SyncState == ModSyncState::Transferring || SyncState == ModSyncState::Installing || SyncState == ModSyncState::CompletedRestartRequired) {
+						TouchClientSync(nowUs);
+						return;
+					}
+				}
+			}
+			if (SyncState != ModSyncState::Transferring || chunk.SessionId != SyncSessionId) {
+				FailClientModSync(SyncState == ModSyncState::Transferring ? NetProtocol::ModSyncErrorCode::SessionMismatch : NetProtocol::ModSyncErrorCode::BadRequest, "unexpected Chunk", nowUs);
+				return;
+			}
+			if (!SyncAwaitingChunk || SyncCurrentModuleIndex >= SyncModules.size()) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "unsolicited Chunk", nowUs);
+				return;
+			}
+			ClientSyncModule& module = SyncModules[SyncCurrentModuleIndex];
+			if (SyncCurrentFileIndex >= module.Files.size()) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "Chunk without pending file", nowUs);
+				return;
+			}
+			const NetProtocol::ModSyncFileEntry& file = module.Files[SyncCurrentFileIndex];
+			if (chunk.ModuleName != module.Offer.Name || chunk.Path != file.Path || chunk.Offset != SyncAwaitingChunkOffset || chunk.Bytes.size() != SyncAwaitingChunkLength) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::SizeMismatch, "Chunk does not match pending request", nowUs);
+				return;
+			}
+			std::string applyError;
+			if (!SyncStaging.ApplyChunk(module.Offer.Name, file.Path, chunk.Offset, chunk.Bytes.data(), chunk.Bytes.size(), chunk.ChunkHash, applyError)) {
+				const NetProtocol::ModSyncErrorCode code = applyError.find("hash") != std::string::npos ? NetProtocol::ModSyncErrorCode::ChunkHashMismatch : NetProtocol::ModSyncErrorCode::SizeMismatch;
+				FailClientModSync(code, applyError, nowUs);
+				return;
+			}
+			SyncLastChunkValid = true;
+			SyncLastChunkSession = SyncSessionId;
+			SyncLastChunkModule = chunk.ModuleName;
+			SyncLastChunkPath = chunk.Path;
+			SyncLastChunkOffset = chunk.Offset;
+			SyncLastChunkLength = static_cast<uint32_t>(chunk.Bytes.size());
+			SyncLastChunkHash = chunk.ChunkHash;
+			SyncAwaitingChunk = false;
+			SyncAwaitingChunkOffset = 0;
+			SyncAwaitingChunkLength = 0;
+			SyncCurrentFileOffset += static_cast<uint64_t>(chunk.Bytes.size());
+			SyncBytesCompleted += static_cast<uint64_t>(chunk.Bytes.size());
+			SyncBytesVerified = SyncBytesCompleted;
+			TouchClientSync(nowUs);
+			if (SyncCurrentFileOffset >= file.Size) {
+				std::string finishError;
+				if (!SyncStaging.FinishFile(module.Offer.Name, file.Path, finishError)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::FileHashMismatch, finishError, nowUs);
+					return;
+				}
+				SendClientFileComplete(module, file);
+				++SyncFilesCompleted;
+				SyncFilesVerified = SyncFilesCompleted;
+				++SyncCurrentFileIndex;
+				SyncCurrentFileOffset = 0;
+			}
+		}
+
+		void HandleClientSyncError(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncErrorMessage error;
+			if (!NetProtocol::DecodeModSyncErrorPayload(AsBytes(payload), error)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed ModSyncError", nowUs, false);
+				return;
+			}
+			if (SyncSessionId != 0 && error.SessionId != SyncSessionId) {
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_stray", {{"type", "ErrorSessionMismatch"}});
+				return; // Ignore stale/mismatched-session host errors while an active sync session is established.
+			}
+			const std::string detail = std::string(NetProtocol::ModSyncErrorCodeName(error.Code)) + (error.Detail.empty() ? std::string() : (": " + error.Detail));
+			const NetProtocol::ModSyncErrorCode code = error.Code == NetProtocol::ModSyncErrorCode::None ? NetProtocol::ModSyncErrorCode::InternalError : error.Code;
+			FailClientModSync(code, detail, nowUs, false);
+		}
+
+		void HandleClientSyncResult(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncResultMessage result;
+			if (!NetProtocol::DecodeModSyncResultPayload(AsBytes(payload), result)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::BadRequest, "malformed ModSyncResult", nowUs, false);
+				return;
+			}
+			if (result.SessionId != SyncSessionId) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::SessionMismatch, "SyncResult session mismatch", nowUs, false);
+				return;
+			}
+			if (SyncState != ModSyncState::Installing || !SyncWaitingForResult) {
+				return;
+			}
+			SyncWaitingForResult = false;
+			if (result.Result == static_cast<uint8_t>(NetProtocol::ModSyncResultCode::RestartRequired)) {
+				SyncState = ModSyncState::CompletedRestartRequired;
+				SyncRestartRequired = true;
+				SyncStatusText = result.Detail.empty() ? "Mods installed; restart and rejoin" : result.Detail;
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_result_restart", {{"session", std::to_string(SyncSessionId)}});
+			} else {
+				SyncState = ModSyncState::Failed;
+				SyncErrorDetail = result.Detail.empty() ? "host reported sync failure" : result.Detail;
+				SyncStatusText = "Mod sync failed: " + SyncErrorDetail;
+				RTE::NetLog::Instance().LogFields(0, "mod_sync_result_failed", {{"detail", SyncErrorDetail}});
+			}
+			SyncLastActivityUs = nowUs;
+		}
+
+		void HandleClientSyncProgress(const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			NetProtocol::ModSyncProgressMessage progress;
+			if (!NetProtocol::DecodeModSyncProgressPayload(AsBytes(payload), progress)) {
+				return;
+			}
+			if (progress.SessionId == SyncSessionId) {
+				SyncFilesVerified = progress.FilesVerified;
+				SyncBytesVerified = progress.BytesVerified;
+				TouchClientSync(nowUs);
+			}
+		}
+
+		void CompleteClientSync(uint64_t nowUs) {
+			if (SyncStagingBegun) {
+				SyncStaging.Cleanup();
+				SyncStagingBegun = false;
+			}
+			std::string installedList;
+			for (const std::string& moduleName: SyncInstalledModules) {
+				if (!installedList.empty()) {
+					installedList += ", ";
+				}
+				installedList += moduleName;
+			}
+			// Remember prior disabled settings so a manifest failure never leaves mods enabled/persisted.
+			const auto previousDisabledMap = g_SettingsMan.GetDisabledModsMap();
+			for (const std::string& moduleName: SyncInstalledModules) {
+				g_SettingsMan.EnableMod(moduleName); // In-memory only until manifest refresh validates.
+			}
+			// Refresh the manifest (metadata cache reuses unchanged official modules and hashes the new mod).
+			LocalManifestReady = false;
+			LocalManifestFailed = false;
+			EnsureLocalManifest(false);
+			auto restoreSettings = [&]() {
+				g_SettingsMan.GetDisabledModsMap() = previousDisabledMap;
+			};
+			if (!LocalManifestReady || LocalManifestFailed || !LocalManifestError.empty()) {
+				restoreSettings();
+				const std::string detail = "manifest refresh failed after installing mods (" + installedList + "): " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError) + "; installed files remain under Mods/ and were not enabled or persisted";
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, detail, nowUs);
+				return;
+			}
+			for (const ClientSyncModule& module: SyncModules) {
+				if (!module.Accepted || !module.Installed) {
+					continue;
+				}
+				const ModManifest::ModuleRecord* installedModule = ModManifest::FindModule(LocalManifest, module.Offer.Name, ModManifest::ModuleKind::User);
+				if (installedModule == nullptr || !Sha256::Equal(installedModule->Digest, module.Offer.Digest)) {
+					restoreSettings();
+					const std::string detail = "manifest validation failed after installing mods (" + installedList + "): installed module missing or digest mismatch; installed files remain under Mods/ and were not enabled or persisted";
+					FailClientModSync(NetProtocol::ModSyncErrorCode::DigestMismatch, detail, nowUs);
+					return;
+				}
+			}
+			if (!Sha256::Equal(LocalManifest.Digest, SyncHostManifestDigest)) {
+				restoreSettings();
+				const std::string detail = "manifest still differs from host after installing mods (" + installedList + "); installed files remain under Mods/ and were not enabled or persisted";
+				FailClientModSync(NetProtocol::ModSyncErrorCode::DigestMismatch, detail, nowUs);
+				return;
+			}
+			// Manifest validated: persist enabled state only now.
+			g_SettingsMan.UpdateSettingsFile();
+			NetProtocol::ModSyncCompleteMessage complete;
+			complete.SessionId = SyncSessionId;
+			complete.Result = 0;
+			complete.NewManifestDigest = LocalManifest.Digest;
+			complete.Detail = "mods installed; restart and rejoin";
+			std::vector<uint8_t> payload;
+			if (!NetProtocol::EncodeModSyncCompletePayload(complete, payload) || !SendClientControlMessage(NetProtocol::MessageType::ModSyncComplete, payload)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, "failed to send SyncComplete after installing mods (" + installedList + "); mods remain installed/enabled; restart and rejoin", nowUs);
+				return;
+			}
+			SyncState = ModSyncState::Installing;
+			SyncWaitingForResult = true;
+			SyncResultDeadlineUs = nowUs + 15000000ULL;
+			SyncStatusText = "Mods installed; restart and rejoin";
+			SyncFilesVerified = SyncFilesCompleted;
+			SyncBytesVerified = SyncBytesCompleted;
+			SyncLastActivityUs = nowUs;
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_installed", {{"modules", std::to_string(SyncInstalledModules.size())}, {"files", std::to_string(SyncFilesCompleted)}, {"bytes", std::to_string(SyncBytesCompleted)}, {"digest", ShortHexText(LocalManifestHex, 16)}});
+		}
+
+		void FinalizeClientModule(size_t moduleIndex, uint64_t nowUs) {
+			if (moduleIndex >= SyncModules.size()) {
+				return;
+			}
+			ClientSyncModule& module = SyncModules[moduleIndex];
+			ModSync::InstallResult result = ModSync::InstallResult::Failed;
+			std::string installError;
+			if (!SyncStaging.FinalizeModule(module.Offer.Name, module.Offer.Digest, module.OverwriteConsent, result, installError)) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InstallFailed, installError, nowUs);
+				return;
+			}
+			if (result == ModSync::InstallResult::RequiresOverwriteConsent) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::ConsentRequired, "overwrite consent required", nowUs);
+				return;
+			}
+			if (result == ModSync::InstallResult::Failed) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::InstallFailed, "module install failed", nowUs);
+				return;
+			}
+			module.Installed = true;
+			SyncInstalledModules.push_back(module.Offer.Name);
+			RTE::NetLog::Instance().LogFields(0, "mod_sync_module_installed", {{"module", module.Offer.Name}, {"result", result == ModSync::InstallResult::OkSameContent ? "same" : "installed"}});
+			bool allDone = true;
+			for (const ClientSyncModule& candidate: SyncModules) {
+				if (candidate.Accepted && !candidate.Installed) {
+					allDone = false;
+					break;
+				}
+			}
+			if (allDone) {
+				CompleteClientSync(nowUs);
+				return;
+			}
+			for (size_t index = 0; index < SyncModules.size(); ++index) {
+				if (SyncModules[index].Accepted && !SyncModules[index].Installed) {
+					SyncCurrentModuleIndex = index;
+					SyncCurrentFileIndex = 0;
+					SyncCurrentFileOffset = 0;
+					SyncAwaitingChunk = false;
+					break;
+				}
+			}
+		}
+
+		void DriveClientModSync(uint64_t nowUs) {
+			if (SyncIsHost) {
+				return;
+			}
+			if (SyncState == ModSyncState::Installing && SyncWaitingForResult) {
+				if (SyncResultDeadlineUs != 0 && nowUs > SyncResultDeadlineUs) {
+					SyncWaitingForResult = false;
+					SyncState = ModSyncState::CompletedRestartRequired;
+					SyncRestartRequired = true;
+					if (SyncStatusText.empty()) {
+						SyncStatusText = "Mods installed; restart and rejoin";
+					}
+					RTE::NetLog::Instance().LogFields(0, "mod_sync_result_timeout", {{"detail", "mods installed; host result not received"}});
+				}
+				return;
+			}
+			if (SyncState == ModSyncState::OfferPending) {
+				if (ClientAwaitingConsentDecision() && SyncLastActivityUs != 0 && nowUs > SyncLastActivityUs && nowUs - SyncLastActivityUs > NetProtocol::c_ModSyncConsentTimeoutMs * 1000ULL) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::Timeout, "mod sync consent timeout", nowUs);
+				}
+				return;
+			}
+			if (SyncState != ModSyncState::Transferring) {
+				return;
+			}
+			if (SyncLastActivityUs != 0 && nowUs > SyncLastActivityUs && nowUs - SyncLastActivityUs > NetProtocol::c_ModSyncIdleTimeoutMs * 1000ULL) {
+				FailClientModSync(NetProtocol::ModSyncErrorCode::Timeout, "mod sync timeout", nowUs);
+				return;
+			}
+			size_t moduleIndex = SyncModules.size();
+			for (size_t index = 0; index < SyncModules.size(); ++index) {
+				if (SyncModules[index].Accepted && !SyncModules[index].Installed) {
+					if (!SyncModules[index].FilesReceived) {
+						return; // Waiting for the host file list for this module.
+					}
+					moduleIndex = index;
+					break;
+				}
+			}
+			if (moduleIndex >= SyncModules.size()) {
+				return;
+			}
+			if (moduleIndex != SyncCurrentModuleIndex || !SyncModules[moduleIndex].Prepared) {
+				SyncCurrentModuleIndex = moduleIndex;
+				ClientSyncModule& module = SyncModules[moduleIndex];
+				if (!SyncStagingBegun) {
+					UpdateSyncModsRoot();
+					std::string beginError;
+					if (!SyncStaging.Begin(SyncModsRoot, SyncSessionId, beginError)) {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::InstallFailed, beginError, nowUs);
+						return;
+					}
+					SyncStagingBegun = true;
+				}
+				std::string prepareError;
+				if (!SyncStaging.PrepareModule(module.Offer.Name, prepareError)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, prepareError, nowUs);
+					return;
+				}
+				for (const NetProtocol::ModSyncFileEntry& file: module.Files) {
+					if (!SyncStaging.PrepareFile(module.Offer.Name, file.Path, file.Size, file.Hash, prepareError)) {
+						FailClientModSync(NetProtocol::ModSyncErrorCode::BadPath, prepareError, nowUs);
+						return;
+					}
+				}
+				module.Prepared = true;
+				SyncCurrentFileIndex = 0;
+				SyncCurrentFileOffset = 0;
+				SyncAwaitingChunk = false;
+			}
+			ClientSyncModule& module = SyncModules[SyncCurrentModuleIndex];
+			if (SyncAwaitingChunk) {
+				if (SyncCurrentFileIndex < module.Files.size() && nowUs >= SyncAwaitingChunkSentUs && nowUs - SyncAwaitingChunkSentUs >= 500000ULL) {
+					const NetProtocol::ModSyncFileEntry& file = module.Files[SyncCurrentFileIndex];
+					if (SendClientChunkRequest(module, file, SyncAwaitingChunkOffset, SyncAwaitingChunkLength)) {
+						SyncAwaitingChunkSentUs = nowUs;
+					}
+				}
+				return;
+			}
+			while (SyncCurrentFileIndex < module.Files.size() && SyncStaging.IsFileComplete(module.Offer.Name, module.Files[SyncCurrentFileIndex].Path)) {
+				++SyncCurrentFileIndex;
+				SyncCurrentFileOffset = 0;
+			}
+			if (SyncCurrentFileIndex >= module.Files.size()) {
+				FinalizeClientModule(SyncCurrentModuleIndex, nowUs);
+				return;
+			}
+			const NetProtocol::ModSyncFileEntry& file = module.Files[SyncCurrentFileIndex];
+			if (SyncCurrentFileOffset >= file.Size) {
+				std::string finishError;
+				if (!SyncStaging.FinishFile(module.Offer.Name, file.Path, finishError)) {
+					FailClientModSync(NetProtocol::ModSyncErrorCode::FileHashMismatch, finishError, nowUs);
+					return;
+				}
+				SendClientFileComplete(module, file);
+				++SyncFilesCompleted;
+				SyncFilesVerified = SyncFilesCompleted;
+				++SyncCurrentFileIndex;
+				SyncCurrentFileOffset = 0;
+				return;
+			}
+			const uint32_t length = static_cast<uint32_t>(std::min<uint64_t>(NetProtocol::c_MaxSyncChunkBytes, file.Size - SyncCurrentFileOffset));
+			if (length == 0) {
+				return;
+			}
+			if (!SendClientChunkRequest(module, file, SyncCurrentFileOffset, length)) {
+				return;
+			}
+			SyncAwaitingChunk = true;
+			SyncAwaitingChunkOffset = SyncCurrentFileOffset;
+			SyncAwaitingChunkLength = length;
+			SyncAwaitingChunkSentUs = nowUs;
 		}
 
 		void UpdateMulticastLock() {
@@ -960,7 +2838,11 @@ namespace RTE {
 			response.ActivityType = Config.LobbyMode ? LobbyStateMessage.ActivityType : Config.ActivityType;
 			response.ActivityName = Config.LobbyMode ? LobbyStateMessage.ActivityName : Config.ActivityName;
 			response.ScenarioName = Config.LobbyMode ? LobbyStateMessage.ScenarioName : Config.ScenarioName;
-			response.ModManifestDigest = {};
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				return; // Fail closed: never advertise a zero/placeholder manifest digest.
+			}
+			response.ModManifestDigest = LocalManifest.Digest;
 			std::vector<uint8_t> payload;
 			if (!NetProtocol::EncodeDiscoveryResponsePayload(response, payload)) {
 				return;
@@ -1266,6 +3148,9 @@ namespace RTE {
 			LastChecksumTick = 0;
 			HasHighestReceivedBundleTick = false;
 			HighestReceivedBundleTick = 0;
+			ResetClientSync();
+			ClearModMismatchLines();
+			SyncIsHost = false;
 		}
 
 		// ---- Phase 7 input log, replay, order barrier and AI takeover helpers ---------------------------
@@ -2191,6 +4076,11 @@ namespace RTE {
 		}
 
 		void StartHost() {
+			EnsureLocalManifest(false, true);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				SetFatal("local mod manifest failed: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError));
+				return;
+			}
 			if (!ListenSocket.Listen(Config.Port, true)) {
 				SetFatal("failed to bind TCP listen socket on port " + std::to_string(Config.Port));
 				return;
@@ -2221,6 +4111,11 @@ namespace RTE {
 		}
 
 		void StartClient() {
+			EnsureLocalManifest(false, true);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				SetFatal("local mod manifest failed: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError));
+				return;
+			}
 			if (!NetAddress::ParseHostPort(Config.JoinHostPort, Config.Port, HostTcpAddress)) {
 				SetFatal("invalid -net-join address '" + Config.JoinHostPort + "'");
 				return;
@@ -2322,7 +4217,12 @@ namespace RTE {
 				StartConfig.ActivityName = Config.ActivityName;
 				StartConfig.ScenarioName = Config.ScenarioName;
 			}
-			StartConfig.ModManifestDigest = {};
+			EnsureLocalManifest(false);
+			if (!LocalManifestReady || LocalManifestFailed) {
+				FailLobbyStart("host manifest unavailable: " + (LocalManifestError.empty() ? std::string("manifest computation failed") : LocalManifestError));
+				return false;
+			}
+			StartConfig.ModManifestDigest = LocalManifest.Digest;
 			SimConfig config = SimConfig::IsAnyFrozen() ? SimConfig::GetActive() : SimConfig::CaptureFromCurrentSettings();
 			config.Normalize();
 			if (config.NumberOfLuaStatesOverride < 0) {
@@ -2962,6 +4862,25 @@ namespace RTE {
 			if (peer.RemoveRequested) {
 				return;
 			}
+			if (NetProtocol::IsModSyncControlMessageType(type)) {
+				if (!peer.ModSyncPending) {
+					// Stray mod-sync frame outside a pending sync: ignore and account, never remove an
+					// established/lobby peer for a stray control frame (N3).
+					++RateLimitedMessages;
+					if (!peer.LoggedRateLimit) {
+						peer.LoggedRateLimit = true;
+						RTE::NetLog::Instance().LogFields(NextSimTick, "mod_sync_stray", {{"slot", std::to_string(peer.Slot)}, {"type", std::to_string(type)}});
+					}
+					return;
+				}
+				const auto messageType = static_cast<NetProtocol::MessageType>(type);
+				const bool isControlFrame = messageType == NetProtocol::MessageType::ModManifestRequest || messageType == NetProtocol::MessageType::ModManifestResponse || messageType == NetProtocol::MessageType::ModSyncAccept || messageType == NetProtocol::MessageType::ModSyncDecline || messageType == NetProtocol::MessageType::ModSyncError || messageType == NetProtocol::MessageType::ModSyncComplete || messageType == NetProtocol::MessageType::ModSyncOverwriteConsent;
+				if (isControlFrame && !peer.ModSyncControlLimiter.Consume(NowUs(), 1)) {
+					++RateLimitedMessages;
+					RTE::NetLog::Instance().LogFields(0, "rate_limit", {{"slot", std::to_string(peer.Slot)}, {"kind", "mod_sync_control"}});
+					return;
+				}
+			}
 			const std::span<const uint8_t> bytes = AsBytes(payload);
 			switch (static_cast<NetProtocol::MessageType>(type)) {
 				case NetProtocol::MessageType::StartReady: {
@@ -3117,6 +5036,42 @@ namespace RTE {
 					HandleHostIncomingChat(peer, payload);
 					return;
 				}
+				case NetProtocol::MessageType::ModManifestRequest: {
+					HostHandleManifestRequest(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModManifestResponse: {
+					HostHandleClientManifestResponse(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncAccept: {
+					HostHandleClientAccept(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncDecline: {
+					HostHandleDecline(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncChunkRequest: {
+					HostHandleChunkRequest(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncFileComplete: {
+					HostHandleFileComplete(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncComplete: {
+					HostHandleSyncComplete(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncError: {
+					HostHandleSyncError(peer, payload, NowUs());
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncOverwriteConsent: {
+					HostHandleOverwriteConsent(peer, payload, NowUs());
+					return;
+				}
 				case NetProtocol::MessageType::LobbyRoster:
 				case NetProtocol::MessageType::LobbyError:
 				case NetProtocol::MessageType::ChatMessage:
@@ -3126,6 +5081,11 @@ namespace RTE {
 				case NetProtocol::MessageType::TickWait:
 				case NetProtocol::MessageType::SlotControlOrder:
 				case NetProtocol::MessageType::MatchControlOrder:
+				case NetProtocol::MessageType::ModSyncOffer:
+				case NetProtocol::MessageType::ModSyncModuleFiles:
+				case NetProtocol::MessageType::ModSyncChunk:
+				case NetProtocol::MessageType::ModSyncResult:
+				case NetProtocol::MessageType::ModSyncProgress:
 				default:
 					RequestHostPeerRemoval(peer, NetProtocol::LobbyErrorReason::InvalidRequest, "unexpected control message from client");
 					return;
@@ -3223,7 +5183,20 @@ namespace RTE {
 			}
 		}
 
-		void HandleClientControlMessage(uint16_t type, const std::vector<uint8_t>& payload) {
+		void HandleClientControlMessage(uint16_t type, const std::vector<uint8_t>& payload, uint64_t nowUs) {
+			if (NetProtocol::IsModSyncControlMessageType(type)) {
+				if (ClientConnection && ClientConnection->IsEstablished() && SyncState == ModSyncState::Idle) {
+					RTE::NetLog::Instance().LogFields(0, "mod_sync_stray", {{"side", "client"}, {"type", std::to_string(type)}});
+					return; // Stray post-handshake frame: ignore safely (N3).
+				}
+				const auto messageType = static_cast<NetProtocol::MessageType>(type);
+				const bool isControlFrame = messageType == NetProtocol::MessageType::ModManifestRequest || messageType == NetProtocol::MessageType::ModManifestResponse || messageType == NetProtocol::MessageType::ModSyncOffer || messageType == NetProtocol::MessageType::ModSyncError || messageType == NetProtocol::MessageType::ModSyncResult;
+				if (isControlFrame && !SyncControlLimiter.Consume(nowUs, 1)) {
+					++RateLimitedMessages;
+					RTE::NetLog::Instance().LogFields(0, "rate_limit", {{"side", "client"}, {"kind", "mod_sync_control"}});
+					return;
+				}
+			}
 			const std::span<const uint8_t> bytes = AsBytes(payload);
 			switch (static_cast<NetProtocol::MessageType>(type)) {
 				case NetProtocol::MessageType::StartConfig: {
@@ -3511,6 +5484,44 @@ namespace RTE {
 					AppendChat(message.Scope, message.SenderSlot, message.SenderName, message.Text);
 					return;
 				}
+				case NetProtocol::MessageType::ModManifestRequest: {
+					HandleClientManifestRequest(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModManifestResponse: {
+					HandleClientManifestResponse(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncOffer: {
+					HandleClientSyncOffer(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncModuleFiles: {
+					HandleClientSyncModuleFiles(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncChunk: {
+					HandleClientSyncChunk(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncError: {
+					HandleClientSyncError(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncResult: {
+					HandleClientSyncResult(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncProgress: {
+					HandleClientSyncProgress(payload, nowUs);
+					return;
+				}
+				case NetProtocol::MessageType::ModSyncAccept:
+				case NetProtocol::MessageType::ModSyncDecline:
+				case NetProtocol::MessageType::ModSyncChunkRequest:
+				case NetProtocol::MessageType::ModSyncFileComplete:
+				case NetProtocol::MessageType::ModSyncComplete:
+				case NetProtocol::MessageType::ModSyncOverwriteConsent:
 				case NetProtocol::MessageType::LobbyClientUpdate:
 				case NetProtocol::MessageType::ChatSend:
 				case NetProtocol::MessageType::StartReady:
@@ -3560,9 +5571,15 @@ namespace RTE {
 					policy.GameVersion = c_VersionString;
 					policy.ActivityName = Config.ActivityName;
 					policy.ScenarioName = Config.ScenarioName;
-					policy.ModManifestDigest = {};
+					EnsureLocalManifest(false);
+					policy.ModManifestDigest = (LocalManifestReady && !LocalManifestFailed) ? LocalManifest.Digest : NetProtocol::ModManifestDigest{};
+					policy.AllowModSync = HostModSyncEnabled;
 					policy.CurrentPlayerCount = static_cast<uint8_t>(1 + Clients.size());
 					policy.MaxPlayers = DesiredHumans;
+					if ((!LocalManifestReady || LocalManifestFailed || !LocalManifestError.empty()) && !policy.ForcedReject.has_value()) {
+						// Fail closed: never admit against a broken local manifest computation.
+						policy.ForcedReject = NetProtocol::HandshakeRejectReason::ProtocolError;
+					}
 					if (Config.LobbyMode) {
 						uint8_t lobbyClientCount = 0;
 						for (const HostPeer& existing: Clients) {
@@ -3653,9 +5670,22 @@ namespace RTE {
 				HostPeer& peer = Clients[index];
 				if (peer.Conn) {
 					peer.Conn->UpdateAt(nowUs);
+					if (!peer.Established) {
+						if (peer.Conn->HasReject() && peer.Conn->GetRejectReason() == NetProtocol::HandshakeRejectReason::ModMismatch && !peer.ModSyncMismatchRecorded) {
+							peer.ModSyncMismatchRecorded = true;
+							RecordModMismatchLine("slot " + FormatSlot(peer.Slot) + " manifest mismatch (client " + ShortHexText(DigestHex(peer.Conn->GetRemoteManifestDigest()), 12) + " host " + ShortHexText(LocalManifestHex, 12) + ")");
+							RTE::NetLog::Instance().LogFields(0, "mod_mismatch", {{"slot", std::to_string(peer.Slot)}, {"detail", "handshake rejected"}});
+						}
+						if (peer.Conn->IsModSyncPending() && !peer.ModSyncPending && !peer.ModSyncMismatchRecorded) {
+							HostInitPendingModSync(peer, nowUs);
+						}
+					}
 					if (peer.Conn->IsEstablished()) {
 						const bool justEstablished = !peer.Established;
 						if (justEstablished) {
+							if (peer.ModSyncPending) {
+								ResetHostPeerSyncAll(peer);
+							}
 							NetMessage("host handshake established slot " + FormatSlot(peer.Slot));
 							RTE::NetLog::Instance().LogFields(0, "handshake", {{"side", "host"}, {"slot", std::to_string(peer.Slot)}, {"peer", FormatAddress(peer.TcpPeer)}});
 							LogState("host", "Established");
@@ -3689,8 +5719,30 @@ namespace RTE {
 							break;
 						}
 					}
+					if (peer.ModSyncPending && !peer.RemoveRequested && !peer.Established) {
+						if (peer.ModSyncAccepted && !peer.ModSyncCompleteReceived) {
+							HostTryStartModuleFiles(peer, nowUs); // Pumps one paced bounded file-list message per poll until all are sent.
+						}
+						if (!peer.RemoveRequested && peer.ModSyncOfferSent && peer.ModSyncPreviewNextModule < peer.ModSyncOfferModules.size()) {
+							HostSendNextModulePreview(peer, nowUs); // Pre-consent bounded preview list (one module per poll, independent of Accept).
+						}
+						const bool awaitingConsentDecision = HostAwaitingConsentDecision(peer);
+						const uint64_t modSyncTimeoutMs = awaitingConsentDecision ? NetProtocol::c_ModSyncConsentTimeoutMs : NetProtocol::c_ModSyncIdleTimeoutMs;
+						if (!peer.RemoveRequested && peer.ModSyncLastActivityUs != 0 && nowUs > peer.ModSyncLastActivityUs && nowUs - peer.ModSyncLastActivityUs > modSyncTimeoutMs * 1000ULL) {
+							AbortHostPeerModSync(peer, NetProtocol::ModSyncErrorCode::Timeout, awaitingConsentDecision ? "mod sync consent timeout" : "mod sync idle timeout", nowUs);
+						}
+					}
 				}
 				if (peer.RemoveRequested) {
+					if (peer.Conn && peer.Conn->GetState() == NetConnection::State::Closing) {
+						// B10: keep the connection in Closing until pending ModSyncResult/Disconnect bytes flush
+						// (bounded by NetConnection's closing timeout); never drop queued result frames immediately.
+						peer.Conn->UpdateAt(nowUs);
+						if (peer.Conn->GetState() == NetConnection::State::Closing) {
+							++index;
+							continue;
+						}
+					}
 					const bool wasEstablished = peer.Established;
 					const uint8_t removedSlot = peer.Slot;
 					const bool rejectedAdmission = peer.LobbyRejectedAdmission;
@@ -3959,6 +6011,7 @@ namespace RTE {
 					return;
 				}
 				NextConnectAttemptUs = nowUs + 200000ULL;
+				ResetClientSync();
 				auto connection = std::make_unique<NetConnection>();
 				connection->SetHeartbeatIntervalMs(100);
 				connection->SetHeartbeatTimeoutMs(15000);
@@ -3972,7 +6025,14 @@ namespace RTE {
 				request.ActivityName = Config.ActivityName;
 				request.ScenarioName = Config.ScenarioName;
 				request.PlayerName = Config.PlayerName.empty() ? "Client" : Config.PlayerName;
-				request.ModManifestDigest = {};
+				EnsureLocalManifest(false);
+				if (!LocalManifestReady || LocalManifestFailed) {
+					LocalManifestError = LocalManifestError.empty() ? "manifest computation failed" : LocalManifestError;
+					LobbyFailure = LobbyFailureReason::ProtocolError;
+					SetFatal("local mod manifest failed: " + LocalManifestError);
+					return;
+				}
+				request.ModManifestDigest = LocalManifest.Digest;
 				request.ClientNonce = ClientNonce++;
 				if (!connection->SendHandshakeRequest(request)) {
 					return;
@@ -4005,8 +6065,12 @@ namespace RTE {
 			std::vector<uint8_t> payload;
 			while (ClientConnection && ClientConnection->PopMessage(messageType, payload)) {
 				if (!FatalError) {
-					HandleClientControlMessage(messageType, payload);
+					HandleClientControlMessage(messageType, payload, nowUs);
 				}
+			}
+
+			if (IsClientModSyncTerminal()) {
+				return; // Terminal mod-sync outcome already recorded; connection close is expected.
 			}
 
 			// Apply due tick-barrier orders before classifying a closed connection; a received End order is a
@@ -4016,6 +6080,21 @@ namespace RTE {
 			if (IsClosedConnectionState(state)) {
 				if (FatalError) {
 					// A fatal/desync path initiated the close; keep its error/overlay classification.
+					return;
+				}
+				if (IsClientModSyncActive()) {
+					if (SyncState == ModSyncState::Installing && !SyncInstalledModules.empty()) {
+						// B10: mods already installed/verified; a close while awaiting the result frame resolves
+						// as RestartRequired (matching the 15 s result-timeout path) rather than generic Failed.
+						SyncWaitingForResult = false;
+						SyncState = ModSyncState::CompletedRestartRequired;
+						SyncRestartRequired = true;
+						SyncStatusText = "Mods installed; restart and rejoin (host result not received)";
+						SyncLastActivityUs = nowUs;
+						RTE::NetLog::Instance().LogFields(0, "mod_sync_result_lost", {{"detail", "connection closed while waiting for result"}});
+						return;
+					}
+					FailClientModSync(NetProtocol::ModSyncErrorCode::InternalError, "connection closed during mod sync", nowUs, false);
 					return;
 				}
 				if (ClientHasQueuedEndOrder()) {
@@ -4035,6 +6114,9 @@ namespace RTE {
 				if (ClientConnection->HasReject()) {
 					const NetProtocol::HandshakeRejectReason rejectReason = ClientConnection->GetRejectReason();
 					LobbyFailure = MapRejectReason(rejectReason);
+					if (rejectReason == NetProtocol::HandshakeRejectReason::ModMismatch) {
+						RecordModMismatchLine("local " + ShortHexText(LocalManifestHex, 12) + "; " + ClientConnection->GetRejectDetail());
+					}
 					SetFatal(std::string("host rejected connection: ") + NetProtocol::HandshakeRejectReasonName(rejectReason) + " " + ClientConnection->GetRejectDetail());
 				} else if (ReceivedLobbyError && LobbyFailure != LobbyFailureReason::None) {
 					// A typed LobbyError from the host was followed by connection close: preserve the original
@@ -4064,15 +6146,20 @@ namespace RTE {
 				return;
 			}
 
+			DriveClientModSync(nowUs);
+			if (IsClientModSyncTerminal()) {
+				return;
+			}
+
 			if (!HasStartConfig) {
 				if (Config.LobbyMode) {
-					if (LobbyStateMessage.Roster.empty() && nowUs > ConnectDeadlineUs) {
+					if (LobbyStateMessage.Roster.empty() && nowUs > ConnectDeadlineUs && !IsClientModSyncActive()) {
 						LobbyFailure = LobbyFailureReason::Timeout;
 						SetFatal("lobby roster timeout");
 					}
 					return;
 				}
-				if (nowUs > ConnectDeadlineUs) {
+				if (nowUs > ConnectDeadlineUs && !IsClientModSyncActive()) {
 					LobbyFailure = LobbyFailureReason::Timeout;
 					SetFatal("start timeout waiting for StartConfig");
 				}
@@ -4246,6 +6333,7 @@ MultiplayerMan::~MultiplayerMan() {
 void MultiplayerMan::Configure(const NetLaunchConfig& config) {
 	m_Impl->Config = config;
 	m_Impl->Configured = config.Enabled;
+	m_Impl->HostModSyncEnabled = config.AllowModSync;
 	if (!config.Enabled) {
 		m_Impl->SessionMode = Mode::Offline;
 		return;
@@ -4274,6 +6362,7 @@ void MultiplayerMan::Start() {
 		m_Impl->SetFatal("encryption required (-require-encryption) is not supported until Phase 9");
 		return;
 	}
+	ModSync::SweepStaleStaging(System::GetWorkingDirectory() + System::GetModDirectory());
 	m_Impl->ResetForStart();
 	m_Impl->DesiredHumans = m_Impl->Config.Humans;
 	m_Impl->TotalSlots = m_Impl->Config.Slots;
@@ -4527,6 +6616,13 @@ MultiplayerMan::Status MultiplayerMan::GetStatus() const {
 	status.BytesSent = impl.BytesSent;
 	status.BytesReceived = impl.BytesReceived;
 	status.ReplayFinalHash = impl.ReplayFinalHashChecked;
+	status.ModSyncActive = impl.SyncState == ModSyncState::OfferPending || impl.SyncState == ModSyncState::Transferring || impl.SyncState == ModSyncState::Installing;
+	status.ModSyncStateValue = static_cast<uint8_t>(impl.SyncState);
+	status.ModSyncRestartRequired = impl.SyncRestartRequired;
+	status.ModSyncFilesCompleted = impl.SyncFilesCompleted;
+	status.ModSyncFilesTotal = impl.SyncFilesTotal;
+	status.ModSyncBytesCompleted = impl.SyncBytesCompleted;
+	status.ModSyncBytesTotal = impl.SyncBytesTotal;
 	if (impl.SessionMode == Mode::Host) {
 		for (const Impl::HostPeer& peer: impl.Clients) {
 			if (peer.Conn && peer.Conn->HasRttSample()) {
@@ -4641,6 +6737,7 @@ bool MultiplayerMan::StartHostingLobby(const LobbyHostConfig& config) {
 	launch.AutoStart = config.AutoStart;
 	launch.RequireEncryption = config.RequireEncryption;
 	launch.InputLogPath = config.InputLogPath;
+	launch.AllowModSync = config.AllowModSync;
 	Configure(launch);
 	impl.ResetLobbyState();
 	impl.LobbyPassword = config.Password;
@@ -4849,6 +6946,9 @@ LobbySnapshot MultiplayerMan::GetLobbySnapshot() const {
 	snapshot.ScenarioName = impl.LobbyStateMessage.ScenarioName;
 	snapshot.Failure = impl.LobbyFailure;
 	snapshot.ErrorDetail = !impl.LobbyErrorDetail.empty() ? impl.LobbyErrorDetail : impl.ErrorDetail;
+	snapshot.LocalManifestDigest = impl.LocalManifestHex;
+	snapshot.ModMismatchCount = impl.ModMismatchCount;
+	snapshot.ModMismatchDetail = impl.ModMismatchDetail;
 	for (uint8_t slot = 0; slot < Players::MaxPlayerCount; ++slot) {
 		LobbySlotInfo& out = snapshot.Slots[slot];
 		out.Slot = slot;
@@ -5379,4 +7479,203 @@ void MultiplayerMan::Destroy() {
 	}
 	m_Impl->CloseAll();
 	m_Impl->Started = false;
+}
+
+// ---- Phase 8 Mod Manifest & Verified Sync API ----
+
+const char* MultiplayerMan::ModSyncStateName(ModSyncState state) {
+	switch (state) {
+		case ModSyncState::Idle:
+			return "Idle";
+		case ModSyncState::WaitingForOffer:
+			return "WaitingForOffer";
+		case ModSyncState::OfferPending:
+			return "OfferPending";
+		case ModSyncState::Transferring:
+			return "Transferring";
+		case ModSyncState::Installing:
+			return "Installing";
+		case ModSyncState::CompletedRestartRequired:
+			return "CompletedRestartRequired";
+		case ModSyncState::Declined:
+			return "Declined";
+		case ModSyncState::Failed:
+			return "Failed";
+		default:
+			return "Unknown";
+	}
+}
+
+void MultiplayerMan::RefreshModManifest(bool forceRecompute) {
+	if (!m_Impl) {
+		return;
+	}
+	m_Impl->EnsureLocalManifest(forceRecompute, true);
+}
+
+std::string MultiplayerMan::GetLocalManifestDigestHex() const {
+	if (!m_Impl) {
+		return std::string();
+	}
+	return m_Impl->LocalManifestHex;
+}
+
+bool MultiplayerMan::IsModSyncEnabled() const {
+	return m_Impl && m_Impl->HostModSyncEnabled;
+}
+
+void MultiplayerMan::SetModSyncEnabled(bool enabled) {
+	if (!m_Impl) {
+		return;
+	}
+	m_Impl->HostModSyncEnabled = enabled;
+	m_Impl->Config.AllowModSync = enabled;
+}
+
+ModSyncSnapshot MultiplayerMan::GetModSyncSnapshot() const {
+	ModSyncSnapshot snapshot;
+	if (!m_Impl) {
+		return snapshot;
+	}
+	const Impl& impl = *m_Impl;
+	if (impl.SessionMode == Mode::Host) {
+		const Impl::HostPeer* syncPeer = nullptr;
+		for (const Impl::HostPeer& peer: impl.Clients) {
+			if (peer.ModSyncPending) {
+				syncPeer = &peer;
+				break;
+			}
+		}
+		if (syncPeer == nullptr) {
+			snapshot.State = ModSyncState::Idle;
+			snapshot.IsHost = impl.HostModSyncEnabled;
+			snapshot.StatusText = impl.HostModSyncEnabled ? "Mod sync enabled (waiting for a mismatched peer)" : std::string();
+			return snapshot;
+		}
+		snapshot.IsHost = true;
+		snapshot.OfferActive = syncPeer->ModSyncOfferSent && !syncPeer->ModSyncCompleteReceived;
+		snapshot.SessionId = syncPeer->ModSyncSessionId;
+		snapshot.FilesTotal = syncPeer->ModSyncTotalFiles;
+		snapshot.BytesTotal = syncPeer->ModSyncTotalBytes;
+		snapshot.FilesCompleted = syncPeer->ModSyncFilesVerified;
+		snapshot.BytesCompleted = syncPeer->ModSyncBytesVerified;
+		snapshot.PreviewComplete = syncPeer->ModSyncOfferSent && syncPeer->ModSyncPreviewNextModule >= syncPeer->ModSyncOfferModules.size();
+		if (!syncPeer->ModSyncOfferSent) {
+			snapshot.State = ModSyncState::WaitingForOffer;
+			snapshot.StatusText = "Manifest mismatch with slot " + FormatSlot(syncPeer->Slot) + "; requesting manifest for opt-in sync";
+		} else if (!syncPeer->ModSyncAccepted) {
+			snapshot.State = ModSyncState::OfferPending;
+			snapshot.StatusText = "Sync offer sent to slot " + FormatSlot(syncPeer->Slot) + "; waiting for client decision";
+		} else if (syncPeer->ModSyncCompleteReceived) {
+			snapshot.State = ModSyncState::CompletedRestartRequired;
+			snapshot.StatusText = "Mods synced; client must restart and rejoin";
+		} else {
+			snapshot.State = ModSyncState::Transferring;
+			snapshot.StatusText = "Sending mods to slot " + FormatSlot(syncPeer->Slot) + "...";
+		}
+		for (size_t index = 0; index < syncPeer->ModSyncOfferModules.size(); ++index) {
+			const NetProtocol::ModSyncOfferModule& offerModule = syncPeer->ModSyncOfferModules[index];
+			ModSyncModuleInfo info;
+			info.Name = offerModule.Name;
+			info.OverwriteNeeded = offerModule.OverwriteNeeded;
+			info.FileCount = offerModule.FileCount;
+			info.TotalBytes = offerModule.TotalBytes;
+			info.DigestHex = Sha256::ToHex(offerModule.Digest);
+			if (index < syncPeer->ModSyncAcceptedModules.size()) {
+				info.Decided = syncPeer->ModSyncAccepted || syncPeer->ModSyncDeclinedModules[index];
+				info.Accepted = syncPeer->ModSyncAcceptedModules[index];
+			}
+			info.PreviewComplete = syncPeer->ModSyncOfferSent && index < syncPeer->ModSyncPreviewNextModule;
+			snapshot.Modules.push_back(std::move(info));
+		}
+		return snapshot;
+	}
+	snapshot.IsHost = false;
+	snapshot.State = impl.SyncState;
+	snapshot.OfferActive = impl.SyncState == ModSyncState::OfferPending || impl.SyncState == ModSyncState::Transferring || impl.SyncState == ModSyncState::Installing;
+	snapshot.SessionId = impl.SyncSessionId;
+	snapshot.FilesTotal = impl.SyncFilesTotal;
+	snapshot.FilesCompleted = impl.SyncFilesCompleted;
+	snapshot.BytesTotal = impl.SyncBytesTotal;
+	snapshot.BytesCompleted = impl.SyncBytesCompleted;
+	snapshot.StatusText = impl.SyncStatusText;
+	snapshot.ErrorDetail = impl.SyncErrorDetail;
+	snapshot.RestartRequired = impl.SyncRestartRequired;
+	bool allPreviewsComplete = !impl.SyncModules.empty();
+	for (const Impl::ClientSyncModule& module: impl.SyncModules) {
+		ModSyncModuleInfo info;
+		info.Name = module.Offer.Name;
+		info.OverwriteNeeded = module.OverwriteNeeded;
+		info.Accepted = module.Accepted;
+		info.Decided = module.Decided;
+		info.FileCount = module.Offer.FileCount;
+		info.TotalBytes = module.Offer.TotalBytes;
+		info.DigestHex = Sha256::ToHex(module.Offer.Digest);
+		const size_t previewCount = std::min<size_t>(module.PreviewFiles.size(), NetProtocol::c_MaxSyncModulePreviewEntries);
+		info.PreviewFiles.reserve(previewCount);
+		for (size_t index = 0; index < previewCount; ++index) {
+			const NetProtocol::ModSyncFileEntry& entry = module.PreviewFiles[index];
+			info.PreviewFiles.push_back(entry.Path + " (" + std::to_string(entry.Size) + " bytes)");
+		}
+		info.PreviewComplete = module.PreviewComplete;
+		info.PreviewTruncated = module.PreviewReceived && previewCount > 0 && module.Offer.FileCount > previewCount;
+		if (!module.PreviewComplete) {
+			allPreviewsComplete = false;
+		}
+		snapshot.Modules.push_back(std::move(info));
+	}
+	snapshot.PreviewComplete = allPreviewsComplete;
+	return snapshot;
+}
+
+bool MultiplayerMan::AcceptModSync(bool allowOverwrite) {
+	Impl& impl = *m_Impl;
+	if (!impl.ClientConnection || impl.SyncState != ModSyncState::OfferPending) {
+		return false;
+	}
+	if (!impl.AllClientPreviewsComplete()) {
+		return false; // Pre-consent file-list preview must be complete before accepting.
+	}
+	for (Impl::ClientSyncModule& module: impl.SyncModules) {
+		if (!module.Decided) {
+			module.Decided = true;
+			module.Accepted = !(module.OverwriteNeeded && !allowOverwrite);
+			module.Declined = !module.Accepted;
+			module.OverwriteConsent = module.Accepted && module.OverwriteNeeded && allowOverwrite;
+		}
+		if (module.Accepted && module.OverwriteNeeded && !module.OverwriteConsent) {
+			module.Accepted = false;
+			module.Declined = true;
+		}
+	}
+	return impl.ClientSendAcceptDecisions(NowUs());
+}
+
+bool MultiplayerMan::DeclineModSync() {
+	Impl& impl = *m_Impl;
+	if (!impl.ClientConnection || impl.SyncState != ModSyncState::OfferPending) {
+		return false;
+	}
+	return impl.ClientDeclineInternal("declined by user", NowUs());
+}
+
+bool MultiplayerMan::SetModSyncModuleDecision(const std::string& moduleName, bool accept, bool overwriteConsent) {
+	Impl& impl = *m_Impl;
+	if (impl.SyncState != ModSyncState::OfferPending) {
+		return false;
+	}
+	for (Impl::ClientSyncModule& module: impl.SyncModules) {
+		if (module.Offer.Name != moduleName) {
+			continue;
+		}
+		if (module.OverwriteNeeded && accept && !overwriteConsent) {
+			return false;
+		}
+		module.Decided = true;
+		module.Accepted = accept;
+		module.Declined = !accept;
+		module.OverwriteConsent = accept && overwriteConsent;
+		return true;
+	}
+	return false;
 }

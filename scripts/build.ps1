@@ -315,8 +315,8 @@ function Invoke-NetSelfTest {
     $stdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stdout.txt")
     $stderrPath = Join-Path ([System.IO.Path]::GetTempPath()) ("cccp-netselftest-" + [guid]::NewGuid().ToString("N") + ".stderr.txt")
     try {
-        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-        if (-not $process.WaitForExit(120000)) {
+        $process = Start-Process -FilePath $ExePath -ArgumentList @('-headless', '-netselftest', '--fuzz', '--manifest', '--modsync') -PassThru -NoNewWindow -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+        if (-not $process.WaitForExit(300000)) {
             try {
                 $process.Kill($true)
             } catch {
@@ -325,7 +325,7 @@ function Invoke-NetSelfTest {
                 } catch {
                 }
             }
-            throw "Network self-test timed out after 120 seconds."
+            throw "Network self-test timed out after 300 seconds."
         }
         if (Test-Path -LiteralPath $stdoutPath) {
             Get-Content -LiteralPath $stdoutPath | Write-Host
@@ -441,6 +441,20 @@ function Invoke-BaselineTests {
             & $python.Source @pythonArgs $netLobbyScript '--exe' $exePath '--timeout' '240'
             if ($LASTEXITCODE -ne 0) {
                 throw "Phase 6 lobby smoke test failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    $netModSyncScript = Join-Path $repoRoot 'Tools/net_modsync_test.py'
+    if (Test-Path -LiteralPath $netModSyncScript) {
+        Write-Host "=== Running Phase 8 manifest/verified mod sync smoke ==="
+        Push-Location $repoRoot
+        try {
+            & $python.Source @pythonArgs $netModSyncScript '--exe' $exePath '--timeout' '300'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Phase 8 mod sync smoke test failed with exit code $LASTEXITCODE."
             }
         } finally {
             Pop-Location
