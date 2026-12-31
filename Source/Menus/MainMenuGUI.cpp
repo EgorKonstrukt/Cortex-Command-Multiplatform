@@ -40,6 +40,7 @@ void MainMenuGUI::Clear() {
 	m_SaveLoadMenu = nullptr;
 	m_SettingsMenu = nullptr;
 	m_ModManagerMenu = nullptr;
+	m_MultiplayerMenu = nullptr;
 
 	m_VersionLabel = nullptr;
 	m_CreditsTextLabel = nullptr;
@@ -82,10 +83,16 @@ void MainMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 	m_SaveLoadMenu = std::make_unique<SaveLoadMenuGUI>(guiScreen, guiInput);
 	m_SettingsMenu = std::make_unique<SettingsGUI>(guiScreen, guiInput);
 	m_ModManagerMenu = std::make_unique<ModManagerGUI>(guiScreen, guiInput);
+	m_MultiplayerMenu = std::make_unique<MultiplayerMenuGUI>(guiScreen, guiInput);
 
-	// Reopen the settings screen after resolution/UI scale changes; otherwise start at the main screen.
-	const bool reopenSettings = g_WindowMan.ResolutionChanged() || g_SettingsMan.ConsumeReopenSettingsAfterUIReload();
-	SetActiveMenuScreen(reopenSettings ? MenuScreen::SettingsScreen : MenuScreen::MainScreen, false);
+	// Reopen the settings screen after resolution/UI scale changes; if a lobby/session is active,
+	// reopen the Multiplayer screen instead so the live lobby UI survives menu reinitialization.
+	// With no active lobby and no reopen request, start at the main screen as before.
+	// Consume the reopen flag unconditionally before combining so it is never left stale when resolution changed.
+	const bool reopenSettingsAfterUiReload = g_SettingsMan.ConsumeReopenSettingsAfterUIReload();
+	const bool reopenSettings = g_WindowMan.ResolutionChanged() || reopenSettingsAfterUiReload;
+	const bool lobbyActive = g_MultiplayerMan.IsLobbyActive();
+	SetActiveMenuScreen(lobbyActive ? MenuScreen::MultiplayerScreen : (reopenSettings ? MenuScreen::SettingsScreen : MenuScreen::MainScreen), false);
 }
 
 void MainMenuGUI::CreateMainScreen() {
@@ -97,6 +104,7 @@ void MainMenuGUI::CreateMainScreen() {
 	m_MainMenuButtons[MenuButton::SaveOrLoadGameButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonSaveOrLoadGame"));
 	m_MainMenuButtons[MenuButton::SettingsButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonMainToOptions"));
 	m_MainMenuButtons[MenuButton::ModManagerButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonMainToModManager"));
+	m_MainMenuButtons[MenuButton::MultiplayerButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonMainToMultiplayer"));
 	m_MainMenuButtons[MenuButton::EditorsButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonMainToEditor"));
 	m_MainMenuButtons[MenuButton::CreditsButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonMainToCreds"));
 	m_MainMenuButtons[MenuButton::QuitButton] = dynamic_cast<GUIButton*>(m_MainMenuScreenGUIControlManager->GetControl("ButtonQuit"));
@@ -131,6 +139,7 @@ void MainMenuGUI::LayoutTouchMainScreen() {
 	    MenuButton::ResumeButton,
 	    MenuButton::MetaGameButton,
 	    MenuButton::ScenarioButton,
+	    MenuButton::MultiplayerButton,
 	    MenuButton::SaveOrLoadGameButton,
 	    MenuButton::SettingsButton,
 	    MenuButton::ModManagerButton,
@@ -312,6 +321,9 @@ void MainMenuGUI::SetActiveMenuScreen(MenuScreen screenToShow, bool playButtonPr
 		if (screenToShow == MenuScreen::SaveOrLoadGameScreen) {
 			m_SaveLoadMenu->Refresh();
 		}
+		if (screenToShow == MenuScreen::MultiplayerScreen && m_MultiplayerMenu) {
+			m_MultiplayerMenu->OnEnterScreen();
+		}
 
 		if (playButtonPressSound) {
 			g_GUISound.ButtonPressSound()->Play();
@@ -455,6 +467,9 @@ MainMenuGUI::MainMenuUpdateResult MainMenuGUI::Update() {
 		case MenuScreen::ModManagerScreen:
 			backToMainMenu = m_ModManagerMenu->HandleInputEvents();
 			break;
+		case MenuScreen::MultiplayerScreen:
+			backToMainMenu = m_MultiplayerMenu->HandleInputEvents();
+			break;
 		case MenuScreen::EditorScreen:
 			if (m_MenuScreenChange) {
 				ShowEditorsScreen();
@@ -492,6 +507,8 @@ void MainMenuGUI::HandleBackNavigation(bool backButtonPressed) {
 				g_SettingsMan.UpdateSettingsFile();
 			} else if (m_ActiveMenuScreen == MenuScreen::CreditsScreen) {
 				m_UpdateResult = MainMenuUpdateResult::BackToMainFromCredits;
+			} else if (m_ActiveMenuScreen == MenuScreen::MultiplayerScreen) {
+				m_MultiplayerMenu->OnLeaveScreen();
 			}
 			m_ActiveDialogBox = nullptr;
 			SetActiveMenuScreen(MenuScreen::MainScreen, false);
@@ -560,6 +577,8 @@ void MainMenuGUI::HandleMainScreenInputEvents(const GUIControl* guiEventControl)
 		SetActiveMenuScreen(MenuScreen::EditorScreen);
 	} else if (guiEventControl == m_MainMenuButtons[MenuButton::ModManagerButton]) {
 		SetActiveMenuScreen(MenuScreen::ModManagerScreen);
+	} else if (guiEventControl == m_MainMenuButtons[MenuButton::MultiplayerButton]) {
+		SetActiveMenuScreen(MenuScreen::MultiplayerScreen);
 	} else if (guiEventControl == m_MainMenuButtons[MenuButton::CreditsButton]) {
 		SetActiveMenuScreen(MenuScreen::CreditsScreen);
 		m_UpdateResult = MainMenuUpdateResult::EnterCreditsScreen;
@@ -647,6 +666,9 @@ void MainMenuGUI::Draw() {
 			break;
 		case MenuScreen::ModManagerScreen:
 			m_ModManagerMenu->Draw();
+			break;
+		case MenuScreen::MultiplayerScreen:
+			m_MultiplayerMenu->Draw();
 			break;
 		default:
 			m_ActiveGUIControlManager->Draw();

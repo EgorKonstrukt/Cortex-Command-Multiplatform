@@ -5,6 +5,7 @@
 #include "SaveLoadMenuGUI.h"
 #include "SettingsGUI.h"
 #include "ModManagerGUI.h"
+#include "MultiplayerMenuGUI.h"
 
 #include "UIGroupAnimation.h"
 
@@ -68,6 +69,7 @@ namespace RTE {
 			SaveOrLoadGameScreen,
 			SettingsScreen,
 			ModManagerScreen,
+			MultiplayerScreen,
 			EditorScreen,
 			CreditsScreen,
 			QuitScreen,
@@ -81,6 +83,7 @@ namespace RTE {
 			SaveOrLoadGameButton,
 			SettingsButton,
 			ModManagerButton,
+			MultiplayerButton,
 			EditorsButton,
 			CreditsButton,
 			QuitButton,
@@ -116,6 +119,7 @@ namespace RTE {
 		std::unique_ptr<SaveLoadMenuGUI> m_SaveLoadMenu; //!< The save/load menu screen.
 		std::unique_ptr<SettingsGUI> m_SettingsMenu; //!< The settings menu screen.
 		std::unique_ptr<ModManagerGUI> m_ModManagerMenu; //!< The mod manager menu screen.
+		std::unique_ptr<MultiplayerMenuGUI> m_MultiplayerMenu; //!< The Phase 6 multiplayer lobby/browser/chat menu screen.
 
 		// TODO: Rework this hacky garbage implementation when setting button font at runtime without loading a different skin is fixed. Would eliminate the need for a second GUIControlManager as well.
 		// Right now the way this works is the font graphic has different character visuals for uppercase and lowercase and the visual change happens by applying the appropriate case string when hovering/unhovering.

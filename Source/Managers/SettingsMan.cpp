@@ -11,10 +11,67 @@
 #include "System.h"
 #include "DeterminismChecker.h"
 #include "SimConfig.h"
+#include "NetProtocol.h"
 
 using namespace RTE;
 
 const std::string SettingsMan::c_ClassName = "SettingsMan";
+
+namespace {
+	bool SanitizeFavoriteEntry(const std::string& input, std::string& outValue) {
+		outValue.clear();
+		if (input.empty() || input.size() > 96) {
+			return false;
+		}
+		for (const char character: input) {
+			const unsigned char byte = static_cast<unsigned char>(character);
+			if (byte < 0x20 || byte > 0x7E) {
+				return false;
+			}
+		}
+		size_t begin = 0;
+		while (begin < input.size() && input[begin] == ' ') {
+			++begin;
+		}
+		size_t end = input.size();
+		while (end > begin && input[end - 1] == ' ') {
+			--end;
+		}
+		if (end <= begin) {
+			return false;
+		}
+		outValue = input.substr(begin, end - begin);
+		return true;
+	}
+} // namespace
+
+bool SettingsMan::AddMultiplayerFavorite(const std::string& favorite) {
+	std::string sanitized;
+	if (!SanitizeFavoriteEntry(favorite, sanitized)) {
+		return false;
+	}
+	if (std::find(m_MultiplayerFavorites.begin(), m_MultiplayerFavorites.end(), sanitized) != m_MultiplayerFavorites.end()) {
+		return false;
+	}
+	if (m_MultiplayerFavorites.size() >= 32) {
+		return false;
+	}
+	m_MultiplayerFavorites.push_back(sanitized);
+	return true;
+}
+
+bool SettingsMan::RemoveMultiplayerFavorite(const std::string& favorite) {
+	std::string sanitized;
+	if (!SanitizeFavoriteEntry(favorite, sanitized)) {
+		return false;
+	}
+	const auto found = std::find(m_MultiplayerFavorites.begin(), m_MultiplayerFavorites.end(), sanitized);
+	if (found == m_MultiplayerFavorites.end()) {
+		return false;
+	}
+	m_MultiplayerFavorites.erase(found);
+	return true;
+}
 
 void SettingsMan::Clear() {
 	m_SettingsPath = System::GetUserdataDirectory() + "Settings.ini";
@@ -49,6 +106,9 @@ void SettingsMan::Clear() {
 	m_NATServerName = "DefaultServerName";
 	m_NATServerPassword = "DefaultServerPassword";
 	m_UseExperimentalMultiplayerSpeedBoosts = true;
+	m_MultiplayerPort = 47600;
+	m_MultiplayerFavorites.clear();
+	m_EnableUPnP = false;
 
 	m_AllowSavingToBase = false;
 	m_ShowForeignItems = true;
@@ -115,6 +175,15 @@ int SettingsMan::Initialize() {
 	}
 
 	return failureCode;
+}
+
+void SettingsMan::SetPlayerNetworkName(const std::string& newName) {
+	std::string normalized;
+	if (!NetProtocol::NormalizePlayerName(newName, normalized) || normalized.empty()) {
+		m_PlayerNetworkName = "Dummy";
+		return;
+	}
+	m_PlayerNetworkName = normalized;
 }
 
 void SettingsMan::UpdateSettingsFile() const {
@@ -237,6 +306,26 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("VisibleAssemblyGroup", { m_VisibleAssemblyGroupsList.push_back(reader.ReadPropValue()); });
 	MatchProperty("DisableMod", { m_DisabledMods.try_emplace(reader.ReadPropValue(), true); });
 	MatchProperty("EnableGlobalScript", { m_EnabledGlobalScripts.try_emplace(reader.ReadPropValue(), true); });
+	MatchProperty("PlayerNetworkName", {
+		std::string loadedName = reader.ReadPropValue();
+		std::string normalizedName;
+		if (!NetProtocol::NormalizePlayerName(loadedName, normalizedName) || normalizedName.empty()) {
+			normalizedName = "Dummy";
+		}
+		m_PlayerNetworkName = normalizedName;
+	});
+	MatchProperty("MultiplayerPort", {
+		const std::string portText = reader.ReadPropValue();
+		long portValue = 0;
+		try {
+			portValue = std::stol(portText);
+		} catch (...) {
+			portValue = 47600;
+		}
+		m_MultiplayerPort = (portValue >= 1 && portValue <= 65535) ? static_cast<uint16_t>(portValue) : 47600;
+	});
+	MatchProperty("EnableUPnP", { reader >> m_EnableUPnP; });
+	MatchProperty("MultiplayerFavorite", { AddMultiplayerFavorite(reader.ReadPropValue()); });
 	MatchProperty("ForceDisableMultimouse", { reader >> g_UInputMan.m_ForceDisableMultiMouseKeyboard; });
 	MatchProperty("MouseSensitivity", { reader >> g_UInputMan.m_MouseSensitivity; });
 	MatchForwards("Player1Scheme") MatchForwards("Player2Scheme") MatchForwards("Player3Scheme") MatchProperty("Player4Scheme", {
@@ -289,6 +378,17 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("ListenerZOffset", g_AudioMan.m_ListenerZOffset);
 	writer.NewPropertyWithValue("MinimumDistanceForPanning", g_AudioMan.m_MinimumDistanceForPanning);
 	//////////////////////////////////////////////////
+
+	writer.NewLine(false, 2);
+	writer.NewDivider(false);
+	writer.NewLineString("// Network Settings", false);
+	writer.NewLine(false);
+	writer.NewPropertyWithValue("PlayerNetworkName", m_PlayerNetworkName);
+	writer.NewPropertyWithValue("MultiplayerPort", static_cast<int>(m_MultiplayerPort));
+	writer.NewPropertyWithValue("EnableUPnP", m_EnableUPnP);
+	for (const std::string& favorite: m_MultiplayerFavorites) {
+		writer.NewPropertyWithValue("MultiplayerFavorite", favorite);
+	}
 
 	writer.NewLine(false, 2);
 	writer.NewDivider(false);

@@ -408,9 +408,9 @@ namespace RTE {
 			case NetProtocol::MessageType::Disconnect:
 				return HandleDisconnect(payload, payloadSize, nowUs);
 			default: {
-				if (NetProtocol::IsMatchControlMessageType(messageType)) {
+				if (NetProtocol::IsMatchControlMessageType(messageType) || NetProtocol::IsLobbyControlMessageType(messageType)) {
 					if (m_State != State::Established) {
-						FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "match control before handshake", State::ProtocolError, nowUs);
+						FailWithReject(NetProtocol::HandshakeRejectReason::ProtocolError, "control message before handshake", State::ProtocolError, nowUs);
 						return false;
 					}
 					if (m_InboundQueue.size() >= NetProtocol::c_MaxInboundQueuedMessages || payloadSize > NetProtocol::c_MaxInboundQueuedBytes || payloadSize > NetProtocol::c_MaxInboundQueuedBytes - m_InboundQueueBytes) {

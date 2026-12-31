@@ -1,7 +1,9 @@
 #include "NetProtocol.h"
+#include "PlayerColorTable.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <utility>
 
 namespace RTE {
@@ -362,7 +364,22 @@ namespace RTE {
 		}
 
 		bool NormalizePlayerName(std::string_view input, std::string& outValue) {
-			return NormalizeUtf8Text(input, c_MaxPlayerNameBytes, outValue);
+			if (!NormalizeUtf8Text(input, c_MaxPlayerNameBytes, outValue)) {
+				return false;
+			}
+			// Reject names that are empty or contain only ASCII whitespace (control characters were already stripped).
+			bool hasVisibleCharacter = false;
+			for (char character: outValue) {
+				if (character != ' ') {
+					hasVisibleCharacter = true;
+					break;
+				}
+			}
+			if (!hasVisibleCharacter) {
+				outValue.clear();
+				return false;
+			}
+			return true;
 		}
 
 		const char* HandshakeRejectReasonName(HandshakeRejectReason reason) {
@@ -466,7 +483,7 @@ namespace RTE {
 		}
 
 		bool IsKnownMessageType(uint16_t type) {
-			if (IsMatchControlMessageType(type)) {
+			if (IsMatchControlMessageType(type) || IsLobbyControlMessageType(type)) {
 				return true;
 			}
 			switch (type) {
@@ -495,6 +512,23 @@ namespace RTE {
 				default:
 					return false;
 			}
+		}
+
+		bool IsLobbyControlMessageType(uint16_t type) {
+			switch (static_cast<MessageType>(type)) {
+				case MessageType::LobbyRoster:
+				case MessageType::LobbyClientUpdate:
+				case MessageType::LobbyError:
+				case MessageType::ChatSend:
+				case MessageType::ChatMessage:
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		bool IsDiscoveryUdpMessageType(uint16_t type) {
+			return type == static_cast<uint16_t>(UdpMessageType::DiscoveryQuery) || type == static_cast<uint16_t>(UdpMessageType::DiscoveryResponse);
 		}
 
 		bool EncodeHandshakeRequestPayload(const HandshakeRequest& request, std::vector<uint8_t>& outPayload) {
@@ -663,11 +697,11 @@ namespace RTE {
 				outReason = HandshakeRejectReason::GameVersionMismatch;
 				return false;
 			}
-			if (request.ActivityName != policy.ActivityName) {
+			if (!policy.DeferActivitySelection && request.ActivityName != policy.ActivityName) {
 				outReason = HandshakeRejectReason::ActivityMismatch;
 				return false;
 			}
-			if (request.ScenarioName != policy.ScenarioName) {
+			if (!policy.DeferActivitySelection && request.ScenarioName != policy.ScenarioName) {
 				outReason = HandshakeRejectReason::ScenarioMismatch;
 				return false;
 			}
@@ -722,7 +756,7 @@ namespace RTE {
 		}
 
 		bool IsKnownUdpMessageType(uint16_t type) {
-			return type == static_cast<uint16_t>(UdpMessageType::InputPacket);
+			return type == static_cast<uint16_t>(UdpMessageType::InputPacket) || IsDiscoveryUdpMessageType(type);
 		}
 
 		uint8_t GetInputBundleFrameCount(const InputBundle& bundle) {
@@ -962,9 +996,11 @@ namespace RTE {
 					if (entry.Team >= c_MaxPlayers || entry.ColorIndex >= c_MaxPlayers) {
 						return false;
 					}
-					std::string normalized;
-					if (!NormalizePlayerName(entry.PlayerName, normalized) || normalized != entry.PlayerName) {
-						return false;
+					if (!entry.PlayerName.empty()) {
+						std::string normalized;
+						if (!NormalizePlayerName(entry.PlayerName, normalized) || normalized != entry.PlayerName) {
+							return false;
+						}
 					}
 				}
 				if (GetHumanSlotMask(roster) == 0) {
@@ -1229,6 +1265,543 @@ namespace RTE {
 			outNotice.PeerHash = peerHash;
 			outNotice.Detail = "checksum mismatch";
 			return DesyncAction::Pause;
+		}
+
+		// ---- Phase 6 lobby / chat / discovery helpers -------------------------------------------------
+
+		bool NormalizeChatText(std::string_view input, std::string& outValue) {
+			outValue.clear();
+			std::string stripped;
+			if (!StripControlCharacters(input, stripped)) {
+				return false;
+			}
+			if (stripped.empty() || stripped.size() > c_MaxChatBytes) {
+				return false;
+			}
+			outValue = std::move(stripped);
+			return true;
+		}
+
+		bool IsValidChatScope(uint8_t scopeValue) {
+			return scopeValue == static_cast<uint8_t>(ChatScope::All) || scopeValue == static_cast<uint8_t>(ChatScope::Team);
+		}
+
+		const char* LobbyErrorReasonName(LobbyErrorReason reason) {
+			switch (reason) {
+				case LobbyErrorReason::None:
+					return "None";
+				case LobbyErrorReason::NotHost:
+					return "NotHost";
+				case LobbyErrorReason::AlreadyStarted:
+					return "AlreadyStarted";
+				case LobbyErrorReason::NoFreeSlot:
+					return "NoFreeSlot";
+				case LobbyErrorReason::InvalidSlot:
+					return "InvalidSlot";
+				case LobbyErrorReason::InvalidTeam:
+					return "InvalidTeam";
+				case LobbyErrorReason::InvalidColor:
+					return "InvalidColor";
+				case LobbyErrorReason::InvalidRequest:
+					return "InvalidRequest";
+				case LobbyErrorReason::StartFailed:
+					return "StartFailed";
+				case LobbyErrorReason::RateLimited:
+					return "RateLimited";
+				case LobbyErrorReason::ShuttingDown:
+					return "ShuttingDown";
+				default:
+					return "Unknown";
+			}
+		}
+
+		int ResolveLobbyColorIndex(uint16_t usedColorMask, int requestedColorIndex) {
+			if (requestedColorIndex >= 0 && requestedColorIndex < PlayerColorTable::c_ColorCount && (usedColorMask & static_cast<uint16_t>(1U << requestedColorIndex)) == 0) {
+				return requestedColorIndex;
+			}
+			return PlayerColorTable::FindLowestFreeColorIndex(usedColorMask);
+		}
+
+		bool ValidateLobbyRoster(const LobbyRosterStateMessage& state) {
+			if (state.MaxPlayers < 2 || state.MaxPlayers > c_MaxPlayers || state.TotalSlots < 2 || state.TotalSlots > c_MaxPlayers || state.MaxPlayers > state.TotalSlots) {
+				return false;
+			}
+			if (state.Roster.size() != state.TotalSlots) {
+				return false;
+			}
+			uint16_t seen = 0;
+			for (const LobbyRosterEntry& entry: state.Roster) {
+				if (entry.Slot >= state.TotalSlots) {
+					return false;
+				}
+				const uint16_t bit = static_cast<uint16_t>(1U << entry.Slot);
+				if ((seen & bit) != 0) {
+					return false;
+				}
+				seen |= bit;
+				if (entry.Remote && !entry.Human) {
+					return false;
+				}
+				if (entry.Spectator && !entry.Human) {
+					return false;
+				}
+				if (entry.Human && !entry.Active) {
+					return false;
+				}
+				if (entry.Slot == 0 && (!entry.Active || !entry.Human || entry.Remote || entry.Spectator)) {
+					return false;
+				}
+				if (entry.Team >= c_MaxPlayers || entry.ColorIndex >= c_MaxPlayers) {
+					return false;
+				}
+				if (!entry.PlayerName.empty()) {
+					std::string normalized;
+					if (!NormalizePlayerName(entry.PlayerName, normalized) || normalized != entry.PlayerName) {
+						return false;
+					}
+				}
+				if (entry.Human && entry.PlayerName.empty()) {
+					return false;
+				}
+			}
+			const uint16_t expected = state.TotalSlots == c_MaxPlayers ? 0xFFFFU : static_cast<uint16_t>((1U << state.TotalSlots) - 1U);
+			if (seen != expected) {
+				return false;
+			}
+			std::string normalizedActivityType;
+			std::string normalizedActivityName;
+			std::string normalizedScenario;
+			if (!NormalizeUtf8Text(state.ActivityType, c_MaxActivityNameBytes, normalizedActivityType) || normalizedActivityType.empty() || normalizedActivityType != state.ActivityType) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(state.ActivityName, c_MaxActivityNameBytes, normalizedActivityName) || normalizedActivityName.empty() || normalizedActivityName != state.ActivityName) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(state.ScenarioName, c_MaxScenarioNameBytes, normalizedScenario) || normalizedScenario.empty() || normalizedScenario != state.ScenarioName) {
+				return false;
+			}
+			return true;
+		}
+
+		bool ValidateLobbyClientUpdate(const LobbyClientUpdateMessage& update) {
+			if (update.RequestedFlags == 0 || (update.RequestedFlags & static_cast<uint8_t>(~0x1FU)) != 0) {
+				return false;
+			}
+			if (update.Ready > 1 || update.Spectator > 1 || update.Team >= c_MaxPlayers || update.ColorIndex >= c_MaxPlayers) {
+				return false;
+			}
+			if ((update.RequestedFlags & c_LobbyUpdateName) != 0) {
+				std::string normalizedName;
+				if (!NormalizePlayerName(update.PlayerName, normalizedName) || normalizedName != update.PlayerName) {
+					return false;
+				}
+			} else if (!update.PlayerName.empty()) {
+				std::string normalizedName;
+				if (!NormalizePlayerName(update.PlayerName, normalizedName) || normalizedName != update.PlayerName) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		bool ApplyLobbyClientUpdate(LobbyRosterStateMessage& state, uint8_t slot, const LobbyClientUpdateMessage& update, LobbyErrorReason& outError, bool hostAuthority) {
+			outError = LobbyErrorReason::None;
+			if (!ValidateLobbyClientUpdate(update)) {
+				outError = LobbyErrorReason::InvalidRequest;
+				return false;
+			}
+			if (state.Started) {
+				outError = LobbyErrorReason::AlreadyStarted;
+				return false;
+			}
+			if (slot >= c_MaxPlayers || slot >= state.TotalSlots) {
+				outError = LobbyErrorReason::InvalidSlot;
+				return false;
+			}
+			if (slot == 0 && !hostAuthority) {
+				outError = LobbyErrorReason::InvalidSlot;
+				return false;
+			}
+			LobbyRosterStateMessage updated = state;
+			LobbyRosterEntry* entry = nullptr;
+			for (LobbyRosterEntry& candidate: updated.Roster) {
+				if (candidate.Slot == slot) {
+					entry = &candidate;
+					break;
+				}
+			}
+			if (entry == nullptr || !entry->Human) {
+				outError = LobbyErrorReason::InvalidSlot;
+				return false;
+			}
+			const LobbyRosterEntry before = *entry;
+			if ((update.RequestedFlags & c_LobbyUpdateTeam) != 0) {
+				if (update.Team >= c_MaxPlayers) {
+					outError = LobbyErrorReason::InvalidTeam;
+					return false;
+				}
+				entry->Team = update.Team;
+			}
+			if ((update.RequestedFlags & c_LobbyUpdateColor) != 0) {
+				if (update.ColorIndex >= c_MaxPlayers) {
+					outError = LobbyErrorReason::InvalidColor;
+					return false;
+				}
+				uint16_t usedMask = 0;
+				for (const LobbyRosterEntry& other: updated.Roster) {
+					if (other.Slot != slot && other.Human && other.Active) {
+						usedMask |= static_cast<uint16_t>(1U << other.ColorIndex);
+					}
+				}
+				const int resolved = ResolveLobbyColorIndex(usedMask, static_cast<int>(update.ColorIndex));
+				if (resolved < 0) {
+					outError = LobbyErrorReason::InvalidColor;
+					return false;
+				}
+				entry->ColorIndex = static_cast<uint8_t>(resolved);
+			}
+			if ((update.RequestedFlags & c_LobbyUpdateReady) != 0) {
+				entry->Ready = update.Ready != 0;
+			}
+			if ((update.RequestedFlags & c_LobbyUpdateSpectator) != 0) {
+				entry->Spectator = update.Spectator != 0;
+			}
+			if ((update.RequestedFlags & c_LobbyUpdateName) != 0) {
+				std::string normalizedName;
+				if (!NormalizePlayerName(update.PlayerName, normalizedName) || normalizedName.empty() || normalizedName != update.PlayerName) {
+					outError = LobbyErrorReason::InvalidRequest;
+					return false;
+				}
+				entry->PlayerName = normalizedName;
+			}
+			if (!ValidateLobbyRoster(updated)) {
+				outError = LobbyErrorReason::InvalidRequest;
+				return false;
+			}
+			if (entry->Active == before.Active && entry->Human == before.Human && entry->Remote == before.Remote && entry->Ready == before.Ready && entry->Spectator == before.Spectator && entry->Team == before.Team && entry->ColorIndex == before.ColorIndex && entry->PlayerName == before.PlayerName) {
+				return true;
+			}
+			++updated.Revision;
+			state = std::move(updated);
+			return true;
+		}
+
+		bool EncodeLobbyRosterPayload(const LobbyRosterStateMessage& state, std::vector<uint8_t>& outPayload) {
+			if (state.Magic != c_ProtocolMagic || state.ProtocolVersion != c_ProtocolVersion || !ValidateLobbyRoster(state)) {
+				return false;
+			}
+			uint8_t flags = 0;
+			if (state.Started) {
+				flags |= 0x01;
+			}
+			if (state.PasswordRequired) {
+				flags |= 0x02;
+			}
+			if (state.MatchRunning) {
+				flags |= 0x04;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(state.Magic) || !writer.WriteU16(state.ProtocolVersion) || !writer.WriteU32(state.Revision) || !writer.WriteU8(flags) || !writer.WriteU8(state.MaxPlayers) || !writer.WriteU8(state.TotalSlots) || !writer.WriteString(state.ActivityType, c_MaxActivityNameBytes) || !writer.WriteString(state.ActivityName, c_MaxActivityNameBytes) || !writer.WriteString(state.ScenarioName, c_MaxScenarioNameBytes) || !writer.WriteU8(static_cast<uint8_t>(state.Roster.size()))) {
+				return false;
+			}
+			for (const LobbyRosterEntry& entry: state.Roster) {
+				uint8_t entryFlags = 0;
+				if (entry.Active) {
+					entryFlags |= 0x01;
+				}
+				if (entry.Human) {
+					entryFlags |= 0x02;
+				}
+				if (entry.Remote) {
+					entryFlags |= 0x04;
+				}
+				if (entry.Ready) {
+					entryFlags |= 0x08;
+				}
+				if (entry.Spectator) {
+					entryFlags |= 0x10;
+				}
+				if (!writer.WriteU8(entry.Slot) || !writer.WriteU8(entryFlags) || !writer.WriteU8(entry.Team) || !writer.WriteU8(entry.ColorIndex) || !writer.WriteString(entry.PlayerName, c_MaxPlayerNameBytes)) {
+					return false;
+				}
+			}
+			if (writer.GetSize() > c_MaxMessagePayloadBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool IsPrivateOrLoopbackIPv4(uint32_t networkOrderAddress) {
+			uint8_t octets[4] = {0, 0, 0, 0};
+			std::memcpy(octets, &networkOrderAddress, sizeof(octets));
+			const uint8_t first = octets[0];
+			const uint8_t second = octets[1];
+			if (first == 127 || first == 10) {
+				return true;
+			}
+			if (first == 172 && second >= 16 && second <= 31) {
+				return true;
+			}
+			return first == 192 && second == 168;
+		}
+
+		bool DecodeLobbyRosterPayload(std::span<const uint8_t> payload, LobbyRosterStateMessage& outState) {
+			NetReader reader(payload);
+			LobbyRosterStateMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (!reader.ReadU32(parsed.Revision)) {
+				return false;
+			}
+			uint8_t flags = 0;
+			uint8_t rosterCount = 0;
+			if (!reader.ReadU8(flags) || flags > 0x07 || !reader.ReadU8(parsed.MaxPlayers) || !reader.ReadU8(parsed.TotalSlots) || !reader.ReadString(parsed.ActivityType, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ActivityName, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ScenarioName, c_MaxScenarioNameBytes) || !reader.ReadU8(rosterCount) || rosterCount != parsed.TotalSlots) {
+				return false;
+			}
+			parsed.Started = (flags & 0x01) != 0;
+			parsed.PasswordRequired = (flags & 0x02) != 0;
+			parsed.MatchRunning = (flags & 0x04) != 0;
+			parsed.Roster.clear();
+			parsed.Roster.reserve(rosterCount);
+			for (uint8_t index = 0; index < rosterCount; ++index) {
+				LobbyRosterEntry entry;
+				uint8_t entryFlags = 0;
+				if (!reader.ReadU8(entry.Slot) || !reader.ReadU8(entryFlags) || entryFlags > 0x1F || !reader.ReadU8(entry.Team) || !reader.ReadU8(entry.ColorIndex) || !reader.ReadString(entry.PlayerName, c_MaxPlayerNameBytes)) {
+					return false;
+				}
+				entry.Active = (entryFlags & 0x01) != 0;
+				entry.Human = (entryFlags & 0x02) != 0;
+				entry.Remote = (entryFlags & 0x04) != 0;
+				entry.Ready = (entryFlags & 0x08) != 0;
+				entry.Spectator = (entryFlags & 0x10) != 0;
+				parsed.Roster.push_back(std::move(entry));
+			}
+			if (!reader.ExpectEnd() || !ValidateLobbyRoster(parsed)) {
+				return false;
+			}
+			outState = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeLobbyClientUpdatePayload(const LobbyClientUpdateMessage& update, std::vector<uint8_t>& outPayload) {
+			if (update.Magic != c_ProtocolMagic || update.ProtocolVersion != c_ProtocolVersion || !ValidateLobbyClientUpdate(update)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(update.Magic) || !writer.WriteU16(update.ProtocolVersion) || !writer.WriteU8(update.RequestedFlags) || !writer.WriteU8(update.Ready) || !writer.WriteU8(update.Team) || !writer.WriteU8(update.ColorIndex) || !writer.WriteU8(update.Spectator) || !writer.WriteString(update.PlayerName, c_MaxPlayerNameBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeLobbyClientUpdatePayload(std::span<const uint8_t> payload, LobbyClientUpdateMessage& outUpdate) {
+			NetReader reader(payload);
+			LobbyClientUpdateMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (!reader.ReadU8(parsed.RequestedFlags) || !reader.ReadU8(parsed.Ready) || !reader.ReadU8(parsed.Team) || !reader.ReadU8(parsed.ColorIndex) || !reader.ReadU8(parsed.Spectator) || !reader.ReadString(parsed.PlayerName, c_MaxPlayerNameBytes) || !reader.ExpectEnd() || !ValidateLobbyClientUpdate(parsed)) {
+				return false;
+			}
+			outUpdate = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeLobbyErrorPayload(const LobbyErrorMessage& error, std::vector<uint8_t>& outPayload) {
+			const uint8_t reasonValue = static_cast<uint8_t>(error.Reason);
+			if (error.Magic != c_ProtocolMagic || error.ProtocolVersion != c_ProtocolVersion || reasonValue >= static_cast<uint8_t>(LobbyErrorReason::Count)) {
+				return false;
+			}
+			std::string normalizedDetail;
+			if (!NormalizeUtf8Text(error.Detail, c_MaxRejectDetailBytes, normalizedDetail)) {
+				normalizedDetail.clear();
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(error.Magic) || !writer.WriteU16(error.ProtocolVersion) || !writer.WriteU8(reasonValue) || !writer.WriteString(normalizedDetail, c_MaxRejectDetailBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeLobbyErrorPayload(std::span<const uint8_t> payload, LobbyErrorMessage& outError) {
+			NetReader reader(payload);
+			LobbyErrorMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			uint8_t reasonValue = 0;
+			if (!reader.ReadU8(reasonValue) || reasonValue >= static_cast<uint8_t>(LobbyErrorReason::Count)) {
+				return false;
+			}
+			parsed.Reason = static_cast<LobbyErrorReason>(reasonValue);
+			if (!reader.ReadString(parsed.Detail, c_MaxRejectDetailBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			outError = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeChatSendPayload(const ChatSendMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || !IsValidChatScope(message.Scope) || message.Reserved != 0) {
+				return false;
+			}
+			std::string normalizedText;
+			if (!NormalizeChatText(message.Text, normalizedText)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU8(message.Scope) || !writer.WriteU8(message.Reserved) || !writer.WriteString(normalizedText, c_MaxChatBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeChatSendPayload(std::span<const uint8_t> payload, ChatSendMessage& outMessage) {
+			NetReader reader(payload);
+			ChatSendMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (!reader.ReadU8(parsed.Scope) || !IsValidChatScope(parsed.Scope) || !reader.ReadU8(parsed.Reserved) || parsed.Reserved != 0 || !reader.ReadString(parsed.Text, c_MaxChatBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			std::string normalizedText;
+			if (!NormalizeChatText(parsed.Text, normalizedText) || normalizedText != parsed.Text) {
+				return false;
+			}
+			parsed.Text = std::move(normalizedText);
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeChatMessagePayload(const ChatMessage& message, std::vector<uint8_t>& outPayload) {
+			if (message.Magic != c_ProtocolMagic || message.ProtocolVersion != c_ProtocolVersion || !IsValidChatScope(message.Scope) || message.SenderSlot >= c_MaxPlayers) {
+				return false;
+			}
+			std::string normalizedName;
+			if (!NormalizePlayerName(message.SenderName, normalizedName) || normalizedName.empty() || normalizedName != message.SenderName) {
+				return false;
+			}
+			std::string normalizedText;
+			if (!NormalizeChatText(message.Text, normalizedText)) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU32(message.Magic) || !writer.WriteU16(message.ProtocolVersion) || !writer.WriteU8(message.Scope) || !writer.WriteU8(message.SenderSlot) || !writer.WriteString(normalizedName, c_MaxPlayerNameBytes) || !writer.WriteString(normalizedText, c_MaxChatBytes)) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeChatMessagePayload(std::span<const uint8_t> payload, ChatMessage& outMessage) {
+			NetReader reader(payload);
+			ChatMessage parsed;
+			if (!reader.ReadU32(parsed.Magic) || parsed.Magic != c_ProtocolMagic) {
+				return false;
+			}
+			if (!reader.ReadU16(parsed.ProtocolVersion) || parsed.ProtocolVersion != c_ProtocolVersion) {
+				return false;
+			}
+			if (!reader.ReadU8(parsed.Scope) || !IsValidChatScope(parsed.Scope) || !reader.ReadU8(parsed.SenderSlot) || parsed.SenderSlot >= c_MaxPlayers || !reader.ReadString(parsed.SenderName, c_MaxPlayerNameBytes) || !reader.ReadString(parsed.Text, c_MaxChatBytes) || !reader.ExpectEnd()) {
+				return false;
+			}
+			std::string normalizedName;
+			std::string normalizedText;
+			if (!NormalizePlayerName(parsed.SenderName, normalizedName) || normalizedName.empty() || normalizedName != parsed.SenderName) {
+				return false;
+			}
+			if (!NormalizeChatText(parsed.Text, normalizedText) || normalizedText != parsed.Text) {
+				return false;
+			}
+			parsed.Text = std::move(normalizedText);
+			outMessage = std::move(parsed);
+			return true;
+		}
+
+		bool EncodeDiscoveryResponsePayload(const DiscoveryResponse& response, std::vector<uint8_t>& outPayload) {
+			if (response.Flags > 0x01 || response.MaxPlayers < 2 || response.MaxPlayers > c_MaxPlayers || response.PlayerCount < 1 || response.PlayerCount > response.MaxPlayers || response.GamePort == 0) {
+				return false;
+			}
+			std::string normalizedVersion;
+			std::string normalizedHostName;
+			std::string normalizedActivityType;
+			std::string normalizedActivityName;
+			std::string normalizedScenario;
+			if (!NormalizeUtf8Text(response.GameVersion, c_MaxGameVersionBytes, normalizedVersion) || normalizedVersion.empty() || normalizedVersion != response.GameVersion) {
+				return false;
+			}
+			if (!NormalizePlayerName(response.HostName, normalizedHostName) || normalizedHostName.empty() || normalizedHostName != response.HostName) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(response.ActivityType, c_MaxActivityNameBytes, normalizedActivityType) || normalizedActivityType.empty() || normalizedActivityType != response.ActivityType) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(response.ActivityName, c_MaxActivityNameBytes, normalizedActivityName) || normalizedActivityName.empty() || normalizedActivityName != response.ActivityName) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(response.ScenarioName, c_MaxScenarioNameBytes, normalizedScenario) || normalizedScenario.empty() || normalizedScenario != response.ScenarioName) {
+				return false;
+			}
+			NetWriter writer;
+			if (!writer.WriteU8(response.Flags) || !writer.WriteU8(response.PlayerCount) || !writer.WriteU8(response.MaxPlayers) || !writer.WriteU16(response.GamePort) || !writer.WriteString(normalizedVersion, c_MaxGameVersionBytes) || !writer.WriteString(normalizedHostName, c_MaxPlayerNameBytes) || !writer.WriteString(normalizedActivityType, c_MaxActivityNameBytes) || !writer.WriteString(normalizedActivityName, c_MaxActivityNameBytes) || !writer.WriteString(normalizedScenario, c_MaxScenarioNameBytes) || !writer.WriteDigest(response.ModManifestDigest)) {
+				return false;
+			}
+			if (writer.GetSize() > c_MaxDiscoveryResponseBytes) {
+				return false;
+			}
+			outPayload = writer.TakeData();
+			return true;
+		}
+
+		bool DecodeDiscoveryResponsePayload(std::span<const uint8_t> payload, DiscoveryResponse& outResponse) {
+			if (payload.size() > c_MaxDiscoveryResponseBytes) {
+				return false;
+			}
+			NetReader reader(payload);
+			DiscoveryResponse parsed;
+			if (!reader.ReadU8(parsed.Flags) || parsed.Flags > 0x01 || !reader.ReadU8(parsed.PlayerCount) || !reader.ReadU8(parsed.MaxPlayers) || parsed.MaxPlayers < 2 || parsed.MaxPlayers > c_MaxPlayers || parsed.PlayerCount < 1 || parsed.PlayerCount > parsed.MaxPlayers || !reader.ReadU16(parsed.GamePort) || parsed.GamePort == 0 || !reader.ReadString(parsed.GameVersion, c_MaxGameVersionBytes) || !reader.ReadString(parsed.HostName, c_MaxPlayerNameBytes) || !reader.ReadString(parsed.ActivityType, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ActivityName, c_MaxActivityNameBytes) || !reader.ReadString(parsed.ScenarioName, c_MaxScenarioNameBytes) || !reader.ReadDigest(parsed.ModManifestDigest) || !reader.ExpectEnd()) {
+				return false;
+			}
+			std::string normalizedVersion;
+			std::string normalizedHostName;
+			std::string normalizedActivityType;
+			std::string normalizedActivityName;
+			std::string normalizedScenario;
+			if (!NormalizeUtf8Text(parsed.GameVersion, c_MaxGameVersionBytes, normalizedVersion) || normalizedVersion.empty() || normalizedVersion != parsed.GameVersion) {
+				return false;
+			}
+			if (!NormalizePlayerName(parsed.HostName, normalizedHostName) || normalizedHostName.empty() || normalizedHostName != parsed.HostName) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(parsed.ActivityType, c_MaxActivityNameBytes, normalizedActivityType) || normalizedActivityType.empty() || normalizedActivityType != parsed.ActivityType) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(parsed.ActivityName, c_MaxActivityNameBytes, normalizedActivityName) || normalizedActivityName.empty() || normalizedActivityName != parsed.ActivityName) {
+				return false;
+			}
+			if (!NormalizeUtf8Text(parsed.ScenarioName, c_MaxScenarioNameBytes, normalizedScenario) || normalizedScenario.empty() || normalizedScenario != parsed.ScenarioName) {
+				return false;
+			}
+			outResponse = std::move(parsed);
+			return true;
 		}
 
 	} // namespace NetProtocol

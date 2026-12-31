@@ -1,8 +1,8 @@
 # Cortex Command MP Network Protocol (v1)
 
-> Status: **DRAFT — implemented by Phase 4 (card 4) and Phase 5 lockstep slice (card 5)**. Normative
-> wire specification for the versioned transport/handshake foundation and the minimal lockstep match-control
-> protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
+> Status: **DRAFT — implemented by Phase 4 (card 4), Phase 5 lockstep slice (card 5) and Phase 6 lobby/chat/discovery UX (card 6)**. Normative
+> wire specification for the versioned transport/handshake foundation, the lockstep match-control
+> protocol and the RTS lobby/chat/discovery protocol. Keep this document in sync with `Source/System/NetProtocol.*`, `NetSocket.*`, `NetConnection.*`,
 > and `Source/Managers/MultiplayerMan.*`. Legacy `NetworkMessages.h` IDs/structs are never used.
 >
 > **Crossplay note (Phase 5):** `.context/DETERMINISM-GATE.md` is currently **NOT PASSED** (Linux x64 and
@@ -66,16 +66,16 @@ offset  size  field
 New IDs live in their own `u16` space outside the legacy `NetworkMessages.h` range; legacy IDs/structs
 are never reused.
 
-| Range | Purpose | Status in Phase 4 |
+| Range | Purpose | Status |
 |---|---|---|
 | `0x0000-0x00FF` | Reserved / invalid | Rejected |
 | `0x0100-0x01FF` | Handshake and admission | Implemented (`0x0101-0x0103`) |
 | `0x0200-0x02FF` | Control / heartbeat | Implemented (`0x0201-0x0203`) |
-| `0x0300-0x03FF` | Lobby / session | Reserved for Phase 6 (rejected in Phase 4) |
+| `0x0300-0x03FF` | Lobby / session | Implemented Phase 6 (`0x0301-0x0303`); `0x0300` remains rejected |
 | `0x0400-0x04FF` | Match control | Implemented Phase 5 (`0x0401-0x0407`); `0x0400` remains rejected |
-| `0x0500-0x05FF` | Mod sync | Reserved for Phase 8 (rejected in Phase 4) |
-| `0x0600-0x06FF` | Diagnostics | Reserved (rejected in Phase 4) |
-| `0x0700-0x07FF` | Chat | Reserved for Phase 6 (rejected in Phase 4) |
+| `0x0500-0x05FF` | Mod sync | Reserved for Phase 8 (rejected) |
+| `0x0600-0x06FF` | Diagnostics | Reserved (rejected) |
+| `0x0700-0x07FF` | Chat | Implemented Phase 6 (`0x0701-0x0702`); `0x0700` remains rejected |
 | `0x0800-0xFFFF` | Unassigned | Rejected |
 
 Implemented control message types (`NetProtocol::MessageType`):
@@ -95,9 +95,15 @@ Implemented control message types (`NetProtocol::MessageType`):
 | `0x0405` | `DesyncReport` | Peer -> host mismatch report (Section 8.5) |
 | `0x0406` | `DesyncPause` | Host -> all durable pause notice (Section 8.5) |
 | `0x0407` | `TickWait` | Host -> all visible stall/waiting slot notice (Section 8.6) |
+| `0x0301` | `LobbyRoster` | Host-authoritative lobby roster/selection snapshot (Section 10.1) |
+| `0x0302` | `LobbyClientUpdate` | Client -> host lobby slot request (Section 10.2) |
+| `0x0303` | `LobbyError` | Host -> client typed lobby error (Section 10.3) |
+| `0x0701` | `ChatSend` | Client -> host chat message request (Section 10.4) |
+| `0x0702` | `ChatMessage` | Host -> all/team chat message (Section 10.4) |
 
-Phase 5 match-control frames (`0x0401-0x0407`) are only accepted after the connection is `Established`;
-an early match-control frame is a `ProtocolError`. `NetConnection` validates framing/message IDs and queues
+Phase 5 match-control frames (`0x0401-0x0407`) and Phase 6 lobby/chat frames (`0x0301-0x0303`,
+`0x0701-0x0702`) are only accepted after the connection is `Established`;
+an early control frame is a `ProtocolError`. `NetConnection` validates framing/message IDs and queues
 these payloads bounded (`c_MaxInboundQueuedMessages = 64` messages and `c_MaxInboundQueuedBytes = 65536`
 total payload bytes; exceeding either bound fails closed with `ProtocolError`) for `MultiplayerMan` to
 decode/validate with exact-consumption payload decoders. UDP input bundles remain in the UDP lane (Section 8.7).
@@ -124,6 +130,10 @@ decode/validate with exact-consumption payload decoders. UDP input bundles remai
 | Max control payload / frame | 65536 / 65542 bytes |
 | Max TCP reassembly buffer | 69638 bytes |
 | Rate limit (per connection, inbound frames) | burst 128 tokens, refill 240 frames/second |
+| Chat rate limit (per sender, host relay) | burst 5 messages, refill 5 messages/second |
+| Lobby update rate limit (per sender, host) | burst 10 updates, refill 10 updates/second |
+| Lobby roster slots | 2..16 (host slot 0; joined clients lowest free slot 1..totalSlots-1; remaining AI) |
+| Discovery response payload max | 512 bytes (total UDP datagram <= 524 bytes) |
 | Max pending outbound send queue | 262144 bytes (256 KiB) |
 | Max queued inbound match-control messages / bytes | 64 messages / 65536 payload bytes |
 | UDP input payload max | 1200 bytes (total UDP packet <= 1212 bytes) |
@@ -419,8 +429,10 @@ offset  size  field
 - Phase 5 `DesyncReport` is accepted by the host only when `MatchRunning`, the decoded tick is a multiple of
   60 and present in `HostChecksums`, `notice.HostHash == HostChecksums[tick]`, `notice.ReporterSlot ==
   peer.Slot`, `notice.OffendingSlot < TotalSlots` names an active roster slot, and
-  `notice.HostHash != notice.PeerHash`. Invalid/unsupported reports are ignored (they never force a pause);
-  only a validated mismatch triggers `TriggerDesync`/`DesyncPause`. Clients do not run a local checksum
+  `notice.HostHash != notice.PeerHash`. Per Section 10.2, decode failures or a wrong reporter slot are per-peer
+  protocol violations that drop the offending peer (`LobbyError`/`Disconnect`), while semantic/out-of-window/
+  inconsistent reports are ignored without pausing (they never force a pause); only a validated mismatch
+  triggers `TriggerDesync`/`DesyncPause`. Clients do not run a local checksum
   comparison in Phase 5 (they send `ChecksumReport` and obey `DesyncPause`); client-side local compare is
   deferred to Phase 7. A `DesyncReport` is reserved for that Phase 7 path unless valid as above.
 - The match never silently continues after a mismatch.
@@ -582,24 +594,257 @@ Crossplay remains blocked: Phase 5 runs only same-platform peers because `.conte
 not reached PASS (Linux x64 and Android arm64-v8a on-device runs pending). Do not enable desktop<->Android
 lockstep or weaken the gate until a full recorded PASS exists.
 
-## 9. LAN discovery outline (Phase 6, not implemented in Phase 4/5)
+## 9. LAN discovery (implemented Phase 6)
 
 - Android holds `WifiManager.MulticastLock` via `AcquireMulticastLock()`/`ReleaseMulticastLock()` in
-  `Source/System/AndroidStorage.*` (manifest permission `CHANGE_WIFI_MULTICAST_STATE`); lock released on
-  all exit paths. Desktop no-op helpers are provided.
-- Discovery uses IPv4 UDP broadcast (best-effort; port 47600) with its own discovery magic/version and
-  small bounded request/offer records (nonce, host name/lobby summary, game/protocol version, game
-  port), reusing the same bounds/UTF-8 caps. Discovery packets are ignored by input validation and
-  never allocate unbounded buffers; no real-world scanning in tests.
+  `Source/System/AndroidStorage.*` (manifest permissions `CHANGE_WIFI_MULTICAST_STATE` and
+  `ACCESS_WIFI_STATE`). `MultiplayerMan` is the single owner of the lock lifetime through one
+  refcounted reason-flag helper (host-discovery lock and browser-discovery lock): it acquires only when
+  at least one reason is active and not held (checking the acquire result before marking held), and
+  releases only when neither reason is active and held. The lock is released on leave/destroy/match
+  start/fatal; browser discovery stops before hosting (browser stop never releases a held host lock).
+  The `AndroidStorage` helpers themselves are idempotent; desktop no-op helpers are provided.
+- Transport: IPv4 UDP only. Browser binds an ephemeral UDP socket with `SO_BROADCAST`, sends a discovery
+  query to the configured host port (default **47600**) via broadcast `255.255.255.255:<port>` and
+  loopback `127.0.0.1:<port>` (loopback fallback for emulators/APs and local tests), repeating about
+  once per second while active. Host answers unicast from its shared UDP socket bound to the configured
+  port (same socket as the input lane) only when the source address is private (RFC1918: 10/8, 172.16/12,
+  192.168/16) or loopback (127/8); public-source queries are ignored. The host handles discovery queries
+  while in the lobby and while a match is running without affecting `InputPacket` validation (discovery
+  datagrams are consumed before input processing and never counted as input).
+- Both query and response use the Section 8 UDP packet header (`magic`, `protocolVersion`, `type`,
+  `sessionToken`). Discovery types (`NetProtocol::UdpMessageType`): `0x0002` `DiscoveryQuery`,
+  `0x0003` `DiscoveryResponse`. `sessionToken` carries the browser's non-zero query nonce and is echoed
+  in the response. The browser keeps a bounded ring of the last 8 issued query nonces (each with a 10 s
+  monotonic TTL, so up to 8 issued nonces are valid within the TTL; because queries repeat about once per
+  second, an older nonce is overwritten after ~8 s in practice); a response is accepted only when its
+  echoed nonce matches an unexpired issued nonce, so foreign/unsolicited or stale responses are dropped.
+  Query payload is empty (0 bytes); larger/unknown payloads are ignored.
+- `DiscoveryResponse` payload (all fixed-width little-endian, exact consumption, `<= 512` bytes):
+```
+offset  size  field
+0       1     flags              u8 (bit0 passwordRequired; >1 rejected)
+1       1     playerCount        u8 (1..maxPlayers)
+2       1     maxPlayers         u8 (2..16)
+3       2     gamePort           u16 (non-zero host TCP/UDP game port)
+5       ...   gameVersion        str16 (<= 32)
+...     ...   hostName           str16 (<= 24 UTF-8, normalized)
+...     ...   activityType       str16 (<= 96)
+...     ...   activityName       str16 (<= 96)
+...     ...   scenarioName       str16 (<= 96)
+...     32    modManifestDigest  bytes[32] (all zero placeholder until Phase 8)
+```
+- No secrets are carried. Responses are rate-limited (token bucket, burst 32 / refill 16 per second).
+  Browsers dedupe hosts by address + game port and cap the discovered host list (32); discovered host
+  entries expire after a 10 s monotonic TTL and are refreshed by each verified response. Discovery packets
+  are bounded (receive buffer 2048; datagrams over the payload cap are ignored) and never allocate
+  unbounded memory. Hosts advertise activity/scenario from the lobby selection (or the CLI launch
+  configuration outside lobby mode) and slot-0 host name from the authoritative lobby roster. `passwordRequired`
+  only advertises the flag; see Section 10.5.
 
-## 10. Selftest vectors (`-headless -netselftest`)
+## 10. Phase 6 lobby, roster and chat protocol
+
+Lobby mode (`NetLaunchConfig.LobbyMode`) is used by `MultiplayerMenuGUI` and the headless lobby test.
+Phase 5 CLI direct-IP auto-start behavior (`-net-host`/`-net-join` without lobby mode) is unchanged.
+In lobby mode the host handshake admission defers activity/scenario identity (policy
+`DeferActivitySelection = true`) because the host chooses the scenario inside the lobby; the client
+learns and adopts the host selection from `StartConfig`/`LobbyRoster`. Game version, protocol version
+and mod-manifest digest are still validated at handshake, and the client still verifies its local slot
+and seed in `StartConfig`.
+
+### 10.1 `LobbyRoster` (`0x0301`, host -> all clients)
+
+```
+offset  size  field
+0       4     magic              u32 (0x504E4343)
+4       2     protocolVersion    u16 (1)
+6       4     revision           u32 (host increments on every roster/selection change)
+10      1     flags              u8 (bit0 started (start barrier begun), bit1 passwordRequired, bit2 matchRunning; >0x07 rejected)
+11      1     maxPlayers         u8 (2..16; max human players)
+12      1     totalSlots         u8 (2..16; equals rosterCount; maxPlayers <= totalSlots)
+13      ...   activityType       str16 (<= 96, non-empty)
+...     ...   activityName       str16 (<= 96, non-empty)
+...     ...   scenarioName       str16 (<= 96, non-empty)
+...     1     rosterCount        u8 (== totalSlots)
+...     ...   roster entries     repeated rosterCount times:
+                u8 slot (0..totalSlots-1, unique, every slot present)
+                u8 flags (bit0 active, bit1 human, bit2 remote, bit3 ready, bit4 spectator; >0x1F rejected)
+                u8 team (0..15)
+                u8 colorIndex (0..15)
+                str16 playerName (<=24 UTF-8 bytes, normalized, non-empty for human slots)
+```
+Validation (`ValidateLobbyRoster`): magic/version exact; ranges/flags as above; unique slots covering
+`0..totalSlots-1`; `remote` implies `human`, `spectator` implies `human`, `human` implies `active`;
+names canonical normalized (control-stripped, valid UTF-8, <=24 bytes, non-empty and not
+whitespace-only for human slots). Host slot 0 invariant is
+enforced: slot 0 must exist, `active=true`, `human=true`, `remote=false`, `spectator=false`. Host builds
+the full roster including AI slots (`human=false`, named `AI N`). Clients never mutate their local copy;
+they only render host-sent state and send requests via `LobbyClientUpdate`.
+
+Host authority rules: joined clients are assigned the lowest free slot `1..totalSlots-1`; remaining
+slots are AI. Host controls any slot's team/color/ready/spectator/name (`HostUpdateLobbySlot`) and the
+activity/scenario selection (`SetLobbyScenario`). Host updates to slot 0 sync the host player name
+(`Config.PlayerName`, normalized), and discovery advertises the authoritative slot-0 roster name.
+Client requests only change the requesting slot's ready/team/color/spectator/name; slots/host/human
+flags are never client-mutable, and slot 0 is rejected for client updates (the host local-update path
+uses an explicit host-authority flag). Color collisions are resolved by
+`ResolveLobbyColorIndex(usedHumanColorMask, requested)` to the requested index when free, otherwise to
+the lowest free index from `PlayerColorTable` (`0..15`); full palette is rejected. The host only counts
+human active slots (excluding the slot itself) when resolving collisions. A spectator slot is a
+lobby-only flag in Phase 6: live spectator semantics are Phase 10, and the host refuses
+`StartMatchFromLobby` while a remote human spectator is present (spectators must clear the flag or
+leave). AI -> human conversion is unsupported in Phase 6 (`HostSetLobbySlotIsAI(slot, false)` on an AI
+slot returns false with a visible `LobbyFailure`/detail; no silent success). Remaining/reconnecting
+clients become AI after leaving; no hot-join after match start. `Revision` increments on every actual
+roster/selection change and on lobby state transitions (join/leave/start flags/matchRunning).
+
+### 10.2 `LobbyClientUpdate` (`0x0302`, client -> host)
+
+```
+offset  size  field
+0       4     magic              u32 (0x504E4343)
+4       2     protocolVersion    u16 (1)
+6       1     requestedFlags     u8 (bit0 ready, bit1 team, bit2 color, bit3 spectator, bit4 name; >0x1F rejected)
+7       1     ready              u8 (0 or 1)
+8       1     team               u8 (0..15)
+9       1     colorIndex         u8 (0..15)
+10      1     spectator          u8 (0 or 1)
+11      ...   playerName         str16 (<=24 UTF-8 bytes; non-empty when name flag set)
+```
+Client sends all flags for full state; `requestedFlags == 0` is rejected as `InvalidRequest`. Host applies
+only flagged fields to the sender's slot via `ApplyLobbyClientUpdate` (canonical name, color collision
+resolution) after validating the sender is an established lobby human; failures return `LobbyError` and
+leave state unchanged. A request whose resulting roster state equals the prior state is a no-op: it is
+accepted without incrementing `Revision` or broadcasting `LobbyRoster`. Per-sender lobby-update token
+bucket (burst 10, refill 10/s, integer microseconds) silently drops excess updates without broadcast or
+error amplification. Host rebuilds and rebroadcasts `LobbyRoster` with incremented revision after every
+accepted change or join/leave. Per-peer protocol violations never raise a host-wide fatal error: the
+host sends a best-effort `LobbyError`/`Disconnect`, drops the offending peer, updates the roster (slot
+becomes AI) and stays alive. This drop path applies to malformed frames, wrong-phase or host-only message
+types, and `ChecksumReport`/`DesyncReport` decode failures or wrong reporter slot; semantic or
+inconsistent checksum/desync reports (out-of-window or non-cadence ticks, matching/unknown tick hashes,
+unknown or inactive offending slot) are ignored without pausing the match and without `LobbyError` or
+disconnect.
+
+### 10.3 `LobbyError` (`0x0303`, host -> client)
+
+```
+offset  size  field
+0       4     magic              u32 (0x504E4343)
+4       2     protocolVersion    u16 (1)
+6       1     reason             u8 (LobbyErrorReason; 0..10, unknown rejected)
+7       ...   detail             str16 (<=128 UTF-8 bytes, control-stripped)
+```
+`LobbyErrorReason` values: 0 None, 1 NotHost, 2 AlreadyStarted, 3 NoFreeSlot, 4 InvalidSlot, 5
+InvalidTeam, 6 InvalidColor, 7 InvalidRequest, 8 StartFailed, 9 RateLimited, 10 ShuttingDown.
+Errors are advisory/visible; malformed/oversized/rate-limited chat is ignored silently with bounded
+counters (no unbounded allocation).
+
+### 10.4 Chat (`0x0701` `ChatSend`, `0x0702` `ChatMessage`)
+
+```
+ChatSend payload (client -> host; host chat is local API):
+offset  size  field
+0       4     magic              u32
+4       2     protocolVersion    u16
+6       1     scope              u8 (0 all, 1 team; other rejected)
+7       1     reserved           u8 (0; non-zero rejected)
+8       ...   text               str16 (<=240 UTF-8 bytes, valid UTF-8, control characters stripped, non-empty)
+
+ChatMessage payload (host -> clients; sender identity assigned by host):
+offset  size  field
+0       4     magic              u32
+4       2     protocolVersion    u16
+6       1     scope              u8 (0 all, 1 team; other rejected)
+7       1     senderSlot         u8 (0..15)
+8       ...   senderName         str16 (<=24 UTF-8 bytes, normalized, non-empty)
+...     ...   text               str16 (<=240 UTF-8 bytes, valid UTF-8, control-stripped, non-empty)
+```
+Chat text is validated with `NormalizeChatText`: invalid UTF-8 is rejected (send returns false; relay
+ignores the frame), control characters are stripped, and text over 240 UTF-8 bytes is rejected.
+Rate limit: host keeps one token bucket per sender slot (burst 5, refill 5/s, integer microseconds);
+over-limit frames are dropped silently. Client also applies a local bucket for UI friendliness; the
+host bucket is authoritative. Host relays `all` to every established client and `team` only to clients
+whose roster slot has the same team as the sender (including host slot 0 for host-sent team chat).
+Host assigns sender slot/name from its authoritative roster (clients cannot spoof names). Chat is not
+logged to files or persisted.
+
+### 10.5 Password, rejects and start handoff
+
+- Password is stored in host memory only (never logged, persisted, or put in argv). Phase 6 advertises
+  `passwordRequired` (discovery flag and lobby roster flag) and admission policy rejects clients with
+  the typed `HandshakeRejectReason::PasswordRequired` when a password is set by the API or headless
+  test role. The GUI Host Setup screen has no active password input in Phase 6: it shows the note
+  `"Password protection arrives in Phase 9"` and starts joinable lobbies with an empty password; the
+  typed PasswordRequired path is exercised via the headless `host-password` role/API. Challenge-response
+  authentication is deferred to Phase 9; no plaintext password and no custom cryptography exist on the
+  wire. The UI shows `"Password required (authentication arrives in Phase 9)"`.
+- Join/connect failure reasons are mapped to `MultiplayerMan::LobbyFailureReason` (typed: Timeout,
+  VersionMismatch, GameVersionMismatch, ActivityMismatch, ScenarioMismatch, ModMismatch, Full,
+  PasswordRequired, AuthFailed, Refused, ProtocolError, ShuttingDown, HostLost, StartFailed) and shown
+  visibly in the lobby UI. Rejects: no free slot or `maxPlayers` reached -> `Full`; start barrier begun
+  or match started -> `ShuttingDown`; wrong game version -> `GameVersionMismatch`; wrong protocol/magic
+  -> `VersionMismatch`; mod digest mismatch -> `ModMismatch`; password set -> `PasswordRequired`;
+  connect timeout -> `Timeout`; unexpected close -> `Refused`/`HostLost`.
+- Start handoff reuses Phase 5 `StartConfig`/`StartReady`/`StartAck` (`0x0401-0x0403`): host
+  `StartMatchFromLobby()` builds `StartConfig` from the lobby roster (spectators disallowed; human
+  slots from lobby, remaining slots AI), the host SimConfig, fixed D and seed; sends `StartConfig`
+  (lobby roster flags switched to started), clients reply `StartReady`, host sends `StartAck` and both
+  sides enter `StartMatchCommon` -> `Started` with identical activity/scenario/seed/SimConfig/D/roster
+  -> Activity launch (`ConsumeStartActivityRequest`). Client `StartConfig` adopts the host's
+  activity/scenario selection in lobby mode and still validates local slot human membership and local
+  launch seed. Start failures return a visible error: in lobby mode a participant disconnect during the
+  start barrier, a start-ready timeout or a SimConfig freeze failure calls `FailLobbyStart`, which resets
+  the barrier, broadcasts the roster with `Started=false` and sends `LobbyError(StartFailed)` so the host
+  stays in the lobby with a visible `StartFailed` failure (non-participant/spectator disconnects during
+  the barrier remove the peer without failing the start); Phase 5 CLI mode (`!LobbyMode`) keeps its fatal
+  barrier semantics. Recovery rules: a pending handshake that completes after the host requested start
+  (`HostConfigSent`/`Started`) is never added to the roster or barrier and is rejected with
+  `LobbyError(AlreadyStarted)` + disconnect; after a `FailLobbyStart` rollback the host sets an internal
+  rollback flag so a late `StartReady` from the aborted attempt is consumed (ignored) instead of treated
+  as a violation, and the client clears `HasStartConfig` on the `Started=false` roster/`LobbyError`
+  `StartFailed` so a fresh `StartConfig` from the next start attempt is accepted (a new host start clears
+  the rollback flag and resends `StartConfig`). A client that received a typed `LobbyError` and then sees
+  the connection close keeps that failure reason/detail (visible Error) instead of reporting `HostLost`;
+  normal host loss without a prior `LobbyError` still reports `HostLost`/connection closed. Player names
+  that are empty or contain only ASCII whitespace are rejected by `NormalizePlayerName`. An Activity
+  start failure is reported and keeps the user in the menu.
+
+### 10.6 In-game overlay status
+
+`NetGameActivity::RefreshNetworkOverlay` renders palette-safe 8bpp HUD text (`FrameMan::SetScreenText`)
+and extends the Phase 5 message with ping/jitter and rejected bundle count (`BundlesRejected`, labelled
+"rejected") from `MultiplayerMan::Status` while a match runs. Packet loss percentage is not tracked
+separately in Phase 6; the counter reports rejected UDP bundles. Stall, desync, host-lost and fatal
+messages remain as in Section 8.9.
+
+### 10.7 Phase 6 known limits
+
+- No resync/rejoin mid-match and no hot-join; no live spectator semantics (Phase 10); password
+  challenge-response (Phase 9; GUI password field inactive until then, typed PasswordRequired tested
+  via headless role); mod sync (Phase 8); no UPnP/NAT-PMP (Phase 9; `EnableUPnP` setting
+  reserved/persisted default false); only `NetworkCompatible` activity presets whose scene matches and
+  `GAScripted` excluded until audited; Phase 5 restrictions (buy/inventory modal disabled, same `-seed`
+  required, crossplay deferred until determinism gate PASS) still apply.
+- `-net-lobby-test <role>` headless scripted lobby harness (used by `Tools/net_lobby_test.py`) drives
+  `MultiplayerMan` public lobby API on loopback with temp settings and no GUI; it runs after data
+  modules are loaded (full startup path) and is a test-only CLI mode that never changes normal launch
+  behavior. Roles: `host` (legacy alias `host-config`), `client`, `host-password`, `host-full`,
+  `client-expect-password`, `client-expect-full`, `client-timeout`, `client-hold`. The harness covers
+  happy-path roster/controls/color collision, all/team chat filtering, no-op update rejection, AI
+  conversion failure visibility, chat validation/rate limit, start handoff + lockstep ticks, LAN
+  discovery query/response, Full/PasswordRequired typed rejects (asserting `RejectedJoins > 0`),
+  connect timeout, and non-logging of the test password value.
+
+## 11. Selftest vectors (`-headless -netselftest`)
 
 `NetSelfTest::Run()` exercises local loopback/ephemeral ports only (never requires Data modules or a
 window; does not log payloads/player names) and exits 0 on pass, non-zero with detail on failure:
 
 - Encode/decode fixed-width LE primitives, truncated/trailing reads, UTF-8 validation, control
-  stripping, player-name 24-byte cap, chat 240-byte cap, frame header/limits, handshake request/
-  response/reject round-trips, bad digest/slot/token/port/reason vectors.
+  stripping, player-name 24-byte cap and empty/whitespace-only name rejection, chat 240-byte cap, frame
+  header/limits, handshake request/response/reject round-trips, bad digest/slot/token/port/reason
+  vectors.
 - Admission validation for every reject reason (VersionMismatch, GameVersionMismatch,
   ActivityMismatch, ScenarioMismatch, ModMismatch, Full, PasswordRequired, AuthFailed, ProtocolError,
   Timeout, ShuttingDown).
@@ -631,8 +876,27 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   clearing while preserving reject diagnostics, and bounded inbound queue message-count/byte limits.
 - Multiplayer loopback (`Tools/net_lockstep_test.py`) asserts two-process host + client lockstep exit 0 with
   matching traces/hashes; optional `--drop-client` observes visible stall/no advance.
+- Phase 6 lobby protocol checks (pure, no Data required): lobby/chat message IDs and ranges plus
+  `IsKnownMessageType` negatives for unassigned/reserved IDs, chat normalization (240-byte cap, invalid
+  UTF-8, control stripping, empty), ChatSend/ChatMessage round-trips and malformed/truncated/trailing
+  rejects, chat rate limiter burst 5/refill 5/s and lobby-update rate limiter burst 10/refill 10/s,
+  whitespace-only lobby roster name rejection, color collision helper and ApplyLobbyClientUpdate
+  lowest-free resolution/revision/authority/error cases (including host-slot invariant vectors,
+  `RequestedFlags == 0` rejection, no-op updates without revision bump, slot-0 rejection without host
+  authority and acceptance with host authority), LobbyRoster encode/decode validation and malformed
+  vectors, LobbyClientUpdate flag/range/truncation/trailing validation, LobbyError round-trip/unknown
+  reason, DiscoveryResponse encode/decode/bounds and discovery UDP query/response packet headers,
+  `IsPrivateOrLoopbackIPv4` private/loopback/public boundary vectors, and `DeferActivitySelection`
+  handshake admission behavior.
+- Phase 6 headless lobby loopback (`Tools/net_lobby_test.py`, `-net-lobby-test <role>`): host+client
+  happy path (join, host slot controls, client request, no-op update rejection, color collision, chat
+  validation/rate, team chat filtering, AI conversion failure visibility, start handoff and few lockstep
+  ticks), LAN discovery query/response responder, Full and PasswordRequired typed rejects (asserting
+  rejected-join state, password value not logged), connect timeout typed failure, and `client-hold`
+  observing the host close after the Full reject. Scenarios are isolated by port/settings directory and
+  run concurrently with generous startup budgets.
 
-## 11. Change control
+## 12. Change control
 
 - Protocol version bumps on any incompatible wire change (MAJOR SemVer impact). Reserved ranges are
   filled only by updating this document and the Phase cards; unknown IDs remain rejected until assigned.

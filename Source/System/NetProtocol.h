@@ -68,6 +68,17 @@ namespace RTE {
 		inline constexpr size_t c_MaxInboundQueuedMessages = 64;
 		inline constexpr size_t c_MaxInboundQueuedBytes = 65536; //!< Max total queued match-control payload bytes (64 KiB).
 
+		inline constexpr uint32_t c_ChatRateBurst = 5; //!< Chat token bucket burst (messages per sender).
+		inline constexpr uint32_t c_ChatRatePerSecond = 5; //!< Chat token bucket refill (messages/second per sender).
+		inline constexpr uint32_t c_LobbyUpdateRateBurst = 10; //!< LobbyClientUpdate token bucket burst per sender.
+		inline constexpr uint32_t c_LobbyUpdateRatePerSecond = 10; //!< LobbyClientUpdate token bucket refill per sender.
+		inline constexpr size_t c_MaxDiscoveryResponseBytes = 512; //!< Discovery response payload cap.
+		inline constexpr uint8_t c_LobbyUpdateReady = 0x01; //!< LobbyClientUpdate requestedFlags bit: ready.
+		inline constexpr uint8_t c_LobbyUpdateTeam = 0x02; //!< LobbyClientUpdate requestedFlags bit: team.
+		inline constexpr uint8_t c_LobbyUpdateColor = 0x04; //!< LobbyClientUpdate requestedFlags bit: color.
+		inline constexpr uint8_t c_LobbyUpdateSpectator = 0x08; //!< LobbyClientUpdate requestedFlags bit: spectator.
+		inline constexpr uint8_t c_LobbyUpdateName = 0x10; //!< LobbyClientUpdate requestedFlags bit: name.
+
 		/// Control-lane message type IDs (u16 LE). See .context/NET-PROTOCOL.md Section 3.
 		enum class MessageType : uint16_t {
 			Invalid = 0x0000,
@@ -77,19 +88,48 @@ namespace RTE {
 			Ping = 0x0201,
 			Pong = 0x0202,
 			Disconnect = 0x0203,
+			LobbyRoster = 0x0301,
+			LobbyClientUpdate = 0x0302,
+			LobbyError = 0x0303,
 			StartConfig = 0x0401,
 			StartReady = 0x0402,
 			StartAck = 0x0403,
 			ChecksumReport = 0x0404,
 			DesyncReport = 0x0405,
 			DesyncPause = 0x0406,
-			TickWait = 0x0407
+			TickWait = 0x0407,
+			ChatSend = 0x0701,
+			ChatMessage = 0x0702
 		};
 
 		/// UDP input-lane message type IDs (u16 LE).
 		enum class UdpMessageType : uint16_t {
 			Invalid = 0x0000,
-			InputPacket = 0x0001
+			InputPacket = 0x0001,
+			DiscoveryQuery = 0x0002,
+			DiscoveryResponse = 0x0003
+		};
+
+		/// Typed lobby error reasons carried by LobbyError (0x0303).
+		enum class LobbyErrorReason : uint8_t {
+			None = 0,
+			NotHost = 1,
+			AlreadyStarted = 2,
+			NoFreeSlot = 3,
+			InvalidSlot = 4,
+			InvalidTeam = 5,
+			InvalidColor = 6,
+			InvalidRequest = 7,
+			StartFailed = 8,
+			RateLimited = 9,
+			ShuttingDown = 10,
+			Count = 11
+		};
+
+		/// Chat scopes (ChatSend/ChatMessage).
+		enum class ChatScope : uint8_t {
+			All = 0,
+			Team = 1
 		};
 
 		/// Typed fail-fast handshake reject reasons. See NET-PROTOCOL.md Section 4.3.
@@ -251,6 +291,88 @@ namespace RTE {
 			uint16_t WaitingSlotMask = 0;
 		};
 
+		/// One slot entry in the host-authoritative Phase 6 lobby roster.
+		struct LobbyRosterEntry {
+			uint8_t Slot = 0;
+			bool Active = false;
+			bool Human = false;
+			bool Remote = false;
+			bool Ready = false;
+			bool Spectator = false;
+			uint8_t Team = 0;
+			uint8_t ColorIndex = 0;
+			std::string PlayerName;
+		};
+
+		/// Host-authoritative lobby roster/selection snapshot (LobbyRoster 0x0301, Section 10.1).
+		struct LobbyRosterStateMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint32_t Revision = 0;
+			bool Started = false;
+			bool PasswordRequired = false;
+			bool MatchRunning = false;
+			uint8_t MaxPlayers = 2;
+			uint8_t TotalSlots = 2;
+			std::string ActivityType;
+			std::string ActivityName;
+			std::string ScenarioName;
+			std::vector<LobbyRosterEntry> Roster;
+		};
+
+		/// Client -> host lobby slot request (LobbyClientUpdate 0x0302, Section 10.2).
+		struct LobbyClientUpdateMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint8_t RequestedFlags = 0;
+			uint8_t Ready = 0;
+			uint8_t Team = 0;
+			uint8_t ColorIndex = 0;
+			uint8_t Spectator = 0;
+			std::string PlayerName;
+		};
+
+		/// Host -> client typed lobby error (LobbyError 0x0303, Section 10.3).
+		struct LobbyErrorMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			LobbyErrorReason Reason = LobbyErrorReason::InvalidRequest;
+			std::string Detail;
+		};
+
+		/// Client -> host chat request (ChatSend 0x0701, Section 10.4).
+		struct ChatSendMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint8_t Scope = 0;
+			uint8_t Reserved = 0;
+			std::string Text;
+		};
+
+		/// Host -> all/team chat message (ChatMessage 0x0702, Section 10.4).
+		struct ChatMessage {
+			uint32_t Magic = c_ProtocolMagic;
+			uint16_t ProtocolVersion = c_ProtocolVersion;
+			uint8_t Scope = 0;
+			uint8_t SenderSlot = 0;
+			std::string SenderName;
+			std::string Text;
+		};
+
+		/// LAN discovery response payload (UDP type DiscoveryResponse 0x0003, Section 9).
+		struct DiscoveryResponse {
+			uint8_t Flags = 0; //!< bit0 passwordRequired.
+			uint8_t PlayerCount = 1;
+			uint8_t MaxPlayers = 2;
+			uint16_t GamePort = 0;
+			std::string GameVersion;
+			std::string HostName;
+			std::string ActivityType;
+			std::string ActivityName;
+			std::string ScenarioName;
+			ModManifestDigest ModManifestDigest{};
+		};
+
 		/// Fixed input-delay policy decision. Integer arithmetic only; no floats.
 		enum class DelayPolicyStatus : uint8_t {
 			Ok = 0,
@@ -287,6 +409,7 @@ namespace RTE {
 			uint8_t CurrentPlayerCount = 0;
 			uint8_t MaxPlayers = c_MaxPlayers;
 			bool PasswordRequired = false;
+			bool DeferActivitySelection = false; //!< Phase 6 lobby mode: activity/scenario chosen in lobby, not at handshake.
 			std::optional<HandshakeRejectReason> ForcedReject;
 		};
 
@@ -444,6 +567,43 @@ namespace RTE {
 
 		/// Returns whether the message type is a Phase 5 match-control message queued by NetConnection.
 		bool IsMatchControlMessageType(uint16_t type);
+
+		/// Returns whether the message type is a Phase 6 lobby/chat message queued by NetConnection.
+		bool IsLobbyControlMessageType(uint16_t type);
+
+		/// Returns whether the UDP message type is a discovery query/response.
+		bool IsDiscoveryUdpMessageType(uint16_t type);
+
+		/// Validates/strips a chat message: valid UTF-8, controls stripped, <=240 bytes, non-empty.
+		bool NormalizeChatText(std::string_view input, std::string& outValue);
+		bool IsValidChatScope(uint8_t scopeValue);
+
+		/// Phase 6 lobby/chat payload encode/decode (exact consumption, bounds-checked).
+		bool EncodeLobbyRosterPayload(const LobbyRosterStateMessage& state, std::vector<uint8_t>& outPayload);
+		bool DecodeLobbyRosterPayload(std::span<const uint8_t> payload, LobbyRosterStateMessage& outState);
+		bool EncodeLobbyClientUpdatePayload(const LobbyClientUpdateMessage& update, std::vector<uint8_t>& outPayload);
+		bool DecodeLobbyClientUpdatePayload(std::span<const uint8_t> payload, LobbyClientUpdateMessage& outUpdate);
+		bool EncodeLobbyErrorPayload(const LobbyErrorMessage& error, std::vector<uint8_t>& outPayload);
+		bool DecodeLobbyErrorPayload(std::span<const uint8_t> payload, LobbyErrorMessage& outError);
+		bool EncodeChatSendPayload(const ChatSendMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeChatSendPayload(std::span<const uint8_t> payload, ChatSendMessage& outMessage);
+		bool EncodeChatMessagePayload(const ChatMessage& message, std::vector<uint8_t>& outPayload);
+		bool DecodeChatMessagePayload(std::span<const uint8_t> payload, ChatMessage& outMessage);
+		bool EncodeDiscoveryResponsePayload(const DiscoveryResponse& response, std::vector<uint8_t>& outPayload);
+		bool DecodeDiscoveryResponsePayload(std::span<const uint8_t> payload, DiscoveryResponse& outResponse);
+
+		/// Pure Phase 6 lobby helpers (no Data/PresetMan required; PlayerColorTable lives in System).
+		const char* LobbyErrorReasonName(LobbyErrorReason reason);
+		int ResolveLobbyColorIndex(uint16_t usedColorMask, int requestedColorIndex);
+		bool ValidateLobbyRoster(const LobbyRosterStateMessage& state);
+		bool ValidateLobbyClientUpdate(const LobbyClientUpdateMessage& update);
+		/// Applies a client slot request. Host slot 0 requires hostAuthority=true; no-op requests leave
+		/// state/Revision untouched and return true. outError is set only on rejection.
+		bool ApplyLobbyClientUpdate(LobbyRosterStateMessage& state, uint8_t slot, const LobbyClientUpdateMessage& update, LobbyErrorReason& outError, bool hostAuthority = false);
+
+		/// Returns whether a network-order IPv4 address is private (RFC1918) or loopback (127/8).
+		/// Used to restrict LAN discovery responders to local/private sources.
+		bool IsPrivateOrLoopbackIPv4(uint32_t networkOrderAddress);
 
 	} // namespace NetProtocol
 

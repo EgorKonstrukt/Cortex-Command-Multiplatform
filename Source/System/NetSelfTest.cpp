@@ -282,6 +282,8 @@ namespace {
 		}
 		std::string normalizedName;
 		Check(NetProtocol::NormalizePlayerName(longName, normalizedName) && normalizedName.size() == NetProtocol::c_MaxPlayerNameBytes, "NormalizePlayerName truncates on a UTF-8 code point boundary to 24 bytes");
+		std::string whitespaceName = "sentinel";
+		Check(!NetProtocol::NormalizePlayerName("   ", whitespaceName) && whitespaceName.empty() && !NetProtocol::NormalizePlayerName("\t\n", whitespaceName) && NetProtocol::NormalizePlayerName("Host", whitespaceName) && whitespaceName == "Host", "NormalizePlayerName rejects empty/whitespace-only names and preserves valid names");
 
 		NetProtocol::NetWriter cappedWriter;
 		Check(!cappedWriter.WriteString(std::string(25, 'A'), NetProtocol::c_MaxPlayerNameBytes), "NetWriter rejects player names over 24 UTF-8 bytes");
@@ -1743,6 +1745,291 @@ namespace {
 		Check(knownNewTypes, "Phase 5 match-control message IDs are known and outside existing 0x0101-0x0203/0x0400 range");
 	}
 
+	void TestPhase6LobbyProtocol() {
+		const bool knownLobbyTypes = NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::LobbyRoster)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::LobbyClientUpdate)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::LobbyError)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::ChatSend)) && NetProtocol::IsKnownMessageType(static_cast<uint16_t>(NetProtocol::MessageType::ChatMessage)) && NetProtocol::IsLobbyControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::LobbyRoster)) && !NetProtocol::IsLobbyControlMessageType(static_cast<uint16_t>(NetProtocol::MessageType::Ping)) && !NetProtocol::IsKnownMessageType(0x0300) && !NetProtocol::IsKnownMessageType(0x0700) && NetProtocol::IsKnownUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryQuery)) && NetProtocol::IsKnownUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryResponse)) && NetProtocol::IsDiscoveryUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryQuery)) && !NetProtocol::IsDiscoveryUdpMessageType(static_cast<uint16_t>(NetProtocol::UdpMessageType::InputPacket));
+		Check(knownLobbyTypes, "Phase 6 lobby/chat message IDs and discovery UDP types are known outside legacy/reserved-zero ranges");
+		const bool unknownLobbyTypesRejected = !NetProtocol::IsKnownMessageType(0x0000) && !NetProtocol::IsKnownMessageType(0x0100) && !NetProtocol::IsKnownMessageType(0x0204) && !NetProtocol::IsKnownMessageType(0x0304) && !NetProtocol::IsKnownMessageType(0x0408) && !NetProtocol::IsKnownMessageType(0x0703) && !NetProtocol::IsKnownMessageType(0xFFFF);
+		Check(unknownLobbyTypesRejected, "IsKnownMessageType rejects unassigned/reserved/legacy-range message IDs");
+		const bool privateOrLoopback = NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(127, 0, 0, 1, 0).IPv4NetworkOrder) && NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(127, 255, 1, 2, 0).IPv4NetworkOrder) && NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(10, 1, 2, 3, 0).IPv4NetworkOrder) && NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(172, 16, 0, 1, 0).IPv4NetworkOrder) && NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(172, 31, 255, 254, 0).IPv4NetworkOrder) && NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(192, 168, 1, 1, 0).IPv4NetworkOrder);
+		const bool publicOrBoundaryRejected = !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(172, 15, 0, 1, 0).IPv4NetworkOrder) && !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(172, 32, 0, 1, 0).IPv4NetworkOrder) && !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(8, 8, 8, 8, 0).IPv4NetworkOrder) && !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(192, 169, 1, 1, 0).IPv4NetworkOrder) && !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(11, 0, 0, 1, 0).IPv4NetworkOrder) && !NetProtocol::IsPrivateOrLoopbackIPv4(NetAddress::FromIPv4Bytes(0, 0, 0, 0, 0).IPv4NetworkOrder);
+		Check(privateOrLoopback && publicOrBoundaryRejected, "IsPrivateOrLoopbackIPv4 accepts 127/8, 10/8, 172.16/12, 192.168/16 and rejects public/boundary addresses");
+		NetProtocol::AdmissionPolicy deferPolicy = MakePolicy();
+		deferPolicy.ActivityName = "ExpectedActivity";
+		deferPolicy.ScenarioName = "ExpectedScene";
+		deferPolicy.MaxPlayers = 4;
+		deferPolicy.DeferActivitySelection = true;
+		NetProtocol::HandshakeRequest deferredRequest = MakeRequest();
+		deferredRequest.ActivityName = "OtherActivity";
+		deferredRequest.ScenarioName = "OtherScene";
+		NetProtocol::HandshakeRejectReason deferReason = NetProtocol::HandshakeRejectReason::ProtocolError;
+		const bool deferAccepts = NetProtocol::ValidateHandshakeRequest(deferredRequest, deferPolicy, deferReason);
+		deferPolicy.DeferActivitySelection = false;
+		const bool deferRejectsActivity = !NetProtocol::ValidateHandshakeRequest(deferredRequest, deferPolicy, deferReason) && deferReason == NetProtocol::HandshakeRejectReason::ActivityMismatch;
+		NetProtocol::HandshakeRequest scenarioMismatchRequest = MakeRequest();
+		scenarioMismatchRequest.ActivityName = deferPolicy.ActivityName;
+		scenarioMismatchRequest.ScenarioName = "OtherScene";
+		const bool deferRejectsScenario = !NetProtocol::ValidateHandshakeRequest(scenarioMismatchRequest, deferPolicy, deferReason) && deferReason == NetProtocol::HandshakeRejectReason::ScenarioMismatch;
+		Check(deferAccepts && deferRejectsActivity && deferRejectsScenario, "DeferActivitySelection accepts deferred activity/scenario identity and non-deferred mode rejects mismatches with typed reasons");
+
+		std::string normalizedChat;
+		const std::string controlChat = std::string("hi") + '\x01' + "there" + '\x7F';
+		const bool chatControlOk = NetProtocol::NormalizeChatText(controlChat, normalizedChat) && normalizedChat == "hithere";
+		const bool chatInvalidUtf8Rejected = !NetProtocol::NormalizeChatText(std::string("\xFF\xFE", 2), normalizedChat);
+		const bool chatOverCapRejected = !NetProtocol::NormalizeChatText(std::string(NetProtocol::c_MaxChatBytes + 1, 'c'), normalizedChat);
+		const bool chatEmptyRejected = !NetProtocol::NormalizeChatText("", normalizedChat);
+		const bool chatExactCapOk = NetProtocol::NormalizeChatText(std::string(NetProtocol::c_MaxChatBytes, 'c'), normalizedChat) && normalizedChat.size() == NetProtocol::c_MaxChatBytes;
+		Check(chatControlOk && chatInvalidUtf8Rejected && chatOverCapRejected && chatEmptyRejected && chatExactCapOk, "NormalizeChatText strips controls, rejects invalid UTF-8/empty/>240 bytes and accepts exactly 240 bytes");
+
+		NetProtocol::ChatSendMessage chatSend;
+		chatSend.Scope = static_cast<uint8_t>(NetProtocol::ChatScope::All);
+		chatSend.Text = "hello";
+		std::vector<uint8_t> chatSendPayload;
+		NetProtocol::ChatSendMessage decodedChatSend;
+		Check(NetProtocol::EncodeChatSendPayload(chatSend, chatSendPayload) && NetProtocol::DecodeChatSendPayload(Bytes(chatSendPayload), decodedChatSend) && decodedChatSend.Text == "hello" && decodedChatSend.Scope == 0 && chatSendPayload.size() == 8 + 2 + 5, "ChatSend payload round-trips (header + str16 text)");
+		chatSend.Text = std::string(241, 'a');
+		Check(!NetProtocol::EncodeChatSendPayload(chatSend, chatSendPayload), "ChatSend encode rejects >240-byte text");
+		chatSend.Text = "hello";
+		chatSend.Scope = 2;
+		Check(!NetProtocol::EncodeChatSendPayload(chatSend, chatSendPayload), "ChatSend encode rejects invalid scope");
+		chatSend.Scope = 0;
+		chatSend.Reserved = 1;
+		Check(!NetProtocol::EncodeChatSendPayload(chatSend, chatSendPayload), "ChatSend encode rejects non-zero reserved");
+		std::vector<uint8_t> truncatedChat = chatSendPayload;
+		if (!truncatedChat.empty()) {
+			truncatedChat.pop_back();
+		}
+		Check(!NetProtocol::DecodeChatSendPayload(Bytes(truncatedChat), decodedChatSend) && !NetProtocol::DecodeChatSendPayload(std::span<const uint8_t>(), decodedChatSend), "ChatSend decode rejects truncated/empty payloads");
+
+		NetProtocol::ChatMessage chatMessage;
+		chatMessage.Scope = static_cast<uint8_t>(NetProtocol::ChatScope::Team);
+		chatMessage.SenderSlot = 3;
+		chatMessage.SenderName = "Client1";
+		chatMessage.Text = "team push";
+		std::vector<uint8_t> chatMessagePayload;
+		NetProtocol::ChatMessage decodedChatMessage;
+		Check(NetProtocol::EncodeChatMessagePayload(chatMessage, chatMessagePayload) && NetProtocol::DecodeChatMessagePayload(Bytes(chatMessagePayload), decodedChatMessage) && decodedChatMessage.Scope == 1 && decodedChatMessage.SenderSlot == 3 && decodedChatMessage.SenderName == "Client1" && decodedChatMessage.Text == "team push", "ChatMessage payload round-trips sender slot/name/scope/text");
+		std::vector<uint8_t> badChatMessagePayload = chatMessagePayload;
+		badChatMessagePayload.pop_back();
+		Check(!NetProtocol::DecodeChatMessagePayload(Bytes(badChatMessagePayload), decodedChatMessage), "ChatMessage decode rejects truncation");
+		badChatMessagePayload = chatMessagePayload;
+		badChatMessagePayload.push_back(0);
+		Check(!NetProtocol::DecodeChatMessagePayload(Bytes(badChatMessagePayload), decodedChatMessage), "ChatMessage decode rejects trailing bytes");
+		chatMessage.SenderSlot = 16;
+		Check(!NetProtocol::EncodeChatMessagePayload(chatMessage, chatMessagePayload), "ChatMessage encode rejects sender slot >= 16");
+		chatMessage.SenderSlot = 1;
+		chatMessage.Text = std::string("\xFF", 1);
+		Check(!NetProtocol::EncodeChatMessagePayload(chatMessage, chatMessagePayload), "ChatMessage encode rejects invalid UTF-8");
+		chatMessage.Text = "ok";
+		chatMessage.SenderName = "";
+		Check(!NetProtocol::EncodeChatMessagePayload(chatMessage, chatMessagePayload), "ChatMessage encode rejects empty sender name");
+
+		NetProtocol::TokenBucketRateLimiter chatLimiter(NetProtocol::c_ChatRateBurst, NetProtocol::c_ChatRatePerSecond);
+		bool chatRateOk = true;
+		for (int index = 0; index < 5; ++index) {
+			chatRateOk = chatRateOk && chatLimiter.Consume(0, 1);
+		}
+		chatRateOk = chatRateOk && !chatLimiter.Consume(0, 1) && !chatLimiter.Consume(199999ULL, 1) && chatLimiter.Consume(200000ULL, 1);
+		Check(chatRateOk, "chat rate limit token bucket enforces burst 5 and refill 5/s");
+
+		NetProtocol::TokenBucketRateLimiter lobbyUpdateLimiter(NetProtocol::c_LobbyUpdateRateBurst, NetProtocol::c_LobbyUpdateRatePerSecond);
+		bool lobbyUpdateRateOk = true;
+		for (int index = 0; index < 10; ++index) {
+			lobbyUpdateRateOk = lobbyUpdateRateOk && lobbyUpdateLimiter.Consume(0, 1);
+		}
+		lobbyUpdateRateOk = lobbyUpdateRateOk && !lobbyUpdateLimiter.Consume(0, 1) && !lobbyUpdateLimiter.Consume(99999ULL, 1) && lobbyUpdateLimiter.Consume(100000ULL, 1);
+		Check(lobbyUpdateRateOk, "lobby update rate limit token bucket enforces burst 10 and refill 10/s");
+
+		Check(NetProtocol::ResolveLobbyColorIndex(0x0000, 3) == 3 && NetProtocol::ResolveLobbyColorIndex(0x0001, 0) == 1 && NetProtocol::ResolveLobbyColorIndex(0x0003, 0) == 2 && NetProtocol::ResolveLobbyColorIndex(0x7FFF, 5) == 15 && NetProtocol::ResolveLobbyColorIndex(0xFFFF, 0) == -1, "ResolveLobbyColorIndex keeps free requests and resolves collisions to lowest free index");
+
+		NetProtocol::LobbyRosterStateMessage roster;
+		roster.Revision = 1;
+		roster.MaxPlayers = 4;
+		roster.TotalSlots = 4;
+		roster.ActivityType = "NetGameActivity";
+		roster.ActivityName = "Net Test";
+		roster.ScenarioName = "Net Test Arena";
+		for (uint8_t slot = 0; slot < 4; ++slot) {
+			NetProtocol::LobbyRosterEntry entry;
+			entry.Slot = slot;
+			entry.Active = true;
+			entry.Human = slot == 0 || slot == 1;
+			entry.Remote = slot == 1;
+			entry.Ready = false;
+			entry.Spectator = false;
+			entry.Team = slot;
+			entry.ColorIndex = slot;
+			entry.PlayerName = slot == 0 ? "Host" : (slot == 1 ? "Client1" : ("AI " + std::to_string(slot + 1)));
+			roster.Roster.push_back(entry);
+		}
+		std::vector<uint8_t> rosterPayload;
+		NetProtocol::LobbyRosterStateMessage decodedRoster;
+		Check(NetProtocol::ValidateLobbyRoster(roster) && NetProtocol::EncodeLobbyRosterPayload(roster, rosterPayload) && NetProtocol::DecodeLobbyRosterPayload(Bytes(rosterPayload), decodedRoster) && decodedRoster.TotalSlots == 4 && decodedRoster.MaxPlayers == 4 && decodedRoster.Revision == 1 && decodedRoster.Roster.size() == 4 && decodedRoster.Roster[1].Remote && decodedRoster.Roster[1].Human && decodedRoster.ActivityName == "Net Test", "LobbyRoster payload round-trips flags/selection/maxPlayers/16-slot-style roster");
+
+		NetProtocol::LobbyRosterStateMessage badRoster = roster;
+		badRoster.Roster[1].Slot = 0;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster) && !NetProtocol::EncodeLobbyRosterPayload(badRoster, rosterPayload), "LobbyRoster validation rejects duplicate slot coverage");
+		badRoster = roster;
+		badRoster.Roster[2].Remote = true;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects remote without human");
+		badRoster = roster;
+		badRoster.Roster[1].Team = 16;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects team >= 16");
+		badRoster = roster;
+		badRoster.Roster[1].PlayerName = std::string(25, 'A');
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects names > 24 UTF-8 bytes");
+		badRoster = roster;
+		badRoster.Roster[1].PlayerName = "   ";
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects whitespace-only player names");
+		badRoster = roster;
+		badRoster.Roster[2].Spectator = true;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects spectator without human");
+		badRoster = roster;
+		badRoster.MaxPlayers = 5;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects totalSlots/maxPlayers mismatch");
+		badRoster = roster;
+		badRoster.Roster[0].Human = false;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects host slot 0 not human");
+		badRoster = roster;
+		badRoster.Roster[0].Remote = true;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects remote host slot 0");
+		badRoster = roster;
+		badRoster.Roster[0].Spectator = true;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects spectator host slot 0");
+		badRoster = roster;
+		badRoster.Roster[0].Active = false;
+		badRoster.Roster[0].Human = false;
+		Check(!NetProtocol::ValidateLobbyRoster(badRoster), "LobbyRoster validation rejects inactive host slot 0");
+
+		std::vector<uint8_t> badRosterPayload = rosterPayload;
+		badRosterPayload[10] = 0x08; // unknown flags bit
+		Check(!NetProtocol::DecodeLobbyRosterPayload(Bytes(badRosterPayload), decodedRoster), "LobbyRoster decode rejects unknown flags");
+		badRosterPayload = rosterPayload;
+		badRosterPayload.pop_back();
+		Check(!NetProtocol::DecodeLobbyRosterPayload(Bytes(badRosterPayload), decodedRoster), "LobbyRoster decode rejects truncation");
+		badRosterPayload = rosterPayload;
+		badRosterPayload.push_back(0);
+		Check(!NetProtocol::DecodeLobbyRosterPayload(Bytes(badRosterPayload), decodedRoster), "LobbyRoster decode rejects trailing bytes");
+		badRosterPayload = rosterPayload;
+		badRosterPayload[0] = 0;
+		Check(!NetProtocol::DecodeLobbyRosterPayload(Bytes(badRosterPayload), decodedRoster), "LobbyRoster decode rejects bad magic");
+
+		NetProtocol::LobbyClientUpdateMessage update;
+		update.RequestedFlags = static_cast<uint8_t>(NetProtocol::c_LobbyUpdateReady | NetProtocol::c_LobbyUpdateTeam | NetProtocol::c_LobbyUpdateColor | NetProtocol::c_LobbyUpdateSpectator | NetProtocol::c_LobbyUpdateName);
+		update.Ready = 1;
+		update.Team = 2;
+		update.ColorIndex = 0; // collides with host slot 0 color 0 -> resolves to lowest free (1)
+		update.Spectator = 0;
+		update.PlayerName = "Client1";
+		std::vector<uint8_t> updatePayload;
+		NetProtocol::LobbyClientUpdateMessage decodedUpdate;
+		Check(NetProtocol::ValidateLobbyClientUpdate(update) && NetProtocol::EncodeLobbyClientUpdatePayload(update, updatePayload) && NetProtocol::DecodeLobbyClientUpdatePayload(Bytes(updatePayload), decodedUpdate) && decodedUpdate.Team == 2 && decodedUpdate.ColorIndex == 0 && decodedUpdate.Ready == 1, "LobbyClientUpdate payload round-trips requested fields");
+
+		NetProtocol::LobbyRosterStateMessage applied = roster;
+		NetProtocol::LobbyErrorReason applyError = NetProtocol::LobbyErrorReason::None;
+		const bool appliedOk = NetProtocol::ApplyLobbyClientUpdate(applied, 1, update, applyError) && applied.Roster[1].ColorIndex == 1 && applied.Roster[1].Team == 2 && applied.Roster[1].Ready && applied.Roster[1].PlayerName == "Client1" && applied.Revision == roster.Revision + 1;
+		Check(appliedOk, "ApplyLobbyClientUpdate applies client fields with color collision resolved to lowest free index and increments revision");
+		applied = roster;
+		update.ColorIndex = 5;
+		Check(NetProtocol::ApplyLobbyClientUpdate(applied, 1, update, applyError) && applied.Roster[1].ColorIndex == 5, "ApplyLobbyClientUpdate keeps a free requested color");
+		applied = roster;
+		update.ColorIndex = 0;
+		Check(!NetProtocol::ApplyLobbyClientUpdate(applied, 2, update, applyError) && applyError == NetProtocol::LobbyErrorReason::InvalidSlot && applied.Revision == roster.Revision, "ApplyLobbyClientUpdate rejects non-human slot without mutating roster");
+		applied = roster;
+		update.Team = 16;
+		Check(!NetProtocol::ValidateLobbyClientUpdate(update) && !NetProtocol::ApplyLobbyClientUpdate(applied, 1, update, applyError) && applied.Roster[1].Team == roster.Roster[1].Team, "ApplyLobbyClientUpdate rejects team >= 16 without mutation");
+		update.Team = 2;
+		update.PlayerName = std::string("\xFF\xFE", 2);
+		Check(!NetProtocol::ValidateLobbyClientUpdate(update), "ValidateLobbyClientUpdate rejects invalid UTF-8 names");
+		update.PlayerName = "Client1";
+		applied = roster;
+		applied.Started = true;
+		Check(!NetProtocol::ApplyLobbyClientUpdate(applied, 1, update, applyError) && applyError == NetProtocol::LobbyErrorReason::AlreadyStarted, "ApplyLobbyClientUpdate rejects changes after start requested (AlreadyStarted)");
+		update.RequestedFlags = 0xFF;
+		Check(!NetProtocol::ValidateLobbyClientUpdate(update), "ValidateLobbyClientUpdate rejects unknown requested flag bits");
+		update.RequestedFlags = 0;
+		update.PlayerName = "";
+		Check(!NetProtocol::ValidateLobbyClientUpdate(update), "ValidateLobbyClientUpdate rejects RequestedFlags == 0");
+		const uint8_t allUpdateFlags = static_cast<uint8_t>(NetProtocol::c_LobbyUpdateReady | NetProtocol::c_LobbyUpdateTeam | NetProtocol::c_LobbyUpdateColor | NetProtocol::c_LobbyUpdateSpectator | NetProtocol::c_LobbyUpdateName);
+		update.RequestedFlags = allUpdateFlags;
+		update.Ready = 1;
+		update.Team = 2;
+		update.ColorIndex = 0;
+		update.Spectator = 0;
+		update.PlayerName = "Client1";
+		applied = roster;
+		Check(!NetProtocol::ApplyLobbyClientUpdate(applied, 0, update, applyError) && applyError == NetProtocol::LobbyErrorReason::InvalidSlot && applied.Revision == roster.Revision && applied.Roster[0].PlayerName == roster.Roster[0].PlayerName, "ApplyLobbyClientUpdate rejects slot 0 host update without host authority");
+		applied = roster;
+		Check(NetProtocol::ApplyLobbyClientUpdate(applied, 0, update, applyError, true) && applied.Revision == roster.Revision + 1 && applied.Roster[0].Team == 2 && applied.Roster[0].PlayerName == "Client1", "ApplyLobbyClientUpdate accepts host-authority slot 0 update");
+		NetProtocol::LobbyClientUpdateMessage noopUpdate;
+		noopUpdate.RequestedFlags = allUpdateFlags;
+		noopUpdate.Ready = roster.Roster[1].Ready ? 1 : 0;
+		noopUpdate.Team = roster.Roster[1].Team;
+		noopUpdate.ColorIndex = roster.Roster[1].ColorIndex;
+		noopUpdate.Spectator = roster.Roster[1].Spectator ? 1 : 0;
+		noopUpdate.PlayerName = roster.Roster[1].PlayerName;
+		applied = roster;
+		Check(NetProtocol::ValidateLobbyClientUpdate(noopUpdate) && NetProtocol::ApplyLobbyClientUpdate(applied, 1, noopUpdate, applyError) && applyError == NetProtocol::LobbyErrorReason::None && applied.Revision == roster.Revision && applied.Roster[1].Team == roster.Roster[1].Team, "ApplyLobbyClientUpdate treats a no-op update as unchanged without revision bump");
+		std::vector<uint8_t> badUpdatePayload = updatePayload;
+		badUpdatePayload.pop_back();
+		Check(!NetProtocol::DecodeLobbyClientUpdatePayload(Bytes(badUpdatePayload), decodedUpdate), "LobbyClientUpdate decode rejects truncation");
+		badUpdatePayload = updatePayload;
+		badUpdatePayload.push_back(0);
+		Check(!NetProtocol::DecodeLobbyClientUpdatePayload(Bytes(badUpdatePayload), decodedUpdate), "LobbyClientUpdate decode rejects trailing bytes");
+
+		NetProtocol::LobbyErrorMessage lobbyError;
+		lobbyError.Reason = NetProtocol::LobbyErrorReason::InvalidTeam;
+		lobbyError.Detail = "bad team";
+		std::vector<uint8_t> lobbyErrorPayload;
+		NetProtocol::LobbyErrorMessage decodedLobbyError;
+		Check(NetProtocol::EncodeLobbyErrorPayload(lobbyError, lobbyErrorPayload) && NetProtocol::DecodeLobbyErrorPayload(Bytes(lobbyErrorPayload), decodedLobbyError) && decodedLobbyError.Reason == NetProtocol::LobbyErrorReason::InvalidTeam && decodedLobbyError.Detail == "bad team", "LobbyError payload round-trips typed reason and detail");
+		std::vector<uint8_t> badLobbyError = lobbyErrorPayload;
+		badLobbyError[6] = 0xFF;
+		Check(!NetProtocol::DecodeLobbyErrorPayload(Bytes(badLobbyError), decodedLobbyError), "LobbyError decode rejects unknown reason");
+		lobbyError.Reason = NetProtocol::LobbyErrorReason::Count;
+		Check(!NetProtocol::EncodeLobbyErrorPayload(lobbyError, lobbyErrorPayload), "LobbyError encode rejects out-of-range reason");
+
+		NetProtocol::DiscoveryResponse discovery;
+		discovery.Flags = 0x01;
+		discovery.PlayerCount = 2;
+		discovery.MaxPlayers = 4;
+		discovery.GamePort = 47600;
+		discovery.GameVersion = c_VersionString;
+		discovery.HostName = "Host";
+		discovery.ActivityType = "NetGameActivity";
+		discovery.ActivityName = "Net Test";
+		discovery.ScenarioName = "Net Test Arena";
+		std::vector<uint8_t> discoveryPayload;
+		NetProtocol::DiscoveryResponse decodedDiscovery;
+		Check(NetProtocol::EncodeDiscoveryResponsePayload(discovery, discoveryPayload) && discoveryPayload.size() <= NetProtocol::c_MaxDiscoveryResponseBytes && NetProtocol::DecodeDiscoveryResponsePayload(Bytes(discoveryPayload), decodedDiscovery) && decodedDiscovery.Flags == 1 && decodedDiscovery.PlayerCount == 2 && decodedDiscovery.MaxPlayers == 4 && decodedDiscovery.GamePort == 47600 && decodedDiscovery.HostName == "Host" && decodedDiscovery.ActivityName == "Net Test" && decodedDiscovery.ModManifestDigest == NetProtocol::ModManifestDigest{}, "DiscoveryResponse payload round-trips bounded host summary");
+		discovery.Flags = 2;
+		Check(!NetProtocol::EncodeDiscoveryResponsePayload(discovery, discoveryPayload), "DiscoveryResponse encode rejects unknown flags");
+		discovery.Flags = 0;
+		discovery.PlayerCount = 5;
+		Check(!NetProtocol::EncodeDiscoveryResponsePayload(discovery, discoveryPayload), "DiscoveryResponse encode rejects playerCount > maxPlayers");
+		discovery.PlayerCount = 1;
+		discovery.GamePort = 0;
+		Check(!NetProtocol::EncodeDiscoveryResponsePayload(discovery, discoveryPayload), "DiscoveryResponse encode rejects zero game port");
+		discovery.GamePort = 47600;
+		Check(NetProtocol::EncodeDiscoveryResponsePayload(discovery, discoveryPayload), "DiscoveryResponse encode accepts valid summary");
+		std::vector<uint8_t> truncatedDiscovery = discoveryPayload;
+		truncatedDiscovery.pop_back();
+		Check(!NetProtocol::DecodeDiscoveryResponsePayload(Bytes(truncatedDiscovery), decodedDiscovery), "DiscoveryResponse decode rejects truncation");
+		std::vector<uint8_t> trailingDiscovery = discoveryPayload;
+		trailingDiscovery.push_back(0);
+		Check(!NetProtocol::DecodeDiscoveryResponsePayload(Bytes(trailingDiscovery), decodedDiscovery), "DiscoveryResponse decode rejects trailing bytes");
+
+		std::vector<uint8_t> queryPacket;
+		NetProtocol::UdpHeader queryHeader;
+		const uint8_t* queryPayload = nullptr;
+		size_t queryPayloadSize = 0;
+		const bool queryOk = NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryQuery), 0x12345678U, nullptr, 0, queryPacket) && NetProtocol::DecodeUdpPacket(Bytes(queryPacket), queryHeader, queryPayload, queryPayloadSize) && queryHeader.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryQuery) && queryHeader.SessionToken == 0x12345678U && queryPayloadSize == 0;
+		Check(queryOk, "DiscoveryQuery UDP packet carries nonce token with empty payload");
+		std::vector<uint8_t> responsePacket;
+		NetProtocol::UdpHeader responseHeader;
+		const bool responsePacketOk = NetProtocol::EncodeUdpPacket(static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryResponse), 0x12345678U, discoveryPayload.data(), discoveryPayload.size(), responsePacket) && NetProtocol::DecodeUdpPacket(Bytes(responsePacket), responseHeader, queryPayload, queryPayloadSize) && responseHeader.Type == static_cast<uint16_t>(NetProtocol::UdpMessageType::DiscoveryResponse) && queryPayloadSize == discoveryPayload.size();
+		Check(responsePacketOk, "DiscoveryResponse UDP packet encodes bounded payload with echoed nonce");
+	}
+
 } // namespace
 
 bool NetSelfTest::Run() {
@@ -1767,6 +2054,7 @@ bool NetSelfTest::Run() {
 	TestUdpBinding();
 	TestFuzzVectors();
 	TestLockstepProtocol();
+	TestPhase6LobbyProtocol();
 	NetSocket::ShutdownSockets();
 	Check(!NetSocket::AreSocketsInitialized(), "socket runtime shuts down cleanly");
 	std::cout << "[netselftest] " << (s_AllPassed ? "ALL CHECKS PASSED" : "FAILED") << "\n";

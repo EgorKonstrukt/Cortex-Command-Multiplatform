@@ -19,6 +19,7 @@ Examples:
 
 import argparse
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -175,15 +176,51 @@ def generate_input_script(path, seed, scenario_name, clients, ticks):
     path.write_text("\n".join(lines) + "\n")
 
 
+def _try_shared_port(port):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        udp.bind(("0.0.0.0", port))
+    except OSError:
+        udp.close()
+        return False
+    tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        tcp.bind(("0.0.0.0", port))
+    except OSError:
+        tcp.close()
+        udp.close()
+        return False
+    tcp.close()
+    udp.close()
+    return True
+
+
 def pick_shared_port():
-    """Picks a loopback port available for both TCP and UDP binds."""
+    """Picks a wildcard port available for both TCP and UDP binds.
+
+    Windows excluded port ranges can reject many ephemeral allocations, so try a fixed safe set and
+    then 256 random candidates across 20000-60000 (UDP bind first, then TCP on the same port).
+    """
+    candidates = [47600, 47700, 47800, 47900, 48000, 48100, 48200, 48300, 48600, 49000, 50000, 51234]
+    for port in candidates:
+        if _try_shared_port(port):
+            return port
+    rng = random.SystemRandom()
+    for _ in range(256):
+        port = rng.randrange(20000, 60001)
+        if _try_shared_port(port):
+            return port
     for _ in range(64):
-        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp.bind(("127.0.0.1", 0))
-        port = tcp.getsockname()[1]
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            udp.bind(("127.0.0.1", port))
+            udp.bind(("0.0.0.0", 0))
+            port = udp.getsockname()[1]
+        except OSError:
+            udp.close()
+            continue
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            tcp.bind(("0.0.0.0", port))
         except OSError:
             tcp.close()
             udp.close()
@@ -191,7 +228,7 @@ def pick_shared_port():
         tcp.close()
         udp.close()
         return port
-    raise RuntimeError("could not find a free shared TCP/UDP loopback port")
+    raise RuntimeError("could not find a free shared TCP/UDP port")
 
 
 def tail(path, limit=2000):

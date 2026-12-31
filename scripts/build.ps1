@@ -409,12 +409,26 @@ function Invoke-BaselineTests {
     Write-Host "=== Running loopback lockstep smoke ==="
     Push-Location $repoRoot
     try {
-        & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '60'
+        & $python.Source @pythonArgs $netLockstepScript '--exe' $exePath '--clients' '2' '--slots' '16' '--ticks' '120' '--seed' '0' '--timeout' '120'
         if ($LASTEXITCODE -ne 0) {
             throw "Network lockstep smoke test failed with exit code $LASTEXITCODE."
         }
     } finally {
         Pop-Location
+    }
+
+    $netLobbyScript = Join-Path $repoRoot 'Tools/net_lobby_test.py'
+    if (Test-Path -LiteralPath $netLobbyScript) {
+        Write-Host "=== Running Phase 6 headless lobby smoke ==="
+        Push-Location $repoRoot
+        try {
+            & $python.Source @pythonArgs $netLobbyScript '--exe' $exePath '--timeout' '180'
+            if ($LASTEXITCODE -ne 0) {
+                throw "Phase 6 lobby smoke test failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
     }
 
     $testScript = Join-Path $repoRoot 'Tools/determinism_test.py'

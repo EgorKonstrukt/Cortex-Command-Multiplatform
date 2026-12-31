@@ -8,6 +8,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #define g_MultiplayerMan MultiplayerMan::Instance()
 
@@ -27,6 +29,7 @@ namespace RTE {
 		std::string ActivityName = "Net Test"; //!< Activity preset name.
 		std::string ScenarioName = "Net Test Arena"; //!< Scenario/scene preset name.
 		uint64_t JoinTimeoutMs = 15000; //!< Lobby join/start timeout in milliseconds.
+		bool LobbyMode = false; //!< Phase 6 manual lobby mode (host start from lobby; deferred scenario selection).
 	};
 
 	/// Per-slot roster metadata exposed to NetGameActivity (no transport types).
@@ -38,6 +41,120 @@ namespace RTE {
 		uint8_t Team = 0;
 		uint8_t ColorIndex = 0;
 		std::string PlayerName;
+	};
+
+	/// Phase 6 high-level lobby/browser state exposed to MultiplayerMenuGUI (no transport types).
+	enum class LobbyState : uint8_t {
+		Idle = 0,
+		Hosting,
+		Joining,
+		InLobby,
+		Starting,
+		InMatch,
+		Error
+	};
+
+	/// Typed lobby/join failure reasons shown to the player.
+	enum class LobbyFailureReason : uint8_t {
+		None = 0,
+		Timeout = 1,
+		VersionMismatch = 2,
+		GameVersionMismatch = 3,
+		ActivityMismatch = 4,
+		ScenarioMismatch = 5,
+		ModMismatch = 6,
+		Full = 7,
+		PasswordRequired = 8,
+		AuthFailed = 9,
+		Refused = 10,
+		ProtocolError = 11,
+		ShuttingDown = 12,
+		HostLost = 13,
+		StartFailed = 14
+	};
+
+	/// One lobby roster slot as rendered by the lobby UI.
+	struct LobbySlotInfo {
+		uint8_t Slot = 0;
+		bool Active = false;
+		bool Human = false;
+		bool Remote = false;
+		bool Ready = false;
+		bool Spectator = false;
+		bool IsLocal = false;
+		bool IsHost = false;
+		uint8_t Team = 0;
+		uint8_t ColorIndex = 0;
+		std::string PlayerName;
+	};
+
+	/// Snapshot of lobby state for polling UI.
+	struct LobbySnapshot {
+		LobbyState State = LobbyState::Idle;
+		bool IsHost = false;
+		bool Started = false;
+		bool MatchRunning = false;
+		bool PasswordRequired = false;
+		uint8_t LocalSlot = 0;
+		uint8_t MaxPlayers = 2;
+		uint8_t TotalSlots = 2;
+		uint32_t Revision = 0;
+		uint32_t RejectedJoins = 0; //!< Number of admission handshakes rejected (Full/PasswordRequired/etc) this lobby session.
+		std::string ActivityType;
+		std::string ActivityName;
+		std::string ScenarioName;
+		std::array<LobbySlotInfo, Players::MaxPlayerCount> Slots{};
+		LobbyFailureReason Failure = LobbyFailureReason::None;
+		std::string ErrorDetail;
+	};
+
+	/// Host lobby setup configuration (password is in memory only; never logged or persisted).
+	/// The GUI leaves Password empty (password protection UI/authentication arrives in Phase 9);
+	/// headless tests and internal API callers may set it to exercise the typed PasswordRequired path.
+	struct LobbyHostConfig {
+		uint16_t Port = 47600;
+		uint8_t MaxPlayers = 16;
+		std::string HostName;
+		std::string Password;
+		std::string ActivityType = "NetGameActivity";
+		std::string ActivityName = "Net Test";
+		std::string ScenarioName = "Net Test Arena";
+	};
+
+	/// Client join configuration.
+	struct LobbyJoinConfig {
+		std::string Address; //!< "ip" or "ip:port".
+		uint16_t DefaultPort = 47600;
+		std::string PlayerName;
+		std::string ActivityType = "NetGameActivity";
+		std::string ActivityName = "Net Test";
+		std::string ScenarioName = "Net Test Arena";
+		uint64_t TimeoutMs = 15000;
+	};
+
+	/// One LAN-discovered host entry.
+	struct DiscoveredHost {
+		std::string Address; //!< Dotted-quad IPv4 source address.
+		uint16_t Port = 0; //!< Host game port.
+		std::string HostName;
+		std::string GameVersion;
+		std::string ActivityType;
+		std::string ActivityName;
+		std::string ScenarioName;
+		uint8_t PlayerCount = 0;
+		uint8_t MaxPlayers = 0;
+		bool PasswordRequired = false;
+		uint64_t LastSeenUs = 0; //!< Internal monotonic timestamp refreshed on each verified response; entries expire after TTL.
+	};
+
+	/// One received chat line.
+	struct NetChatEntry {
+		uint32_t Id = 0;
+		uint8_t Scope = 0; //!< 0 all, 1 team.
+		uint8_t SenderSlot = 0;
+		std::string SenderName;
+		std::string Text;
+		uint32_t Revision = 0;
 	};
 
 	/// Process-wide lockstep session manager. Owns host/client session state, tick scheduling, host-ordered
@@ -169,6 +286,75 @@ namespace RTE {
 		/// @param outLocalSlot Receives the local human slot.
 		/// @return Whether roster data was available.
 		bool GetRoster(std::array<NetRosterEntry, Players::MaxPlayerCount>& outRoster, uint8_t& outTotalSlots, uint8_t& outLocalSlot) const;
+
+#pragma region Phase 6 Lobby API
+		/// Starts hosting a Phase 6 lobby (binds sockets, initializes host roster; host slot 0).
+		bool StartHostingLobby(const LobbyHostConfig& config);
+
+		/// Starts joining a Phase 6 lobby by direct IP/port.
+		bool StartJoiningLobby(const LobbyJoinConfig& config);
+
+		/// Leaves the current lobby/session (host or client), closes sockets and releases locks. Does not mark a fatal error.
+		void LeaveLobby();
+
+		/// Aborts a pending/in-progress lobby start after an Activity launch failure: notifies established peers
+		/// with LobbyError(StartFailed), resets start/match barrier state and leaves a visible Error state.
+		/// In non-lobby (Phase 5) mode this marks a fatal session error.
+		void AbortLobbyStart(const std::string& detail);
+
+		/// Returns whether a lobby/session is currently active (Hosting/Joining/InLobby/Starting/InMatch).
+		bool IsLobbyActive() const;
+
+		/// Normalizes/sanitizes a lobby player name (control stripping, valid UTF-8, <=24 bytes, non-empty).
+		static bool NormalizeLobbyPlayerName(std::string_view input, std::string& outValue);
+
+		/// Starts LAN discovery browsing on the given host port (UDP broadcast + loopback, Android MulticastLock held).
+		void StartDiscovery(uint16_t port);
+
+		/// Stops LAN discovery browsing and releases the Android MulticastLock.
+		void StopDiscovery();
+
+		/// Returns the currently discovered LAN hosts (bounded, deduplicated).
+		std::vector<DiscoveredHost> GetDiscoveredHosts() const;
+
+		/// Clears the discovered hosts list.
+		void ClearDiscoveredHosts();
+
+		/// Gets the current lobby snapshot (host-authoritative roster and state).
+		LobbySnapshot GetLobbySnapshot() const;
+
+		/// Host: updates any lobby slot's authoritative fields (team/color/ready/spectator/name) with color collision resolution.
+		bool HostUpdateLobbySlot(uint8_t slot, uint8_t team, uint8_t colorIndex, bool ready, bool spectator, const std::string& playerName);
+
+		/// Host: converts a non-remote slot to/from AI (host slot 0 is rejected; connected remote humans are rejected).
+		/// AI -> human conversion is unsupported in Phase 6: HostSetLobbySlotIsAI(slot, false) on an AI slot
+		/// returns false and sets a visible LobbyFailure/detail instead of silently succeeding.
+		bool HostSetLobbySlotIsAI(uint8_t slot, bool isAI);
+
+		/// Host: selects the lobby activity/shape (network-compatible validation happens in the menu via PresetMan).
+		bool SetLobbyScenario(const std::string& activityType, const std::string& activityName, const std::string& scenarioName);
+
+		/// Host: requests the start handoff (StartConfig/StartReady/StartAck barrier) from the current lobby roster.
+		bool StartMatchFromLobby();
+
+		/// Local (host direct or client request): updates own lobby slot fields (all fields requested).
+		bool RequestLobbyUpdate(bool ready, uint8_t team, uint8_t colorIndex, bool spectator, const std::string& playerName);
+
+		/// Convenience: updates own ready flag using the current snapshot fields.
+		bool SetLobbyReady(bool ready);
+
+		/// Sends a chat message (scope 0 all, 1 team). Validates 240 UTF-8 bytes/control stripping and enforces local rate limit.
+		bool SendChat(uint8_t scope, const std::string& text);
+
+		/// Gets the bounded chat log.
+		const std::vector<NetChatEntry>& GetChatLog() const;
+
+		/// Gets a monotonically increasing chat revision for UI refresh checks.
+		uint32_t GetChatRevision() const;
+
+		/// Maps a typed failure reason to a short user-visible string.
+		static const char* LobbyFailureReasonText(LobbyFailureReason reason);
+#pragma endregion
 
 		/// Closes sockets/connections and resets session state (called from Main DestroyManagers).
 		void Destroy();

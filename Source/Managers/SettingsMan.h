@@ -8,6 +8,9 @@
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
+#include <vector>
+#include <string>
+#include <cstdint>
 
 #define g_SettingsMan SettingsMan::Instance()
 
@@ -225,8 +228,8 @@ namespace RTE {
 		const std::string& GetPlayerNetworkName() const { return m_PlayerNetworkName; }
 
 		/// Sets the player name that will be used in network multiplayer matches.
-		/// @param newName String with the new player name to use.
-		void SetPlayerNetworkName(const std::string& newName) { m_PlayerNetworkName = newName.empty() ? "Dummy" : newName; }
+		/// Normalizes/sanitizes the name (control stripping, valid UTF-8, <=24 bytes); invalid/empty falls back to "Dummy".
+		void SetPlayerNetworkName(const std::string& newName);
 
 		/// Gets the LAN server address to connect to.
 		/// @return The current LAN server address to connect to.
@@ -267,6 +270,30 @@ namespace RTE {
 		/// Sets whether or not experimental multiplayer speedboosts should be used.
 		/// @param newValue Whether or not experimental multiplayer speedboosts should be used.
 		void SetUseExperimentalMultiplayerSpeedBoosts(bool newValue) { m_UseExperimentalMultiplayerSpeedBoosts = newValue; }
+
+		/// Gets the Phase 6 multiplayer TCP/UDP port (default 47600, valid 1..65535).
+		uint16_t GetMultiplayerPort() const { return m_MultiplayerPort; }
+
+		/// Sets the multiplayer port; 0 or out-of-range values reset to the default 47600.
+		void SetMultiplayerPort(uint16_t newPort) { m_MultiplayerPort = (newPort >= 1 && newPort <= 65535) ? newPort : 47600; }
+
+		/// Gets the persisted multiplayer favorite host:port entries (bounded, sanitized).
+		const std::vector<std::string>& GetMultiplayerFavorites() const { return m_MultiplayerFavorites; }
+
+		/// Adds a favorite host:port entry (sanitized, bounded to 32 entries, deduplicated).
+		bool AddMultiplayerFavorite(const std::string& favorite);
+
+		/// Removes a favorite host:port entry.
+		bool RemoveMultiplayerFavorite(const std::string& favorite);
+
+		/// Clears all favorite host:port entries.
+		void ClearMultiplayerFavorites() { m_MultiplayerFavorites.clear(); }
+
+		/// Gets whether best-effort UPnP/NAT-PMP is enabled (Phase 9 placeholder, default false).
+		bool GetEnableUPnP() const { return m_EnableUPnP; }
+
+		/// Sets whether best-effort UPnP/NAT-PMP is enabled (Phase 9 placeholder).
+		void SetEnableUPnP(bool enable) { m_EnableUPnP = enable; }
 #pragma endregion
 
 #pragma region Editor Settings
@@ -513,6 +540,9 @@ namespace RTE {
 		std::string m_NATServerName; //!< Server name to use when connecting via NAT punch-through service.
 		std::string m_NATServerPassword; //!< Server password to use when connecting via NAT punch-through service.
 		bool m_UseExperimentalMultiplayerSpeedBoosts; //!< Turns on/off code changes from topkek that may speed up multiplayer.
+		uint16_t m_MultiplayerPort; //!< Phase 6 multiplayer TCP/UDP port (default 47600).
+		std::vector<std::string> m_MultiplayerFavorites; //!< Persisted favorite host:port entries.
+		bool m_EnableUPnP; //!< Phase 9 placeholder: best-effort UPnP/NAT-PMP enabled.
 		std::string m_UIFont; //!< Font used for the game UI. Either "Classic", "Inter", or a "System:<path>" entry.
 
 		bool m_AllowSavingToBase; //!< Whether editors will allow to select Base.rte as a module to save in.

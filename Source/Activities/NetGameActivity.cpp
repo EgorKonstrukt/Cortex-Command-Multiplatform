@@ -123,7 +123,28 @@ void NetGameActivity::RefreshNetworkOverlay() {
 	if (!g_MultiplayerMan.IsNetRequested()) {
 		return;
 	}
-	const std::string message = g_MultiplayerMan.GetOverlayMessage();
+	std::string message = g_MultiplayerMan.GetOverlayMessage();
+	const MultiplayerMan::Status status = g_MultiplayerMan.GetStatus();
+	if (status.NetEnabled && status.MatchRunning && !status.FatalError) {
+		std::string statusLine;
+		if (status.RttMicroseconds > 0) {
+			const uint32_t pingMs = (status.RttMicroseconds + 500U) / 1000U;
+			const uint32_t jitterMs = (status.JitterMicroseconds + 500U) / 1000U;
+			statusLine = "ping " + std::to_string(pingMs) + "ms jitter " + std::to_string(jitterMs) + "ms";
+		}
+		if (status.BundlesRejected > 0) {
+			if (!statusLine.empty()) {
+				statusLine += " ";
+			}
+			statusLine += "rejected " + std::to_string(status.BundlesRejected);
+		}
+		if (!statusLine.empty()) {
+			if (!message.empty()) {
+				message += " | ";
+			}
+			message += statusLine;
+		}
+	}
 	if (!message.empty()) {
 		if (message != m_LastOverlayMessage || !m_NetworkOverlayShown) {
 			g_FrameMan.ClearScreenText(0);

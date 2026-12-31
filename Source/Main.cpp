@@ -82,6 +82,7 @@ FILE __iob_func[3] = {*stdin, *stdout, *stderr};
 }
 #endif
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -123,6 +124,11 @@ static bool s_SelfTest = false;
 /// Whether the headless -netselftest command-line hook was requested.
 /// </summary>
 static bool s_NetSelfTest = false;
+
+/// <summary>
+/// Phase 6 headless scripted lobby test role (-net-lobby-test <role>), empty when not requested.
+/// </summary>
+static std::string s_LobbyTestRole;
 
 /// <summary>
 /// Optional file path written when this process reaches the end of main (used by the Android determinism harness).
@@ -330,6 +336,12 @@ void HandleEarlyMainArgs(int argCount, char** argValue) {
 		} else if (currentArg == "-netselftest") {
 			s_NetSelfTest = true;
 			System::EnableHeadlessMode();
+		} else if (currentArg == "-net-lobby-test") {
+			if (lastArg) {
+				missingValue(currentArg);
+			}
+			s_LobbyTestRole = argValue[++i];
+			System::EnableHeadlessMode();
 		} else if (currentArg == "-net-host") {
 			if (s_NetConfig.Enabled && s_NetConfig.Mode == static_cast<uint8_t>(MultiplayerMan::Mode::Client)) {
 				std::cerr << "Cannot combine -net-host and -net-join" << std::endl;
@@ -519,13 +531,13 @@ void PollSDLEvents() {
 				System::SetQuit(true);
 				return;
 			case SDL_EVENT_KEY_DOWN:
-				if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning()) {
+				if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
 				}
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
 			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-				if (sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning()) {
+				if (sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
 				}
 				g_UInputMan.HandleInputEvent(sdlEvent);
@@ -576,6 +588,7 @@ void RunMenuLoop() {
 	g_MenuMan.SetIsInMenuScreen(true);
 	g_UInputMan.DisableKeys(false);
 	g_UInputMan.TrapMousePos(false);
+	s_NetCancelRequested = false;
 
 	while (!System::IsSetToQuit()) {
 		g_WindowMan.ClearBackbuffer();
@@ -588,6 +601,9 @@ void RunMenuLoop() {
 		g_TimerMan.UpdateSim();
 		g_AudioMan.Update();
 		g_MusicMan.Update();
+
+		// Phase 6: drive lobby/discovery networking while in the menu (MultiplayerMenuGUI consumes MultiplayerMan APIs).
+		g_MultiplayerMan.Poll();
 
 		const bool uiScaleChanged = g_SettingsMan.ConsumeUIMenuScaleChanged();
 		if (uiScaleChanged) {
@@ -604,6 +620,23 @@ void RunMenuLoop() {
 		if (g_MenuMan.Update()) {
 			g_UInputMan.EndFrame();
 			break;
+		}
+
+		std::string lobbyActivityType;
+		std::string lobbyActivityName;
+		if (g_MultiplayerMan.ConsumeStartActivityRequest(lobbyActivityType, lobbyActivityName)) {
+			s_NetCancelRequested = false;
+			if (g_ActivityMan.StartActivity(lobbyActivityType, lobbyActivityName) >= 0) {
+				g_UInputMan.EndFrame();
+				break;
+			}
+			const std::string message = "NET ERROR: failed to start activity '" + lobbyActivityType + "' '" + lobbyActivityName + "'";
+			std::cerr << message << std::endl;
+			g_ConsoleMan.PrintString(message);
+			g_ConsoleMan.SetEnabled(true);
+			s_NetActivityStartFailed = true;
+			g_MultiplayerMan.AbortLobbyStart(message);
+			s_NetCancelRequested = false;
 		}
 
 		g_ConsoleMan.Update();
@@ -682,10 +715,12 @@ void RunGameLoop() {
 				if (g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName)) {
 					if (!g_ActivityMan.IsInActivity()) {
 						if (g_ActivityMan.StartActivity(activityType, activityName) < 0) {
-							std::cerr << "NET ERROR: failed to start activity '" << activityType << "' '" << activityName << "'" << std::endl;
-							g_ConsoleMan.PrintString("NET ERROR: failed to start activity '" + activityType + "' '" + activityName + "'");
+							const std::string message = "NET ERROR: failed to start activity '" + activityType + "' '" + activityName + "'";
+							std::cerr << message << std::endl;
+							g_ConsoleMan.PrintString(message);
 							g_ConsoleMan.SetEnabled(true);
 							s_NetActivityStartFailed = true;
+							g_MultiplayerMan.AbortLobbyStart(message);
 							System::SetQuit();
 							netQuitRequested = true;
 						}
@@ -862,6 +897,443 @@ void RunGameLoop() {
 }
 
 /// <summary>
+/// Phase 6 headless scripted lobby end-to-end test (Tools/net_lobby_test.py).
+/// Drives MultiplayerMan public lobby/discovery/chat APIs on loopback without GUI or Data scene loading.
+/// Runs after data modules are loaded (the full main startup path). Roles: host (legacy alias "host-config"),
+/// client, host-password, host-full, client-expect-password, client-expect-full, client-timeout, client-hold.
+/// </summary>
+static bool RunLobbyHeadlessTest(const std::string& role) {
+	using Clock = std::chrono::steady_clock;
+	const auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+	auto waitFor = [&](auto&& predicate, int timeoutMs) -> bool {
+		const auto startTime = Clock::now();
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			if (predicate()) {
+				return true;
+			}
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			sleepMs(5);
+		}
+	};
+	auto runTicks = [&](int tickCount, int timeoutMs) -> bool {
+		int done = 0;
+		const auto startTime = Clock::now();
+		while (done < tickCount) {
+			g_MultiplayerMan.Poll();
+			if (g_MultiplayerMan.IsTickReady()) {
+				if (!g_MultiplayerMan.BeginSimTick()) {
+					return false;
+				}
+				g_MultiplayerMan.OnSimTickCompleted();
+				++done;
+				continue;
+			}
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count();
+			if (elapsed > timeoutMs) {
+				return false;
+			}
+			sleepMs(2);
+		}
+		return true;
+	};
+	auto pass = [&](const std::string& detail) {
+		std::cout << "LOBBY_TEST_PASS " << role << " " << detail << std::endl;
+		return true;
+	};
+	auto fail = [&](const std::string& detail) {
+		std::cout << "LOBBY_TEST_FAIL " << role << " " << detail << std::endl;
+		return false;
+	};
+
+	const std::string defaultName = role.rfind("client", 0) == 0 ? "Client" : "Host";
+	const std::string playerName = s_NetConfig.PlayerName.empty() ? defaultName : s_NetConfig.PlayerName;
+	g_MultiplayerMan.SetLocalInputProvider([](uint32_t, int, PlayerInputFrame& outFrame) { outFrame.Reset(); });
+
+	if (role == "host" || role == "host-config") {
+		// "host-config" is a legacy alias for "host" (kept for compatibility; Tools/net_lobby_test.py uses "host").
+		LobbyHostConfig config;
+		config.Port = s_NetConfig.Port;
+		config.MaxPlayers = std::clamp<uint8_t>(s_NetConfig.Slots, 2, static_cast<uint8_t>(Players::MaxPlayerCount));
+		config.HostName = playerName;
+		config.ActivityType = s_NetConfig.ActivityType;
+		config.ActivityName = s_NetConfig.ActivityName;
+		config.ScenarioName = s_NetConfig.ScenarioName;
+		if (!g_MultiplayerMan.StartHostingLobby(config)) {
+			return fail("StartHostingLobby failed");
+		}
+		const uint8_t expectedClients = s_NetConfig.Humans >= 2 ? static_cast<uint8_t>(s_NetConfig.Humans - 1) : 1;
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
+			        int remoteHumans = 0;
+			        for (const LobbySlotInfo& slot: snapshot.Slots) {
+				        if (slot.Active && slot.Human && slot.Remote) {
+					        ++remoteHumans;
+				        }
+			        }
+			        return remoteHumans >= expectedClients;
+		        },
+		        30000)) {
+			return fail("clients did not join lobby");
+		}
+		LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
+		if (snapshot.TotalSlots > 2) {
+			if (!g_MultiplayerMan.HostSetLobbySlotIsAI(2, true)) {
+				return fail("AI conversion no-op failed");
+			}
+			if (g_MultiplayerMan.HostSetLobbySlotIsAI(2, false)) {
+				return fail("AI to human conversion unexpectedly succeeded");
+			}
+			const LobbySnapshot aiFailureSnapshot = g_MultiplayerMan.GetLobbySnapshot();
+			if (aiFailureSnapshot.Failure == LobbyFailureReason::None || aiFailureSnapshot.ErrorDetail.empty()) {
+				return fail("AI to human conversion failure not visible");
+			}
+			if (!g_MultiplayerMan.HostUpdateLobbySlot(2, 5, 0, true, false, "AI 3")) {
+				return fail("HostUpdateLobbySlot failed");
+			}
+			if (!waitFor(
+			        [&]() {
+				        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+				        return current.Slots[2].Team == 5 && current.Slots[2].ColorIndex == 2;
+			        },
+			        10000)) {
+				return fail("host slot update/color collision not reflected");
+			}
+		}
+		const std::string invalidUtf8("\xFF\xFE", 2);
+		if (g_MultiplayerMan.SendChat(0, invalidUtf8)) {
+			return fail("invalid UTF-8 chat accepted");
+		}
+		if (g_MultiplayerMan.SendChat(0, std::string(241, 'a'))) {
+			return fail("oversized chat accepted");
+		}
+		if (!g_MultiplayerMan.SendChat(0, "host hello")) {
+			return fail("valid host chat rejected");
+		}
+		if (!waitFor(
+		        [&]() {
+			        for (const NetChatEntry& entry: g_MultiplayerMan.GetChatLog()) {
+				        if (entry.SenderSlot >= 1) {
+					        return true;
+				        }
+			        }
+			        return false;
+		        },
+		        15000)) {
+			return fail("client chat not relayed");
+		}
+		// Team chat from the client's team (7) must not leak to the host (team 0).
+		{
+			const auto settleStart = Clock::now();
+			while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - settleStart).count() < 300) {
+				g_MultiplayerMan.Poll();
+				sleepMs(5);
+			}
+			for (const NetChatEntry& entry: g_MultiplayerMan.GetChatLog()) {
+				if (entry.Scope == 1 && entry.SenderSlot >= 1) {
+					return fail("other-team chat leaked to host");
+				}
+			}
+		}
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        return current.Slots[1].Human && current.Slots[1].Team == 7 && current.Slots[1].ColorIndex == 1 && current.Slots[1].Ready;
+		        },
+		        15000)) {
+			return fail("client lobby request not applied");
+		}
+		int burstAccepted = 0;
+		for (int index = 0; index < 6; ++index) {
+			if (g_MultiplayerMan.SendChat(0, "burst")) {
+				++burstAccepted;
+			}
+		}
+		if (burstAccepted >= 6) {
+			return fail("chat rate limit not enforced");
+		}
+		if (!g_MultiplayerMan.StartMatchFromLobby()) {
+			return fail("StartMatchFromLobby failed");
+		}
+		if (!waitFor([&]() { return g_MultiplayerMan.IsMatchRunning(); }, 30000)) {
+			return fail("match did not start");
+		}
+		if (!g_MultiplayerMan.HasRoster()) {
+			return fail("roster missing after start");
+		}
+		if (!runTicks(5, 30000)) {
+			return fail("host lockstep ticks failed");
+		}
+		std::string activityType;
+		std::string activityName;
+		if (!g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName)) {
+			return fail("start activity request missing");
+		}
+		// Bounded post-tick hold so the client can finish and exit before the host closes the session.
+		const auto holdStart = Clock::now();
+		while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - holdStart).count() < 1000) {
+			g_MultiplayerMan.Poll();
+			sleepMs(10);
+		}
+		return pass("ticks=5");
+	}
+
+	if (role == "client") {
+		LobbyJoinConfig config;
+		config.Address = s_NetConfig.JoinHostPort;
+		config.DefaultPort = s_NetConfig.Port;
+		config.PlayerName = playerName;
+		config.ActivityType = s_NetConfig.ActivityType;
+		config.ActivityName = s_NetConfig.ActivityName;
+		config.ScenarioName = s_NetConfig.ScenarioName;
+		config.TimeoutMs = s_NetConfig.JoinTimeoutMs;
+		if (!g_MultiplayerMan.StartJoiningLobby(config)) {
+			return fail("StartJoiningLobby failed");
+		}
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        return current.State == LobbyState::InLobby && !current.Slots[current.LocalSlot].PlayerName.empty();
+		        },
+		        30000)) {
+			return fail("lobby roster not received");
+		}
+		LobbySnapshot snapshot = g_MultiplayerMan.GetLobbySnapshot();
+		if (snapshot.LocalSlot == 0 || snapshot.LocalSlot >= static_cast<uint8_t>(Players::MaxPlayerCount)) {
+			return fail("invalid local slot");
+		}
+		if (snapshot.Slots[snapshot.LocalSlot].ColorIndex == 0) {
+			return fail("host color 0 was not reserved");
+		}
+		if (!g_MultiplayerMan.RequestLobbyUpdate(true, 7, 0, false, playerName)) {
+			return fail("RequestLobbyUpdate failed");
+		}
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        const LobbySlotInfo& local = current.Slots[current.LocalSlot];
+			        return local.Team == 7 && local.ColorIndex == 1 && local.Ready;
+		        },
+		        15000)) {
+			return fail("client lobby request not confirmed by host");
+		}
+		// Sending the identical update again is a no-op: host must not bump revision or rebroadcast.
+		{
+			const uint32_t revisionBefore = g_MultiplayerMan.GetLobbySnapshot().Revision;
+			if (!g_MultiplayerMan.RequestLobbyUpdate(true, 7, 1, false, playerName)) {
+				return fail("no-op RequestLobbyUpdate failed");
+			}
+			const auto noopStart = Clock::now();
+			while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - noopStart).count() < 400) {
+				g_MultiplayerMan.Poll();
+				sleepMs(5);
+			}
+			if (g_MultiplayerMan.GetLobbySnapshot().Revision != revisionBefore) {
+				return fail("no-op lobby update changed roster revision");
+			}
+		}
+		const std::string invalidUtf8("\xFF\xFE", 2);
+		if (g_MultiplayerMan.SendChat(0, invalidUtf8)) {
+			return fail("client invalid UTF-8 chat accepted");
+		}
+		if (!g_MultiplayerMan.SendChat(0, "client hello")) {
+			return fail("client chat send failed");
+		}
+		if (!g_MultiplayerMan.SendChat(1, "team secret")) {
+			return fail("client team chat send failed");
+		}
+		if (!waitFor(
+		        [&]() {
+			        for (const NetChatEntry& entry: g_MultiplayerMan.GetChatLog()) {
+				        if (entry.Scope == 1 && entry.SenderSlot == g_MultiplayerMan.GetLocalSlot() && entry.Text == "team secret") {
+					        return true;
+				        }
+			        }
+			        return false;
+		        },
+		        15000)) {
+			return fail("client team chat not relayed to own team");
+		}
+		if (!waitFor([&]() { return g_MultiplayerMan.IsMatchRunning(); }, 30000)) {
+			return fail("match did not start");
+		}
+		if (!g_MultiplayerMan.HasRoster()) {
+			return fail("roster missing after start");
+		}
+		if (!runTicks(5, 30000)) {
+			return fail("client lockstep ticks failed");
+		}
+		std::string activityType;
+		std::string activityName;
+		g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName);
+		g_MultiplayerMan.Poll();
+		return pass("ticks=5");
+	}
+
+	if (role == "host-password") {
+		LobbyHostConfig config;
+		config.Port = s_NetConfig.Port;
+		config.MaxPlayers = 4;
+		config.HostName = playerName;
+		const char* envPassword = std::getenv("CCCP_LOBBY_TEST_PASSWORD");
+		config.Password = (envPassword && envPassword[0] != '\0') ? envPassword : "LobbyTestLock";
+		if (!g_MultiplayerMan.StartHostingLobby(config)) {
+			return fail("StartHostingLobby failed");
+		}
+		const auto startTime = Clock::now();
+		bool admitted = false;
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			for (const LobbySlotInfo& slot: current.Slots) {
+				if (slot.Remote && slot.Human) {
+					admitted = true;
+				}
+			}
+			if (current.RejectedJoins > 0) {
+				sleepMs(150);
+				g_MultiplayerMan.Poll();
+				break;
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 45000) {
+				break;
+			}
+			sleepMs(10);
+		}
+		const LobbySnapshot finalSnapshot = g_MultiplayerMan.GetLobbySnapshot();
+		if (admitted || finalSnapshot.RejectedJoins == 0) {
+			return fail("password lobby did not reject the client (rejected=" + std::to_string(finalSnapshot.RejectedJoins) + " admitted=" + std::string(admitted ? "1" : "0") + ")");
+		}
+		if (finalSnapshot.State != LobbyState::InLobby && finalSnapshot.State != LobbyState::Hosting) {
+			return fail("password lobby state changed unexpectedly");
+		}
+		if (!finalSnapshot.PasswordRequired) {
+			return fail("password lobby did not advertise PasswordRequired");
+		}
+		return pass("locked");
+	}
+
+	if (role == "client-expect-password" || role == "client-expect-full" || role == "client-timeout") {
+		LobbyJoinConfig config;
+		config.Address = s_NetConfig.JoinHostPort;
+		config.DefaultPort = s_NetConfig.Port;
+		config.PlayerName = playerName;
+		config.TimeoutMs = role == "client-timeout" ? s_NetConfig.JoinTimeoutMs : 5000;
+		if (role == "client-timeout") {
+			config.TimeoutMs = 500;
+		}
+		if (!g_MultiplayerMan.StartJoiningLobby(config)) {
+			// StartJoiningLobby can fail immediately only for malformed input; treat typed failure below.
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			if (role == "client-timeout" && current.State == LobbyState::Error) {
+				return pass("typed-error");
+			}
+			return fail("StartJoiningLobby failed");
+		}
+		const LobbyFailureReason expected = role == "client-expect-password" ? LobbyFailureReason::PasswordRequired : (role == "client-expect-full" ? LobbyFailureReason::Full : LobbyFailureReason::Timeout);
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        return current.State == LobbyState::Error && current.Failure == expected;
+		        },
+		        45000)) {
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			return fail("expected typed failure not observed: state=" + std::to_string(static_cast<int>(current.State)) + " failure=" + std::to_string(static_cast<int>(current.Failure)) + " detail=" + current.ErrorDetail);
+		}
+		return pass("typed-error");
+	}
+
+	if (role == "host-full") {
+		LobbyHostConfig config;
+		config.Port = s_NetConfig.Port;
+		config.MaxPlayers = 2;
+		config.HostName = playerName;
+		if (!g_MultiplayerMan.StartHostingLobby(config)) {
+			return fail("StartHostingLobby failed");
+		}
+		if (!waitFor(
+		        [&]() {
+			        const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			        for (const LobbySlotInfo& slot: current.Slots) {
+				        if (slot.Remote && slot.Human) {
+					        return true;
+				        }
+			        }
+			        return false;
+		        },
+		        45000)) {
+			return fail("first client did not join");
+		}
+		const auto startTime = Clock::now();
+		bool sawRejected = false;
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			if (g_MultiplayerMan.GetLobbySnapshot().RejectedJoins > 0) {
+				sawRejected = true;
+				sleepMs(250);
+				g_MultiplayerMan.Poll();
+				break;
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 45000) {
+				break;
+			}
+			sleepMs(10);
+		}
+		if (!sawRejected) {
+			return fail("full lobby did not reject the extra client");
+		}
+		return pass("full");
+	}
+
+	if (role == "client-hold") {
+		LobbyJoinConfig config;
+		config.Address = s_NetConfig.JoinHostPort;
+		config.DefaultPort = s_NetConfig.Port;
+		config.PlayerName = playerName;
+		config.TimeoutMs = 5000;
+		if (!g_MultiplayerMan.StartJoiningLobby(config)) {
+			return fail("StartJoiningLobby failed");
+		}
+		const auto rosterStartTime = Clock::now();
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			if (current.LocalSlot < static_cast<uint8_t>(Players::MaxPlayerCount) && current.State == LobbyState::InLobby && !current.Slots[current.LocalSlot].PlayerName.empty()) {
+				break;
+			}
+			if (current.State == LobbyState::Error || g_MultiplayerMan.HasFatalError()) {
+				// The host closed (e.g. host-full exited after rejecting the extra client) before the holder
+				// observed the roster: treat this race as the expected host-closed outcome.
+				return pass("host-closed");
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - rosterStartTime).count() > 45000) {
+				return fail("lobby roster not received");
+			}
+			sleepMs(10);
+		}
+		const auto startTime = Clock::now();
+		for (;;) {
+			g_MultiplayerMan.Poll();
+			const LobbySnapshot current = g_MultiplayerMan.GetLobbySnapshot();
+			if (current.State == LobbyState::Error || g_MultiplayerMan.HasFatalError()) {
+				return pass("host-closed");
+			}
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startTime).count() > 20000) {
+				break;
+			}
+			sleepMs(10);
+		}
+		return fail("host did not close");
+	}
+
+	return fail("unknown role");
+}
+
+/// <summary>
 /// Self-invoking lambda that installs exception handlers before Main is executed.
 /// </summary>
 static const bool RTESetExceptionHandlers = []() {
@@ -942,9 +1414,6 @@ int main(int argc, char** argv) {
 
 	if (s_NetSelfTest) {
 		const bool netSelfTestPassed = NetSelfTest::Run();
-#ifdef __ANDROID__
-		ReleaseMulticastLock();
-#endif
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
@@ -958,13 +1427,18 @@ int main(int argc, char** argv) {
 
 	if (s_SelfTest) {
 		const bool selfTestPassed = SelfTest::Run();
-#ifdef __ANDROID__
-		ReleaseMulticastLock();
-#endif
 		DestroyManagers();
 		allegro_exit();
 		SDL_Quit();
 		return selfTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
+
+	if (!s_LobbyTestRole.empty()) {
+		const bool lobbyTestPassed = RunLobbyHeadlessTest(s_LobbyTestRole);
+		DestroyManagers();
+		allegro_exit();
+		SDL_Quit();
+		return lobbyTestPassed ? EXIT_SUCCESS : EXIT_FAILURE;
 	}
 
 	if (!System::IsInExternalModuleValidationMode()) {
@@ -1040,14 +1514,10 @@ int main(int argc, char** argv) {
 
 	DestroyManagers();
 
-#ifdef __ANDROID__
-	ReleaseMulticastLock();
-#endif
-
 	allegro_exit();
 	SDL_Quit();
 
-	const bool netFailed = s_NetActivityStartFailed || (s_NetConfig.Enabled && g_MultiplayerMan.HasFatalError());
+	const bool netFailed = s_NetActivityStartFailed || (g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.HasFatalError());
 	int exitCode = (DeterminismChecker::HasDiverged() || netFailed) ? EXIT_FAILURE : EXIT_SUCCESS;
 	if (!s_CompletionMarkerPath.empty()) {
 		std::ofstream marker(s_CompletionMarkerPath, std::ios::out | std::ios::trunc);

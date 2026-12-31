@@ -9,6 +9,7 @@ sources += files(
 'MainMenuGUI.cpp',
 'MetagameGUI.cpp',
 'ModManagerGUI.cpp',
+'MultiplayerMenuGUI.cpp',
 'ObjectPickerGUI.cpp',
 'PauseMenuGUI.cpp',
 'SaveLoadMenuGUI.cpp',
