@@ -289,6 +289,7 @@ void FrameMan::RebuildHighResHUDResources(bool force) {
 void FrameMan::ApplyHighResHUDSettings() {
 	// An Activity object (running, paused or finished but not yet replaced) can hold GUI screens that cache the high resolution HUD bitmap and screen,
 	// so only rebuild immediately when no Activity exists; otherwise defer until the next safe boundary before an Activity starts.
+	// A paused, resumable Activity keeps its existing HUD resources on resume; the deferred change is applied at the next Activity start.
 	if (g_ActivityMan.GetActivity() != nullptr) {
 		m_HighResHUDSettingsPending = true;
 		return;

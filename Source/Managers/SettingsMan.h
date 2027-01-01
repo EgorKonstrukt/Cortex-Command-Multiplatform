@@ -454,6 +454,71 @@ namespace RTE {
 		/// @param enabled Whether the high resolution HUD overlay should be enabled.
 		void SetHighResHUDEnabled(bool enabled) { m_HighResHUDEnabled = enabled; }
 
+		/// Graphics quality presets in the unified display settings. Changing render scale, frame limit, frosted glass, or high-res HUD switches to Custom; resolution and menu UI scale changes leave the preset unchanged.
+		enum class GraphicsQualityPreset {
+			Performance = 0, //!< 1x render scale, no frosted glass, no high-res HUD, 60 FPS frame limit.
+			Balanced = 1, //!< Platform default: desktop Auto render scale with glass/HUD on, Android 1.5x logical render scale with glass/HUD off; 60 FPS frame limit.
+			High = 2, //!< 2x render scale, frosted glass and high-res HUD on, Display (VSync) frame limit.
+			Custom = 3 //!< User-adjusted values; selecting it leaves all current values unchanged.
+		};
+
+		/// Gets the selected graphics quality preset.
+		/// @return The active graphics quality preset.
+		GraphicsQualityPreset GetGraphicsQuality() const { return m_GraphicsQuality; }
+
+		/// Sets the graphics quality preset without applying any related settings.
+		/// @param preset The graphics quality preset.
+		void SetGraphicsQuality(GraphicsQualityPreset preset) {
+			m_GraphicsQuality = (preset == GraphicsQualityPreset::Performance || preset == GraphicsQualityPreset::Balanced || preset == GraphicsQualityPreset::High || preset == GraphicsQualityPreset::Custom) ? preset : GraphicsQualityPreset::Balanced;
+		}
+
+		/// Gets the canonical Settings.ini string for a graphics quality preset ("Performance", "Balanced", "High", "Custom").
+		/// @param preset The preset to format.
+		/// @return The canonical settings string.
+		static std::string GraphicsQualityToString(GraphicsQualityPreset preset);
+
+		/// Parses a Settings.ini graphics quality string case-insensitively; unknown values map to Balanced.
+		/// @param value The settings value to parse.
+		/// @return The parsed preset.
+		static GraphicsQualityPreset GraphicsQualityFromString(const std::string& value);
+
+		/// Gets the render scale setting (0 = Auto, follows the presentation fit up to 2x; otherwise explicit 1, 1.5, 2, 3, or 4).
+		/// Render scale changes must be applied through WindowMan::ApplyRenderScale so render targets are rebuilt safely.
+		/// @return The render scale setting.
+		float GetRenderScale() const { return m_RenderScale; }
+
+		/// Snaps a render scale setting to the supported values: 0 (Auto), 1, 1.5, 2, 3, or 4.
+		/// Non-positive and NaN values map to Auto (0); positive values clamp to 1..4 and snap to the nearest supported explicit scale
+		/// (ties go to the lower scale).
+		/// @param scale The raw render scale setting.
+		/// @return The normalized render scale setting.
+		static float NormalizeRenderScale(float scale) {
+			if (!(scale > 0.0F)) {
+				return 0.0F;
+			}
+			if (scale >= 4.0F) {
+				return 4.0F;
+			}
+			if (scale <= 1.0F) {
+				return 1.0F;
+			}
+			constexpr float supportedScales[] = {1.0F, 1.5F, 2.0F, 3.0F, 4.0F};
+			float nearestScale = supportedScales[0];
+			float nearestDifference = std::fabs(scale - nearestScale);
+			for (const float candidate: supportedScales) {
+				const float difference = std::fabs(scale - candidate);
+				if (difference < nearestDifference) {
+					nearestDifference = difference;
+					nearestScale = candidate;
+				}
+			}
+			return nearestScale;
+		}
+
+		/// Sets the render scale setting. Non-positive and NaN values mean Auto (0); explicit values snap to the nearest supported scale (1, 1.5, 2, 3, or 4).
+		/// @param scale The new render scale setting.
+		void SetRenderScale(float scale) { m_RenderScale = NormalizeRenderScale(scale); }
+
 		/// Gets the desktop menu UI scale multiplier (0.65..1.25).
 		float GetUIMenuScale() const { return m_UIMenuScale; }
 
@@ -613,6 +678,9 @@ namespace RTE {
 		bool m_UIFrostedGlass; //!< Whether menus use the frosted glass blur effect.
 		FrameLimitMode m_FrameLimitMode; //!< Render pacing mode (authoritative over legacy m_EnableVSync).
 		bool m_HighResHUDEnabled; //!< Whether the high resolution 32bpp HUD overlay is enabled (desktop default on, Android default off).
+		GraphicsQualityPreset m_GraphicsQuality; //!< Selected graphics quality preset (default Balanced).
+		bool m_GraphicsQualityPropertyLoaded{false}; //!< Whether the GraphicsQuality property was present in the loaded Settings.ini (missing key migrates to Custom).
+		float m_RenderScale; //!< Render scale setting: 0 = Auto (desktop default), otherwise one of 1, 1.5, 2, 3, 4 (Android default 1.5).
 		float m_UIMenuScale; //!< Desktop unified menu UI scale multiplier.
 		bool m_UIMenuScaleChanged; //!< Whether the UI scale changed and menus need to be rebuilt.
 		bool m_ReopenSettingsAfterUIReload{false}; //!< Whether the rebuilt menu UI should reopen the Settings screen.

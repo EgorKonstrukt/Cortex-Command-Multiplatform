@@ -14,6 +14,9 @@
 #include "System.h"
 #include "Profiler.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "GLCheck.h"
 #include <SDL3/SDL.h>
 #include "GLHeader.h"
@@ -95,7 +98,7 @@ void WindowMan::Clear() {
 	m_CanMultiDisplayFullscreen = false;
 	m_DisplayArrangmentLeftMostDisplayIndex = -1;
 	m_DisplayArrangementLeftMostOffset = 0;
-	m_DisplayArrangementLeftMostOffset = 0;
+	m_DisplayArrangementTopMostOffset = 0;
 
 	m_PrimaryWindowDisplayIndex = 0;
 	m_PrimaryWindowDisplayWidth = 0;
@@ -113,6 +116,7 @@ void WindowMan::Clear() {
 	m_RenderResX = c_DefaultResX;
 	m_RenderResY = c_DefaultResY;
 	m_RenderScale = 1.0F;
+	m_RenderScaleSetting = 0.0F;
 	m_ViewportLeftOffset = 0;
 	m_ViewportTopOffset = 0;
 }
@@ -145,6 +149,9 @@ void WindowMan::Destroy() {
 }
 
 void WindowMan::Initialize() {
+	// Loaded from SettingsMan before WindowMan initializes; 0 = Auto (follows presentation fit up to 2x), otherwise explicit scale.
+	m_RenderScaleSetting = g_SettingsMan.GetRenderScale();
+
 	SDL_free(SDL_GetDisplays(&m_NumDisplays));
 
 	m_PrimaryWindowDisplayIndex = SDL_GetPrimaryDisplay();
@@ -348,18 +355,97 @@ void WindowMan::InitializeOpenGL() {
 	SetShapesTexture(shapesTexture, {0.0f, 0.0f, 1.0f, 1.0f});
 }
 
+bool WindowMan::CanRebuildRenderTargets() const {
+	if (g_ActivityMan.IsInActivity()) {
+		return false;
+	}
+	const Activity* activity = g_ActivityMan.GetActivity();
+	return activity == nullptr || activity->IsOver();
+}
+
+float WindowMan::ResolveRenderScale() const {
+	if (m_RenderScaleSetting > 0.0F) {
+		return std::clamp(m_RenderScaleSetting, 1.0F, 4.0F);
+	}
+
+	// Auto: follow the presentation fit of the game canvas, capped at 2x to bound memory use. Multi-display fullscreen presents the
+	// canvas across the combined display arrangement (m_MaxResX x m_MaxResY), so the fit must be computed from that combined size
+	// instead of the primary window's single display; this also covers the pending state during Initialize, before
+	// ChangeResolutionToMultiDisplayFullscreen creates the additional windows. Single-display presentation uses the primary window's
+	// pixel size directly (the same letterboxed fit as SetViewportLetterboxed), because CreateBackBufferTexture runs before
+	// SetViewportLetterboxed during Initialize. Deliberate resolution applies and explicit render-scale applies (including
+	// re-selecting Auto) re-resolve it; single-display live window resizes and fullscreen toggles stay render-neutral; switching
+	// multi-display fullscreen re-resolves Auto only when no non-ended Activity exists.
+	const bool multiDisplayFullscreen = !m_MultiDisplayWindows.empty() || FullyCoversAllDisplays();
+	float presentationFit = 0.0F;
+	if (multiDisplayFullscreen) {
+		if (m_MaxResX > 0 && m_MaxResY > 0 && m_ResX > 0 && m_ResY > 0) {
+			const double aspectRatio = m_ResX / static_cast<double>(m_ResY);
+			int width = m_MaxResX;
+			int height = static_cast<int>(m_MaxResX / aspectRatio + 0.5);
+			if (height > m_MaxResY) {
+				height = m_MaxResY;
+				width = static_cast<int>(height * aspectRatio + 0.5);
+			}
+			presentationFit = width / static_cast<float>(m_ResX);
+		}
+	} else if (m_PrimaryWindow) {
+		int windowW = 0;
+		int windowH = 0;
+		SDL_GetWindowSizeInPixels(m_PrimaryWindow.get(), &windowW, &windowH);
+		if (windowW > 0 && windowH > 0 && m_ResX > 0 && m_ResY > 0) {
+			const double aspectRatio = m_ResX / static_cast<double>(m_ResY);
+			int width = windowW;
+			int height = static_cast<int>(windowW / aspectRatio + 0.5);
+			if (height > windowH) {
+				height = windowH;
+				width = static_cast<int>(height * aspectRatio + 0.5);
+			}
+			presentationFit = width / static_cast<float>(m_ResX);
+		}
+	}
+	if (presentationFit <= 0.0F) {
+		presentationFit = m_ResMultiplier;
+	}
+	return std::clamp(presentationFit, 1.0F, 2.0F);
+}
+
+bool WindowMan::ApplyRenderScale(float setting) {
+	// Render target rebuilds are only safe when no Activity exists that could still hold GUI resources caching render/HUD buffers
+	// (the Display tab is hidden in pause for this reason); see CanRebuildRenderTargets.
+	if (!m_PrimaryWindow || !m_GLContext || !CanRebuildRenderTargets() || m_ResX <= 0 || m_ResY <= 0) {
+		return false;
+	}
+	const float normalizedSetting = SettingsMan::NormalizeRenderScale(setting);
+
+	m_RenderScaleSetting = normalizedSetting;
+	g_SettingsMan.SetRenderScale(normalizedSetting);
+
+	// Skip the rebuild when the resolved render scale and render dimensions are already in effect (for example when a preset only changes glass/HUD/frame limit, or Auto resolves to the current explicit scale).
+	const float resolvedScale = ResolveRenderScale();
+	const int resolvedResX = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResX) * resolvedScale)));
+	const int resolvedResY = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResY) * resolvedScale)));
+	if (m_ScreenBuffer && m_CompositeBuffer && resolvedScale == m_RenderScale && resolvedResX == m_RenderResX && resolvedResY == m_RenderResY) {
+		return true;
+	}
+
+	// Multi-display fullscreen can leave another window's context current, so make the primary context current before rebuilding GL resources.
+	SDL_GL_MakeCurrent(m_PrimaryWindow.get(), m_GLContext.get());
+	CreateBackBufferTexture();
+	g_FrameMan.CreateBackBuffers();
+	g_PostProcessMan.CreateGLBackBuffers();
+	// Lets RunMenuLoop rebuild menus/console/loading splash on the next update, matching the ChangeResolution flow.
+	m_ResolutionChanged = true;
+	return true;
+}
+
 void WindowMan::CreateBackBufferTexture() {
-	// Render the whole game frame at a higher pixel resolution than the logical game resolution, so nothing has to be
-	// upscaled at the very end. The scale is kept integral to keep pixel art perfectly regular.
-	const float requestedScale = std::max(1.0F, m_ResMultiplier);
-	const float integralScale = std::max(1.0F, std::floor(requestedScale + 0.001F));
-	m_RenderScale = std::min(integralScale, 4.0F);
+	// Render the whole game frame at the resolved render scale, independent of the presentation window fit (m_ResMultiplier).
+	// Fractional scales (such as 1.5x) are supported; explicit settings snap to 1/1.5/2/3/4 and Auto resolves to 1..2.
+	m_RenderScale = ResolveRenderScale();
 	m_RenderResX = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResX) * m_RenderScale)));
 	m_RenderResY = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResY) * m_RenderScale)));
 
-	if (m_ScreenBuffer) {
-		GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
-	}
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
 	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
 	m_CompositeBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
@@ -727,6 +813,14 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 		if (!newResFullyCoversAllDisplays) {
 			m_ResolutionChanged = true;
 			SetViewportLetterboxed();
+			CreateBackBufferTexture();
+			g_FrameMan.CreateBackBuffers();
+			g_PostProcessMan.CreateGLBackBuffers();
+		} else if (!recoveredToPreviousSettings && m_RenderScaleSetting <= 0.0F && ResolveRenderScale() != m_RenderScale && CanRebuildRenderTargets()) {
+			// Multi-display fullscreen keeps the logical resolution, but Auto follows the combined multi-display presentation fit,
+			// so switching into it can change the resolved render scale even without a logical resolution change. While a non-ended
+			// Activity exists, skip the rebuild (render targets stay unchanged; Auto re-resolves on the next allowed apply).
+			m_ResolutionChanged = true;
 			CreateBackBufferTexture();
 			g_FrameMan.CreateBackBuffers();
 			g_PostProcessMan.CreateGLBackBuffers();

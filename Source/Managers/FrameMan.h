@@ -59,6 +59,8 @@ namespace RTE {
 
 		/// Applies a changed high resolution HUD setting by rebuilding only the high resolution HUD resources (HUD bitmap, screen, fonts and scale), leaving the back buffers and standard GUI fonts untouched.
 		/// Applied immediately when no Activity object is loaded; otherwise deferred until the next safe boundary before an Activity starts (see ApplyPendingHighResHUDSettings).
+		/// When a paused, resumable Activity exists the change is deferred and applied at the next Activity start: resuming keeps the
+		/// existing HUD resources, so Activity GUIs that cache the HUD bitmap/screen stay valid by design.
 		void ApplyHighResHUDSettings();
 
 		/// Applies a deferred high resolution HUD setting rebuild.

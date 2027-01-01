@@ -30,6 +30,30 @@
 
 using namespace RTE;
 
+namespace {
+	// Render scale combo options: index 0 is Auto (0), the rest are explicit scales.
+	constexpr float c_RenderScaleOptions[] = {0.0F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F};
+	constexpr int c_RenderScaleOptionCount = static_cast<int>(sizeof(c_RenderScaleOptions) / sizeof(c_RenderScaleOptions[0]));
+
+	int RenderScaleSettingToComboIndex(float setting) {
+		if (setting <= 0.0F) {
+			return 0;
+		}
+		int bestIndex = 1;
+		float bestDifference = 1.0e9F;
+		for (int i = 1; i < c_RenderScaleOptionCount; ++i) {
+			const float difference = std::fabs(c_RenderScaleOptions[i] - setting);
+			if (difference < bestDifference) {
+				bestDifference = difference;
+				bestIndex = i;
+			}
+		}
+		return bestIndex;
+	}
+
+	constexpr int c_GraphicsQualityOptionCount = 4;
+} // namespace
+
 SettingsGUI::SettingsGUI(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool createForPauseMenu) {
 	m_AndroidPauseSettings = createForPauseMenu;
 	m_GUIControlManager = std::make_unique<GUIControlManager>();
@@ -229,16 +253,21 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	displayTitle->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(4.0F));
 	displayTitle->Resize(TouchUI::S(868.0F), TouchUI::S(44.0F));
 
+	const float leftColumnX = 20.0F;
+	const float leftColumnWidth = 420.0F;
+	const float rightColumnX = 452.0F;
+	const float rightColumnWidth = 416.0F;
+
 	GUILabel* resolutionLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidResolutionLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(resolutionLabel, "Failed to create Android resolution label");
-	resolutionLabel->SetText("Render resolution");
-	resolutionLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(54.0F));
-	resolutionLabel->Resize(TouchUI::S(840.0F), TouchUI::S(30.0F));
+	resolutionLabel->SetText(UI::IsTouchInterface() ? "Logical resolution" : "Window resolution");
+	resolutionLabel->Move(contentX + TouchUI::S(leftColumnX), contentY + TouchUI::S(54.0F));
+	resolutionLabel->Resize(TouchUI::S(leftColumnWidth), TouchUI::S(30.0F));
 
 	m_AndroidResolutionCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidResolutionCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(m_AndroidResolutionCombo, "Failed to create Android resolution combo box");
-	m_AndroidResolutionCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(86.0F));
-	m_AndroidResolutionCombo->Resize(TouchUI::S(840.0F), TouchUI::S(44.0F));
+	m_AndroidResolutionCombo->Move(contentX + TouchUI::S(leftColumnX), contentY + TouchUI::S(86.0F));
+	m_AndroidResolutionCombo->Resize(TouchUI::S(leftColumnWidth), TouchUI::S(44.0F));
 	m_AndroidResolutionCombo->SetDropHeight(TouchUI::S(300.0F));
 	m_AndroidResolutionCombo->SetDropDownStyle(GUIComboBox::DropDownList);
 
@@ -283,22 +312,60 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	}
 	m_AndroidResolutionCombo->SetSelectedIndex(selectedResolutionIndex);
 
+	GUILabel* graphicsQualityLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidGraphicsQualityLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(graphicsQualityLabel, "Failed to create graphics quality label");
+	graphicsQualityLabel->SetText("Graphics quality");
+	graphicsQualityLabel->Move(contentX + TouchUI::S(rightColumnX), contentY + TouchUI::S(54.0F));
+	graphicsQualityLabel->Resize(TouchUI::S(rightColumnWidth), TouchUI::S(30.0F));
+
+	m_AndroidGraphicsQualityCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidGraphicsQualityCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidGraphicsQualityCombo, "Failed to create graphics quality combo box");
+	m_AndroidGraphicsQualityCombo->Move(contentX + TouchUI::S(rightColumnX), contentY + TouchUI::S(86.0F));
+	m_AndroidGraphicsQualityCombo->Resize(TouchUI::S(rightColumnWidth), TouchUI::S(44.0F));
+	m_AndroidGraphicsQualityCombo->SetDropHeight(TouchUI::S(220.0F));
+	m_AndroidGraphicsQualityCombo->SetDropDownStyle(GUIComboBox::DropDownList);
+	m_AndroidGraphicsQualityCombo->AddItem("Performance");
+	m_AndroidGraphicsQualityCombo->AddItem("Balanced");
+	m_AndroidGraphicsQualityCombo->AddItem("High");
+	m_AndroidGraphicsQualityCombo->AddItem("Custom");
+	m_AndroidGraphicsQualityCombo->SetSelectedIndex(static_cast<int>(g_SettingsMan.GetGraphicsQuality()));
+
 	GUILabel* frameLimitLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidFrameLimitLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(frameLimitLabel, "Failed to create Android frame limit label");
 	frameLimitLabel->SetText("Frame limit");
-	frameLimitLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(138.0F));
-	frameLimitLabel->Resize(TouchUI::S(840.0F), TouchUI::S(30.0F));
+	frameLimitLabel->Move(contentX + TouchUI::S(leftColumnX), contentY + TouchUI::S(138.0F));
+	frameLimitLabel->Resize(TouchUI::S(leftColumnWidth), TouchUI::S(30.0F));
 
 	m_AndroidFrameLimitCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidFrameLimitCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(m_AndroidFrameLimitCombo, "Failed to create Android frame limit combo box");
-	m_AndroidFrameLimitCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(170.0F));
-	m_AndroidFrameLimitCombo->Resize(TouchUI::S(840.0F), TouchUI::S(44.0F));
+	m_AndroidFrameLimitCombo->Move(contentX + TouchUI::S(leftColumnX), contentY + TouchUI::S(170.0F));
+	m_AndroidFrameLimitCombo->Resize(TouchUI::S(leftColumnWidth), TouchUI::S(44.0F));
 	m_AndroidFrameLimitCombo->SetDropHeight(TouchUI::S(160.0F));
 	m_AndroidFrameLimitCombo->SetDropDownStyle(GUIComboBox::DropDownList);
 	m_AndroidFrameLimitCombo->AddItem("60 FPS");
 	m_AndroidFrameLimitCombo->AddItem("Display (VSync)");
 	m_AndroidFrameLimitCombo->AddItem("Unlimited");
 	m_AndroidFrameLimitCombo->SetSelectedIndex(static_cast<int>(g_SettingsMan.GetFrameLimitMode()));
+
+	GUILabel* renderScaleLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidRenderScaleLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(renderScaleLabel, "Failed to create render scale label");
+	renderScaleLabel->SetText("Render scale");
+	renderScaleLabel->Move(contentX + TouchUI::S(rightColumnX), contentY + TouchUI::S(138.0F));
+	renderScaleLabel->Resize(TouchUI::S(rightColumnWidth), TouchUI::S(30.0F));
+
+	m_AndroidRenderScaleCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidRenderScaleCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidRenderScaleCombo, "Failed to create render scale combo box");
+	m_AndroidRenderScaleCombo->Move(contentX + TouchUI::S(rightColumnX), contentY + TouchUI::S(170.0F));
+	m_AndroidRenderScaleCombo->Resize(TouchUI::S(rightColumnWidth), TouchUI::S(44.0F));
+	m_AndroidRenderScaleCombo->SetDropHeight(TouchUI::S(300.0F));
+	m_AndroidRenderScaleCombo->SetDropDownStyle(GUIComboBox::DropDownList);
+	m_AndroidRenderScaleCombo->AddItem("Auto (up to 2x)");
+	m_AndroidRenderScaleCombo->AddItem("1.0x");
+	m_AndroidRenderScaleCombo->AddItem("1.5x");
+	m_AndroidRenderScaleCombo->AddItem("2.0x");
+	m_AndroidRenderScaleCombo->AddItem("3.0x");
+	m_AndroidRenderScaleCombo->AddItem("4.0x");
+	m_AndroidRenderScaleCombo->SetSelectedIndex(RenderScaleSettingToComboIndex(g_SettingsMan.GetRenderScale()));
 
 	m_AndroidFrostedGlassCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidFrostedGlassCheckbox", "CHECKBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(m_AndroidFrostedGlassCheckbox, "Failed to create Android frosted glass checkbox");
@@ -341,8 +408,8 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	RTEAssert(displayNote, "Failed to create Android display note");
 	displayNote->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
 	displayNote->SetText(UI::IsTouchInterface()
-	                         ? "The game renders UI text, HUD and the 3D frame at full screen resolution.\nHigh-res HUD applies above 1x render scale only (off by default on Android, max 2x).\nFrame limit 60 caps rendering at 60 FPS; Display uses VSync; Unlimited runs uncapped.\nFrosted glass blurs the scene behind menu panels on the GPU."
-	                         : "The unified glass UI scales cleanly with the menu UI scale setting.\nRender multiplier raises the render scale; high-res HUD applies above 1x only (max 2x).\nFrame limit 60 caps rendering at 60 FPS; Display uses VSync; Unlimited runs uncapped.\nFrosted glass blurs the scene behind menu panels on the GPU.");
+	                         ? "Logical resolution sets the game canvas; render scale sets internal pixels per canvas pixel.\nQuality presets: Performance 1x, Balanced 1.5x, High 2x; they also set glass, HUD and frame limit.\nChanging render scale, frame limit, frosted glass, or high-res HUD selects Custom; Auto follows the window up to 2x.\nFrosted glass blurs menus; high-res HUD applies above 1x; frame limit 60 caps FPS."
+	                         : "Window resolution sets the presentation window size; render scale sets internal render pixels.\nQuality presets: Performance 1x, Balanced Auto, High 2x; they also set glass, HUD and frame limit.\nChanging render scale, frame limit, frosted glass, or high-res HUD selects Custom; Auto follows the window size up to 2x.\nFrosted glass blurs menus; high-res HUD applies above 1x; frame limit 60 caps FPS.");
 	displayNote->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(displayNoteY));
 	displayNote->Resize(TouchUI::S(840.0F), TouchUI::S(100.0F));
 
@@ -458,6 +525,85 @@ void SettingsGUI::UpdateAndroidTouchValueLabels() {
 	}
 }
 
+void SettingsGUI::RefreshDisplaySettingsControls() {
+	if (m_AndroidFrameLimitCombo) {
+		m_AndroidFrameLimitCombo->SetSelectedIndex(static_cast<int>(g_SettingsMan.GetFrameLimitMode()));
+	}
+	if (m_AndroidGraphicsQualityCombo) {
+		m_AndroidGraphicsQualityCombo->SetSelectedIndex(static_cast<int>(g_SettingsMan.GetGraphicsQuality()));
+	}
+	if (m_AndroidRenderScaleCombo) {
+		m_AndroidRenderScaleCombo->SetSelectedIndex(RenderScaleSettingToComboIndex(g_SettingsMan.GetRenderScale()));
+	}
+	if (m_AndroidFrostedGlassCheckbox) {
+		m_AndroidFrostedGlassCheckbox->SetCheck(g_SettingsMan.GetUIFrostedGlassEnabled() ? 1 : 0);
+	}
+	if (m_AndroidHighResHudCheckbox) {
+		m_AndroidHighResHudCheckbox->SetCheck(g_SettingsMan.GetHighResHUDEnabled() ? 1 : 0);
+	}
+}
+
+void SettingsGUI::ApplyGraphicsQualityPreset(SettingsMan::GraphicsQualityPreset preset) {
+	if (preset == SettingsMan::GraphicsQualityPreset::Custom) {
+		// Custom keeps the current values untouched.
+		g_SettingsMan.SetGraphicsQuality(preset);
+		g_SettingsMan.UpdateSettingsFile();
+		RefreshDisplaySettingsControls();
+		return;
+	}
+
+	float renderScale = 0.0F;
+	bool frostedGlass = false;
+	bool highResHud = false;
+	SettingsMan::FrameLimitMode frameLimit = SettingsMan::FrameLimit60;
+	if (preset == SettingsMan::GraphicsQualityPreset::Performance) {
+		renderScale = 1.0F;
+		frostedGlass = false;
+		highResHud = false;
+		frameLimit = SettingsMan::FrameLimit60;
+	} else if (preset == SettingsMan::GraphicsQualityPreset::Balanced) {
+#ifdef __ANDROID__
+		renderScale = 1.5F;
+		frostedGlass = false;
+		highResHud = false;
+#else
+		renderScale = 0.0F;
+		frostedGlass = true;
+		highResHud = true;
+#endif
+		frameLimit = SettingsMan::FrameLimit60;
+	} else if (preset == SettingsMan::GraphicsQualityPreset::High) {
+		renderScale = 2.0F;
+		frostedGlass = true;
+		highResHud = true;
+		frameLimit = SettingsMan::FrameLimitDisplay;
+	}
+
+	// Render scale is the only part that can be refused (while a non-ended Activity exists); the Display tab is hidden in pause.
+	// Set the dependent display values first so the render-target rebuild inside ApplyRenderScale already builds the high-resolution
+	// HUD with the new values, then roll all of them back atomically if the render scale is refused.
+	const bool previousFrostedGlass = g_SettingsMan.GetUIFrostedGlassEnabled();
+	const bool previousHighResHud = g_SettingsMan.GetHighResHUDEnabled();
+	const SettingsMan::FrameLimitMode previousFrameLimit = g_SettingsMan.GetFrameLimitMode();
+	g_SettingsMan.SetUIFrostedGlassEnabled(frostedGlass);
+	g_SettingsMan.SetHighResHUDEnabled(highResHud);
+	g_SettingsMan.SetFrameLimitMode(frameLimit);
+	if (!g_WindowMan.ApplyRenderScale(renderScale)) {
+		g_SettingsMan.SetUIFrostedGlassEnabled(previousFrostedGlass);
+		g_SettingsMan.SetHighResHUDEnabled(previousHighResHud);
+		g_SettingsMan.SetFrameLimitMode(previousFrameLimit);
+		RefreshDisplaySettingsControls();
+		return;
+	}
+	g_SettingsMan.SetGraphicsQuality(preset);
+	g_WindowMan.ApplySwapInterval();
+	// When ApplyRenderScale rebuilt the back buffers it already rebuilt the high-resolution HUD with the new settings;
+	// otherwise this applies the changed HUD setting immediately (or defers it safely while an Activity exists).
+	g_FrameMan.ApplyHighResHUDSettings();
+	g_SettingsMan.UpdateSettingsFile();
+	RefreshDisplaySettingsControls();
+}
+
 GUICollectionBox* SettingsGUI::GetAndroidContentBox(SettingsMenuScreen screen) const {
 	switch (screen) {
 		case SettingsMenuScreen::VideoSettingsMenu:
@@ -492,6 +638,7 @@ void SettingsGUI::ApplyAndroidTabImmediate(SettingsMenuScreen activeMenu) {
 				m_AndroidDisplayBox->SetVisible(true);
 				m_AndroidDisplayBox->SetEnabled(true);
 			}
+			RefreshDisplaySettingsControls();
 			break;
 		case SettingsMenuScreen::AudioSettingsMenu:
 			m_AudioSettingsMenu->SetEnabled(true);
@@ -590,6 +737,17 @@ bool SettingsGUI::HandleAndroidTouchEvent(GUIEvent& guiEvent) {
 				const AndroidResolutionOption& option = m_AndroidResolutionOptions[index];
 				const int currentMultiplier = std::max(1, static_cast<int>(std::lround(g_WindowMan.GetResMultiplier())));
 				if (option.Width != g_WindowMan.GetResX() || option.Height != g_WindowMan.GetResY() || option.Scale != currentMultiplier) {
+					if (!g_WindowMan.CanRebuildRenderTargets()) {
+						// Resolution changes rebuild render targets and are refused while a non-ended Activity exists; restore the current selection.
+						for (size_t i = 0; i < m_AndroidResolutionOptions.size(); ++i) {
+							const AndroidResolutionOption& currentOption = m_AndroidResolutionOptions[i];
+							if (currentOption.Width == g_WindowMan.GetResX() && currentOption.Height == g_WindowMan.GetResY() && currentOption.Scale == currentMultiplier) {
+								m_AndroidResolutionCombo->SetSelectedIndex(static_cast<int>(i));
+								break;
+							}
+						}
+						return true;
+					}
 					const bool fullscreen = UI::IsTouchInterface() ? true : g_WindowMan.IsFullscreen();
 					g_WindowMan.ChangeResolution(option.Width, option.Height, static_cast<float>(option.Scale), fullscreen, false);
 					g_SettingsMan.UpdateSettingsFile();
@@ -597,23 +755,68 @@ bool SettingsGUI::HandleAndroidTouchEvent(GUIEvent& guiEvent) {
 			}
 			return true;
 		}
+		if (guiEvent.GetControl() == m_AndroidGraphicsQualityCombo && guiEvent.GetMsg() == GUIComboBox::Closed) {
+			const int index = std::clamp(m_AndroidGraphicsQualityCombo->GetSelectedIndex(), 0, c_GraphicsQualityOptionCount - 1);
+			const SettingsMan::GraphicsQualityPreset preset = static_cast<SettingsMan::GraphicsQualityPreset>(index);
+			if (preset != g_SettingsMan.GetGraphicsQuality()) {
+				ApplyGraphicsQualityPreset(preset);
+			} else {
+				RefreshDisplaySettingsControls();
+			}
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidRenderScaleCombo && guiEvent.GetMsg() == GUIComboBox::Closed) {
+			const int index = std::clamp(m_AndroidRenderScaleCombo->GetSelectedIndex(), 0, c_RenderScaleOptionCount - 1);
+			const float scale = c_RenderScaleOptions[index];
+			const float storedScale = g_SettingsMan.GetRenderScale();
+			// Explicitly re-selecting Auto re-resolves the render scale from the current presentation fit (e.g. after a live
+			// window resize/fullscreen toggle), even though the stored setting is already Auto (0).
+			if (scale != storedScale || scale <= 0.0F) {
+				if (!g_WindowMan.ApplyRenderScale(scale)) {
+					// Render targets cannot be rebuilt while a non-ended Activity exists; keep the previous selection visible.
+					RefreshDisplaySettingsControls();
+					return true;
+				}
+				if (scale != storedScale) {
+					g_SettingsMan.SetGraphicsQuality(SettingsMan::GraphicsQualityPreset::Custom);
+					g_SettingsMan.UpdateSettingsFile();
+				}
+			}
+			RefreshDisplaySettingsControls();
+			return true;
+		}
 		if (guiEvent.GetControl() == m_AndroidFrameLimitCombo && guiEvent.GetMsg() == GUIComboBox::Closed) {
 			const int index = std::clamp(m_AndroidFrameLimitCombo->GetSelectedIndex(), 0, 2);
-			g_SettingsMan.SetFrameLimitMode(static_cast<SettingsMan::FrameLimitMode>(index));
-			g_WindowMan.ApplySwapInterval();
-			g_SettingsMan.UpdateSettingsFile();
+			const SettingsMan::FrameLimitMode newMode = static_cast<SettingsMan::FrameLimitMode>(index);
+			if (newMode != g_SettingsMan.GetFrameLimitMode()) {
+				g_SettingsMan.SetFrameLimitMode(newMode);
+				g_WindowMan.ApplySwapInterval();
+				g_SettingsMan.SetGraphicsQuality(SettingsMan::GraphicsQualityPreset::Custom);
+				g_SettingsMan.UpdateSettingsFile();
+			}
+			RefreshDisplaySettingsControls();
 			return true;
 		}
 		if (guiEvent.GetControl() == m_AndroidFrostedGlassCheckbox) {
-			g_SettingsMan.SetUIFrostedGlassEnabled(m_AndroidFrostedGlassCheckbox->GetCheck() != 0);
-			g_SettingsMan.UpdateSettingsFile();
+			const bool enabled = m_AndroidFrostedGlassCheckbox->GetCheck() != 0;
+			if (enabled != g_SettingsMan.GetUIFrostedGlassEnabled()) {
+				g_SettingsMan.SetUIFrostedGlassEnabled(enabled);
+				g_SettingsMan.SetGraphicsQuality(SettingsMan::GraphicsQualityPreset::Custom);
+				g_SettingsMan.UpdateSettingsFile();
+			}
+			RefreshDisplaySettingsControls();
 			return true;
 		}
 		if (guiEvent.GetControl() == m_AndroidHighResHudCheckbox) {
-			g_SettingsMan.SetHighResHUDEnabled(m_AndroidHighResHudCheckbox->GetCheck() != 0);
-			g_SettingsMan.UpdateSettingsFile();
-			// Applied immediately when no Activity is loaded; otherwise deferred until the next Activity start (activity GUIs cache the HUD bitmap).
-			g_FrameMan.ApplyHighResHUDSettings();
+			const bool enabled = m_AndroidHighResHudCheckbox->GetCheck() != 0;
+			if (enabled != g_SettingsMan.GetHighResHUDEnabled()) {
+				g_SettingsMan.SetHighResHUDEnabled(enabled);
+				g_SettingsMan.SetGraphicsQuality(SettingsMan::GraphicsQualityPreset::Custom);
+				g_SettingsMan.UpdateSettingsFile();
+				// Applied immediately when no Activity is loaded; otherwise deferred until the next Activity start (activity GUIs cache the HUD bitmap).
+				g_FrameMan.ApplyHighResHUDSettings();
+			}
+			RefreshDisplaySettingsControls();
 			return true;
 		}
 		if (m_UIScaleSlider && guiEvent.GetControl() == m_UIScaleSlider) {

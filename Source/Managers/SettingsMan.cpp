@@ -108,6 +108,13 @@ void SettingsMan::Clear() {
 #else
 	m_HighResHUDEnabled = true;
 #endif
+	m_GraphicsQuality = GraphicsQualityPreset::Balanced;
+	m_GraphicsQualityPropertyLoaded = false;
+#ifdef __ANDROID__
+	m_RenderScale = 1.5F;
+#else
+	m_RenderScale = 0.0F;
+#endif
 	m_UIMenuScale = 1.0F;
 	m_UIMenuScaleChanged = false;
 	m_ReopenSettingsAfterUIReload = false;
@@ -163,6 +170,7 @@ int SettingsMan::Initialize() {
 		m_SettingsPath = std::string(settingsTempPath);
 	}
 
+	m_GraphicsQualityPropertyLoaded = false;
 	Reader settingsReader(m_SettingsPath, false, nullptr, true, true);
 
 	if (!settingsReader.ReaderOK()) {
@@ -180,6 +188,13 @@ int SettingsMan::Initialize() {
 	}
 
 	int failureCode = Serializable::Create(settingsReader);
+
+	// Settings files created before the GraphicsQuality key existed keep their existing glass/HUD/frame/resolution choices
+	// instead of being forced into a preset. A missing RenderScale key keeps the platform default (Auto on desktop, 1.5x on Android);
+	// explicit RenderScale values are normalized to the supported scales by SetRenderScale.
+	if (!m_GraphicsQualityPropertyLoaded) {
+		m_GraphicsQuality = GraphicsQualityPreset::Custom;
+	}
 
 	if (GetAnyExperimentalSettingsEnabled()) {
 		// Show a message box to annoy people as much as possible while they're using experimental settings, so they can't leave it on accidentally
@@ -217,6 +232,35 @@ std::string SettingsMan::FrameLimitModeToString(FrameLimitMode mode) {
 	}
 }
 
+std::string SettingsMan::GraphicsQualityToString(GraphicsQualityPreset preset) {
+	switch (preset) {
+		case GraphicsQualityPreset::Performance:
+			return "Performance";
+		case GraphicsQualityPreset::High:
+			return "High";
+		case GraphicsQualityPreset::Custom:
+			return "Custom";
+		case GraphicsQualityPreset::Balanced:
+		default:
+			return "Balanced";
+	}
+}
+
+SettingsMan::GraphicsQualityPreset SettingsMan::GraphicsQualityFromString(const std::string& value) {
+	std::string lower = value;
+	std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	if (lower == "performance") {
+		return GraphicsQualityPreset::Performance;
+	}
+	if (lower == "high") {
+		return GraphicsQualityPreset::High;
+	}
+	if (lower == "custom") {
+		return GraphicsQualityPreset::Custom;
+	}
+	return GraphicsQualityPreset::Balanced;
+}
+
 int SettingsMan::GetNumberOfLuaStatesOverride() const {
 	constexpr int luaStatesWhenCheckingDeterminism = 4;
 	if (m_NumberOfLuaStatesOverride == -1 && DeterminismChecker::IsActive()) {
@@ -247,6 +291,21 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 		}
 	});
 	MatchProperty("HighResHUDEnabled", { reader >> m_HighResHUDEnabled; });
+	MatchProperty("GraphicsQuality", {
+		m_GraphicsQuality = GraphicsQualityFromString(reader.ReadPropValue());
+		m_GraphicsQualityPropertyLoaded = true;
+	});
+	MatchProperty("RenderScale", {
+		// Accept numeric values such as "0", "1", "1.5", "2", "3", "4"; unsupported explicit values snap to the nearest supported scale
+		// (1, 1.5, 2, 3, 4), and unknown/invalid text, non-positive or NaN values fall back to Auto.
+		float value = 0.0F;
+		try {
+			value = std::stof(reader.ReadPropValue());
+		} catch (...) {
+			value = 0.0F;
+		}
+		SetRenderScale(value);
+	});
 	MatchProperty("ScreenScalingFilter", { reader >> g_WindowMan.m_ScreenScalingFilter; });
 	MatchProperty("Fullscreen", { reader >> g_WindowMan.m_Fullscreen; });
 	MatchProperty("UseMultiDisplays", { reader >> g_WindowMan.m_UseMultiDisplays; });
@@ -395,6 +454,8 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("EnableVSync", g_WindowMan.m_EnableVSync);
 	writer.NewPropertyWithValue("FrameLimit", FrameLimitModeToString(m_FrameLimitMode));
 	writer.NewPropertyWithValue("HighResHUDEnabled", m_HighResHUDEnabled);
+	writer.NewPropertyWithValue("GraphicsQuality", GraphicsQualityToString(m_GraphicsQuality));
+	writer.NewPropertyWithValue("RenderScale", m_RenderScale);
 	writer.NewPropertyWithValue("ScreenScalingFilter", g_WindowMan.m_ScreenScalingFilter);
 	writer.NewPropertyWithValue("UseMultiDisplays", g_WindowMan.m_UseMultiDisplays);
 	writer.NewPropertyWithValue("LaunchMinimised", g_WindowMan.m_LaunchMinimised);

@@ -5,6 +5,7 @@
 #include "SettingsInputGUI.h"
 #include "SettingsGameplayGUI.h"
 #include "SettingsMiscGUI.h"
+#include "SettingsMan.h"
 #include "UIGroupAnimation.h"
 
 #include <array>
@@ -96,7 +97,9 @@ namespace RTE {
 		GUICollectionBox* m_AndroidDisplayBox{nullptr};
 		GUICollectionBox* m_AndroidControlsBox{nullptr};
 		GUIComboBox* m_AndroidResolutionCombo{nullptr};
+		GUIComboBox* m_AndroidGraphicsQualityCombo{nullptr};
 		GUIComboBox* m_AndroidFrameLimitCombo{nullptr};
+		GUIComboBox* m_AndroidRenderScaleCombo{nullptr};
 		GUICheckbox* m_AndroidFrostedGlassCheckbox{nullptr};
 		GUICheckbox* m_AndroidHighResHudCheckbox{nullptr};
 		GUISlider* m_UIScaleSlider{nullptr};
@@ -147,6 +150,13 @@ namespace RTE {
 
 		/// Refreshes slider value labels on the controls/display tabs.
 		void UpdateAndroidTouchValueLabels();
+
+		/// Syncs the display tab controls with the current persisted display/graphics settings.
+		void RefreshDisplaySettingsControls();
+
+		/// Applies a graphics quality preset and updates the related display settings and controls.
+		/// @param preset The preset to apply; Custom leaves the current values unchanged.
+		void ApplyGraphicsQualityPreset(SettingsMan::GraphicsQualityPreset preset);
 
 		/// Handles events from the unified custom settings controls.
 		/// @return True if the event was consumed by a custom control.

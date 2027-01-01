@@ -111,6 +111,28 @@ namespace RTE {
 		/// @return The render scale, at least 1.
 		float GetRenderScale() const { return m_RenderScale; }
 
+		/// Gets the configured render scale setting. 0 means Auto (follows the presentation fit, capped at 2x).
+		/// @return The render scale setting.
+		float GetRenderScaleSetting() const { return m_RenderScaleSetting; }
+
+		/// Resolves the render scale that should be used for the current setting and presentation fit.
+		/// Explicit settings snap to 1, 1.5, 2, 3, or 4; Auto follows the presentation fit clamped to 1..2 (the primary window pixel fit,
+		/// or the combined multi-display arrangement fit while multi-display fullscreen is active or pending), falling back to the
+		/// presentation multiplier.
+		/// @return The resolved render scale.
+		float ResolveRenderScale() const;
+
+		/// Determines whether render targets (back buffers, GUI screens, and Activity-cached GUI resources) may be safely rebuilt now.
+		/// @return False while the game is in an Activity or an Activity exists that has not ended (running, paused, editing, or pre-game);
+		/// true otherwise (menus with no Activity or after the Activity is Over).
+		bool CanRebuildRenderTargets() const;
+
+		/// Applies a render scale setting immediately by recreating the render targets, without changing the window size or presentation fit.
+		/// @param setting 0 for Auto, otherwise an explicit scale snapped to 1, 1.5, 2, 3, or 4.
+		/// @return Whether the render scale was applied. Returns false and changes nothing while an Activity exists that has not ended
+		/// (see CanRebuildRenderTargets); only menus with no Activity or after the Activity is Over may rebuild.
+		bool ApplyRenderScale(float setting);
+
 		/// Gets whether VSync is enabled.
 		/// @return Whether VSync is enabled.
 		bool GetVSyncEnabled() const { return m_EnableVSync; }
@@ -300,6 +322,7 @@ namespace RTE {
 		int m_RenderResX; //!< Horizontal resolution the game frame is actually rendered at.
 		int m_RenderResY; //!< Vertical resolution the game frame is actually rendered at.
 		float m_RenderScale; //!< How many render pixels per logical game pixel.
+		float m_RenderScaleSetting; //!< Render scale setting: 0 = Auto (follows presentation fit up to 2x, including combined multi-display fullscreen fit), otherwise one of 1, 1.5, 2, 3, 4. Independent of m_ResMultiplier (presentation fit).
 
 #pragma region Initialize Breakdown
 		/// Creates the main game window.
