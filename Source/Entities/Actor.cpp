@@ -1126,22 +1126,6 @@ void Actor::OnNewMovePath() {
 void Actor::PreControllerUpdate() {
 	PROFILE_SCOPE("Actor PreControllerUpdate");
 	if (m_PathRequest && m_PathRequest->complete) {
-		if (m_Team == Activity::TeamOne && m_AIMode == AIMODE_GOTO) {
-			FILE* f = std::fopen("move_log.txt", "a");
-			if (f) {
-				const PathRequest& req = const_cast<const PathRequest&>(*m_PathRequest);
-				std::fprintf(f, "RAW id=%d status=%d len=%.0f pos=%.1f,%.1f charH=%.1f", GetUniqueID(), req.status, req.pathLength, m_Pos.m_X, m_Pos.m_Y, m_CharHeight);
-				int ri = 0;
-				for (const Vector& p: req.path) {
-					if (ri++ >= 12) {
-						break;
-					}
-					std::fprintf(f, " rp%d=%.0f,%.0f", ri, p.m_X, p.m_Y);
-				}
-				std::fprintf(f, "\n");
-				std::fclose(f);
-			}
-		}
 		m_MovePath = const_cast<std::list<Vector>&>(m_PathRequest->path);
 		m_PathRequest.reset();
 		OnNewMovePath();
@@ -1151,43 +1135,6 @@ void Actor::PreControllerUpdate() {
 	// In future maybe we can move this back, but it doesn't make much difference
 	if (m_UpdateMovePath) {
 		UpdateMovePath();
-	}
-
-	// TEMP MOVE LOG
-	if (m_Team == Activity::TeamOne && m_AIMode == AIMODE_GOTO) {
-		static int s_LogTick = 0;
-		if ((s_LogTick++ % 6) == 0) {
-			FILE* f = std::fopen("move_log.txt", "a");
-			if (f) {
-				std::fprintf(f, "%d id=%d pos=%.1f,%.1f vel=%.1f,%.1f path=%d wp=%d mv=%d hf=%d rot=%.2f aim=%.2f", s_LogTick, GetUniqueID(), m_Pos.m_X, m_Pos.m_Y, m_Vel.m_X, m_Vel.m_Y, static_cast<int>(m_MovePath.size()), static_cast<int>(m_Waypoints.size()), static_cast<int>(m_MovementState), m_HFlipped ? 1 : 0, GetRotAngle(), GetAimAngle(false));
-				int count = 0;
-				for (const Vector& point: m_MovePath) {
-					if (count++ >= 6) {
-						break;
-					}
-					std::fprintf(f, " pt%d=%.0f,%.0f", count, point.m_X, point.m_Y);
-				}
-				{
-					Vector previousPoint = m_Pos;
-					int segmentIndex = 0;
-					for (const Vector& point: m_MovePath) {
-						if (segmentIndex >= 6) {
-							break;
-						}
-						const Material* segmentMaterial = g_SceneMan.CastMaxStrengthRayMaterial(previousPoint, point, 0, g_MaterialAir);
-						std::fprintf(f, " s%d=%d/%.0f", ++segmentIndex, segmentMaterial ? segmentMaterial->GetIndex() : -1, segmentMaterial ? segmentMaterial->GetIntegrity() : 0.0F);
-						previousPoint = point;
-					}
-				}
-				if (const AHuman* human = dynamic_cast<const AHuman*>(this)) {
-					if (const AEJetpack* jetpack = human->GetJetpack()) {
-						std::fprintf(f, " jet=%.0f/%.0f", jetpack->GetJetTimeLeft(), jetpack->GetJetTimeTotal());
-					}
-				}
-				std::fprintf(f, " ctrl L%d R%d J%d JS%d F%d\n", m_Controller.IsState(MOVE_LEFT) ? 1 : 0, m_Controller.IsState(MOVE_RIGHT) ? 1 : 0, m_Controller.IsState(BODY_JUMP) ? 1 : 0, m_Controller.IsState(BODY_JUMPSTART) ? 1 : 0, m_Controller.IsState(WEAPON_FIRE) ? 1 : 0);
-				std::fclose(f);
-			}
-		}
 	}
 }
 

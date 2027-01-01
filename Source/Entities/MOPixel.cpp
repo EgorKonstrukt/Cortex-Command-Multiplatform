@@ -184,10 +184,11 @@ void MOPixel::Travel() {
 	// Do static particle bounce calculations.
 	int hitCount = 0;
 	if (!IsTooFast()) {
+		// Atom::Travel clears the ignore list on every path that returns (it aborts otherwise).
 		hitCount = m_Atom->Travel(g_TimerMan.GetDeltaTimeSecs(), true);
+	} else {
+		m_Atom->ClearMOIDIgnoreList();
 	}
-
-	m_Atom->ClearMOIDIgnoreList();
 }
 
 bool MOPixel::CollideAtPoint(HitData& hd) {

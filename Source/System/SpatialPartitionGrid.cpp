@@ -42,17 +42,19 @@ void SpatialPartitionGrid::Reset() {
 	const Activity* activity = g_ActivityMan.GetActivity();
 	RTEAssert(activity, "Tried to reset spatial partition grid with no running Activity!");
 
-	std::array<bool, Activity::MaxTeamCount + 1> teamHasCells;
+	std::array<int, Activity::MaxTeamCount + 1> activeTeams;
+	int activeTeamCount = 0;
 	for (int team = Activity::NoTeam; team < Activity::MaxTeamCount; ++team) {
-		teamHasCells[team + 1] = team == Activity::NoTeam || activity->TeamActive(team);
+		if (team == Activity::NoTeam || activity->TeamActive(team)) {
+			activeTeams[activeTeamCount++] = team + 1;
+		}
 	}
 
 	for (int usedCellId: m_UsedCellIds) {
-		for (int teamIndex = 0; teamIndex < Activity::MaxTeamCount + 1; ++teamIndex) {
-			if (teamHasCells[teamIndex]) {
-				m_Cells[teamIndex][usedCellId].clear();
-				m_PhysicsCells[teamIndex][usedCellId].clear();
-			}
+		for (int i = 0; i < activeTeamCount; ++i) {
+			const int teamIndex = activeTeams[i];
+			m_Cells[teamIndex][usedCellId].clear();
+			m_PhysicsCells[teamIndex][usedCellId].clear();
 		}
 	}
 
@@ -73,11 +75,14 @@ void SpatialPartitionGrid::Add(const IntRect& rect, const MovableObject& mo) {
 	RTEAssert(topLeftCellX <= bottomRightCellX && topLeftCellY <= bottomRightCellY, "Invalidly wrapped rect passed to spatial partitioning grid!");
 
 	// Which teams' cells this goes in is the same for every cell it covers, so it's only worked out once.
-	std::array<bool, Activity::MaxTeamCount + 1> addForTeam;
+	std::array<int, Activity::MaxTeamCount + 1> addTeams;
+	int addTeamCount = 0;
 	for (int team = Activity::NoTeam; team < Activity::MaxTeamCount; ++team) {
 		bool teamActive = team == Activity::NoTeam || activity->TeamActive(team);
 		bool ignoresThisTeam = team != Activity::NoTeam && rootParentMo.IgnoresTeamHits() && team == rootParentMo.GetTeam();
-		addForTeam[team + 1] = teamActive && !ignoresThisTeam;
+		if (teamActive && !ignoresThisTeam) {
+			addTeams[addTeamCount++] = team + 1;
+		}
 	}
 	const MOID moid = mo.GetID();
 	const bool getsHitByMOs = mo.GetsHitByMOs();
@@ -86,12 +91,11 @@ void SpatialPartitionGrid::Add(const IntRect& rect, const MovableObject& mo) {
 		for (int y = topLeftCellY; y <= bottomRightCellY; y++) {
 			int cellId = GetCellIdForCellCoords(x, y);
 
-			for (int teamIndex = 0; teamIndex < Activity::MaxTeamCount + 1; ++teamIndex) {
-				if (addForTeam[teamIndex]) {
-					m_Cells[teamIndex][cellId].push_back(moid);
-					if (getsHitByMOs) {
-						m_PhysicsCells[teamIndex][cellId].push_back(moid);
-					}
+			for (int i = 0; i < addTeamCount; ++i) {
+				const int teamIndex = addTeams[i];
+				m_Cells[teamIndex][cellId].push_back(moid);
+				if (getsHitByMOs) {
+					m_PhysicsCells[teamIndex][cellId].push_back(moid);
 				}
 			}
 			m_UsedCellIds.insert(cellId);
@@ -209,6 +213,10 @@ std::vector<MovableObject*> SpatialPartitionGrid::GetMOsAtPosition(int x, int y,
 }
 
 int SpatialPartitionGrid::GetCellIdForCellCoords(int cellX, int cellY) const {
+	// Fast path for coordinates already inside the grid, avoiding the modulo operations.
+	if (cellX >= 0 && cellX < m_Width && cellY >= 0 && cellY < m_Height) {
+		return (cellY * m_Width) + cellX;
+	}
 	// We act like we wrap, even if the Scene doesn't. The only cost is some duplicate collision checks, but that's a minor cost to pay :)
 	int wrappedX = cellX % m_Width;
 	if (wrappedX < 0) {

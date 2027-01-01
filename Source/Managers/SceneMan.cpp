@@ -1090,8 +1090,6 @@ bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray,
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
 	bool stopped = false;
-	unsigned char materialID;
-	Material const* foundMaterial;
 	int totalStrength = 0;
 	// Save the projected end of the ray pos
 	endPos = start + ray;
@@ -1103,6 +1101,17 @@ bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray,
 
 	if (delta[X] == 0 && delta[Y] == 0)
 		return false;
+
+	// Hoist the terrain access state out of the per-pixel loop. The loop used to go through
+	// GetTerrMatter, which repeats these checks, an assert and two calls for every pixel.
+	BITMAP* materialBitmap = m_pCurrentScene ? m_pCurrentScene->GetTerrain()->GetMaterialBitmap() : nullptr;
+	const int bitmapWidth = materialBitmap ? materialBitmap->w : 0;
+	const int bitmapHeight = materialBitmap ? materialBitmap->h : 0;
+	const bool wrapX = m_pCurrentScene && m_pCurrentScene->WrapsX();
+	const bool wrapY = m_pCurrentScene && m_pCurrentScene->WrapsY();
+	const bool drawRayCastDebug = m_pDebugLayer && m_DrawRayCastVisualizations;
+	// Integrity by material ID, so the loop doesn't chase material pointers for every pixel.
+	const std::array<float, c_PaletteEntriesNumber>& materialIntegrity = GetMaterialIntegrityCache();
 
 	/////////////////////////////////////////////////////
 	// Bresenham's line drawing algorithm preparation
@@ -1147,15 +1156,32 @@ bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray,
 
 		// Only check pixel if we're not due to skip any, or if this is the last pixel
 		if (++skipped > skip || domSteps + 1 == delta[dom]) {
-			// Scene wrapping
-			g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
+			int pixelX = intPos[X];
+			int pixelY = intPos[Y];
+
+			// Scene wrapping, same rules as SceneLayer::WrapPosition.
+			if (wrapX && bitmapWidth > 0 && (pixelX < 0 || pixelX >= bitmapWidth)) {
+				pixelX %= bitmapWidth;
+				if (pixelX < 0) {
+					pixelX += bitmapWidth;
+				}
+			}
+			if (wrapY && bitmapHeight > 0 && (pixelY < 0 || pixelY >= bitmapHeight)) {
+				pixelY %= bitmapHeight;
+				if (pixelY < 0) {
+					pixelY += bitmapHeight;
+				}
+			}
+			intPos[X] = pixelX;
+			intPos[Y] = pixelY;
 
 			// Check the strength of the terrain to see if we can penetrate further
-			materialID = GetTerrMatter(intPos[X], intPos[Y]);
-			// Get the material object
-			foundMaterial = GetMaterialFromID(materialID);
+			unsigned char materialID = g_MaterialAir;
+			if (materialBitmap && pixelX >= 0 && pixelX < bitmapWidth && pixelY >= 0 && pixelY < bitmapHeight) {
+				materialID = materialBitmap->line[pixelY][pixelX];
+			}
 			// Add the encountered material's strength to the tally
-			totalStrength += foundMaterial->GetIntegrity();
+			totalStrength += materialIntegrity[materialID];
 			// See if we have hit the limits of our ray's strength
 			if (totalStrength >= strengthLimit) {
 				// Save the position of the end of the ray where blocked
@@ -1165,7 +1191,7 @@ bool SceneMan::CastTerrainPenetrationRay(const Vector& start, const Vector& ray,
 			}
 			// Reset skip counter
 			skipped = 0;
-			if (m_pDebugLayer && m_DrawRayCastVisualizations) {
+			if (drawRayCastDebug) {
 				m_pDebugLayer->SetPixel(intPos[X], intPos[Y], 13);
 			}
 		}
@@ -1567,7 +1593,7 @@ float SceneMan::CastMaxStrengthRay(const Vector& start, const Vector& end, int s
 const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const Vector& end, int skip, unsigned char ignoreMaterial) {
 	PROFILE_SCOPE("SceneMan CastMaxStrengthRayMaterial");
 	Vector ray = g_SceneMan.ShortestDistance(start, end);
-	const Material* strongestMaterial = GetMaterialFromID(MaterialColorKeys::g_MaterialAir);
+	unsigned char strongestMaterialID = static_cast<unsigned char>(MaterialColorKeys::g_MaterialAir);
 
 	int error, dom, sub, domSteps, skipped = skip;
 	int intPos[2], delta[2], delta2[2], increment[2];
@@ -1578,7 +1604,7 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 	delta[Y] = std::floor(start.m_Y + ray.m_Y) - intPos[Y];
 
 	if (delta[X] == 0 && delta[Y] == 0) {
-		return strongestMaterial;
+		return GetMaterialFromID(strongestMaterialID);
 	}
 
 	// Hoist the terrain access state out of the per-pixel loop. The loop used to go through
@@ -1659,7 +1685,7 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 			if (materialBitmap && pixelX >= 0 && pixelX < bitmapWidth && pixelY >= 0 && pixelY < bitmapHeight) {
 				const unsigned char materialID = materialBitmap->line[pixelY][pixelX];
 				if (materialID != g_MaterialAir && materialID != ignoreMaterial && materialIntegrity[materialID] > strongestIntegrity) {
-					strongestMaterial = GetMaterialFromID(materialID);
+					strongestMaterialID = materialID;
 					strongestIntegrity = materialIntegrity[materialID];
 				}
 			}
@@ -1672,7 +1698,7 @@ const Material* SceneMan::CastMaxStrengthRayMaterial(const Vector& start, const 
 		}
 	}
 
-	return strongestMaterial;
+	return GetMaterialFromID(strongestMaterialID);
 }
 
 bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float strength, Vector& result, int skip, unsigned char ignoreMaterial, bool wrap) {
