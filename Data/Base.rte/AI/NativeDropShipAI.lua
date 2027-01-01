@@ -17,22 +17,15 @@ function NativeDropShipAI:Create(Owner)
 
 	Members.LastAIMode = Actor.AIMODE_NONE;
 	
-	if Owner.AIMode == nil or not Owner.AIMode == Actor.AIMODE_GOTO then
-
-		local item = Owner:Inventory();
-		if item and IsTDExplosive(item) then
-			Members.AIMode = Actor.AIMODE_BOMB;
-		else
-			Owner.AIMode = Actor.AIMODE_DELIVER;
-		end
-		
+	if Owner.AIMode == nil or Owner.AIMode == Actor.AIMODE_NONE then
+		Owner.AIMode = Actor.AIMODE_DELIVER;
 	end
 
 	-- The drop ship tries to hover this many pixels above the ground
 	Members.savedHoverHeightModifier = Owner.HoverHeightModifier;
-	if Members.AIMode == Actor.AIMODE_BRAINHUNT then
+	if Owner.AIMode == Actor.AIMODE_BRAINHUNT then
 		Members.hoverAlt = Owner.Radius * 1.7 + Owner.HoverHeightModifier;
-	elseif Members.AIMode == Actor.AIMODE_BOMB then
+	elseif Owner.AIMode == Actor.AIMODE_BOMB then
 		Members.hoverAlt = Owner.Radius * 6 + Owner.HoverHeightModifier;
 	else
 		Members.hoverAlt = Owner.Diameter + Owner.HoverHeightModifier;
@@ -188,6 +181,10 @@ function NativeDropShipAI:Update(Owner)
 			end
 		end
 
+	end
+
+	if self.Waypoint == nil then
+		self.Waypoint = Vector(Owner.Pos.X, Owner.Pos.Y);
 	end
 
 	-- Control right/left movement

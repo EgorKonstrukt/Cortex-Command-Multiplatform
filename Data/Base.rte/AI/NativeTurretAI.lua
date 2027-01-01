@@ -231,7 +231,7 @@ function NativeTurretAI:CreateSuppressBehavior(Owner)
 		self.NextBehaviorName = "ShootArea";
 	else
 		if Owner.FirearmIsEmpty then
-			self:ReloadFirearms();
+			Owner:ReloadFirearms();
 		end
 		return;
 	end

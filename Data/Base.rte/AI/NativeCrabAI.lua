@@ -407,8 +407,8 @@ function NativeCrabAI:CreateSuppressBehavior(Owner)
 		self.NextBehavior = coroutine.create(CrabBehaviors.ShootArea);
 		self.NextBehaviorName = "ShootArea";
 	else
-		if self.FirearmIsEmpty then
-			self:ReloadFirearms();
+		if Owner.FirearmIsEmpty then
+			Owner:ReloadFirearms();
 		end
 		return;
 	end

@@ -362,7 +362,7 @@ function HumanBehaviors.Sentry(AI, Owner, Abort)
 					Owner:AddAISceneWaypoint(AI.SentryPos);
 					AI:CreateGoToBehavior(Owner); -- try to return to the sentry pos
 					break;
-				elseif AI.SentryFacing and Owner.HFlipped ~= AI.SentryFacing then
+				elseif AI.SentryFacing ~= nil and Owner.HFlipped ~= AI.SentryFacing then
 					Owner.HFlipped = AI.SentryFacing; -- turn to the direction we have been order to guard
 					break; -- restart this behavior
 				elseif AI.TargetLostTimer:IsPastSimTimeLimit() and math.random() < Owner.Perceptiveness then
@@ -962,6 +962,7 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 
 	local FriendlyCheckTimer = Timer();
 	FriendlyCheckTimer:SetSimTimeLimitMS(100);
+	FriendlyCheckTimer.ElapsedSimTimeMS = 101; -- prime so the first shot is checked immediately; Reset starts the normal 100ms cadence
 
 	local ImproveAimTimer = Timer();
 	local ShootTimer = Timer();
@@ -978,6 +979,8 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 
 	local PrjDat;
 	local openFire = 0;
+	local friendlyBlocked = false;
+	local losBlocked = false;
 	local checkAim = true;
 	local TargetAvgVel = Vector(AI.Target.Vel.X, AI.Target.Vel.Y);
 	local Dist = SceneMan:ShortestDistance(Owner.Pos, AimPoint, false);
@@ -1023,6 +1026,9 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 								AI.Target = ClosestEnemy;
 								AI.TargetOffset = Vector();
 								AimPoint = AimPoint * 0.3 + AI.Target.Pos * 0.7;
+								friendlyBlocked = false; -- check the new target fresh
+								FriendlyCheckTimer.ElapsedSimTimeMS = 101; -- re-check friendlies on the new target right away
+								losBlocked = false;
 							end
 						end
 					end
@@ -1040,6 +1046,9 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 			local Weapon = ToHDFirearm(Owner.EquippedItem);
 			if not PrjDat or PrjDat.MagazineName ~= Weapon.Magazine.PresetName then
 				PrjDat = SharedBehaviors.GetProjectileData(Owner);
+				friendlyBlocked = false; -- weapon/magazine changed, check fresh
+				FriendlyCheckTimer.ElapsedSimTimeMS = 101; -- re-check friendlies for the new weapon/magazine right away
+				losBlocked = false;
 
 				-- uncomment these to get the range of the weapon
 				--ConsoleMan:PrintString(Weapon.PresetName .. " range = " .. PrjDat.rng .. " px");
@@ -1166,23 +1175,36 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 						LOSTimer:Reset();
 						AI.TargetLostTimer:SetSimTimeLimitMS(700);
 						local TargetPoint = AI.Target.Pos + AI.TargetOffset;
+						local losClear = false;
 
 						if (range < Owner.AimDistance + Weapon.SharpLength + FrameMan.PlayerScreenWidth*0.5) and
 							(not AI.isPlayerOwned or not SceneMan:IsUnseen(TargetPoint.X, TargetPoint.Y, Owner.Team))
 						then
 							if PrjDat.pen > 0 then
 								if SceneMan:CastStrengthSumRay(Weapon.Pos, TargetPoint, 6, rte.grassID) * 5 < PrjDat.pen then
-									AI.TargetLostTimer:Reset(); -- we can shoot at the target
-									AI.OldTargetPos = Vector(AI.Target.Pos.X, AI.Target.Pos.Y);
+									losClear = true;
 								end
 							else
 								if SceneMan:CastStrengthSumRay(Weapon.Pos, TargetPoint, 6, rte.grassID) < 120 then
-									AI.TargetLostTimer:Reset(); -- we can shoot at the target
-									AI.OldTargetPos = Vector(AI.Target.Pos.X, AI.Target.Pos.Y);
+									losClear = true;
 								end
 							end
 						end
+
+						if losClear then
+							losBlocked = false;
+							AI.TargetLostTimer:Reset(); -- we can shoot at the target
+							AI.OldTargetPos = Vector(AI.Target.Pos.X, AI.Target.Pos.Y);
+						else
+							losBlocked = true;
+						end
 					end
+				end
+
+				if losBlocked then
+					-- line of sight is blocked: stop aiming/firing until the next LOS check clears
+					AI.canHitTarget = false;
+					openFire = 0;
 				end
 
 				if AI.canHitTarget then
@@ -1278,9 +1300,10 @@ function HumanBehaviors.ShootTarget(AI, Owner, Abort)
 					-- hold fire if a teammate is in the line of fire or inside the blast radius
 					if FriendlyCheckTimer:IsPastSimTimeLimit() then
 						FriendlyCheckTimer:Reset();
-						if not SharedBehaviors.IsLineOfFireClear(Owner, Weapon.MuzzlePos, AimPoint) or (PrjDat and PrjDat.blast > 0 and not SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, PrjDat.blast)) then
-							openFire = 0;
-						end
+						friendlyBlocked = not SharedBehaviors.IsLineOfFireClear(Owner, Weapon.MuzzlePos, AimPoint) or (PrjDat and PrjDat.blast > 0 and not SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, PrjDat.blast));
+					end
+					if friendlyBlocked then
+						openFire = 0;
 					end
 					AI.fire = openFire > 0;
 				else

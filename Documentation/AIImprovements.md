@@ -209,6 +209,44 @@ Notes:
   updates. Runtime stress baseline at 3000 updates: wall 21.041 s, CPU 34.953 s, simulation
   2.626 ms/update.
 
+## Combat discipline, brain targeting, and AI fixes
+
+- **Friendly-fire hold persistence (`HumanBehaviors.ShootTarget`)**: `FriendlyCheckTimer` is
+  primed with `ElapsedSimTimeMS = 101` when the behavior starts and when the target or
+  weapon/magazine changes, so the first firing frame is checked immediately before the normal
+  100 ms cadence. The ray/blast check result is stored in `friendlyBlocked` and enforced on every
+  frame; the 100 ms check interval and the teammate blast check are unchanged.
+- **Line-of-sight fire discipline (`HumanBehaviors.ShootTarget`)**: the 170 ms LOS check sets
+  `losBlocked`; while blocked, `AI.canHitTarget` is cleared and `openFire` is zeroed every frame
+  until a later check clears sight. The penetration branch (`CastStrengthSumRay * 5 < PrjDat.pen`)
+  keeps its existing exception; the `TargetLostTimer` 700 ms window and pin behavior are unchanged.
+- **Brain targeting (`SharedBehaviors`)**: `CalculateThreatLevel` adds +0.8 for enemy `Brains`
+  actors. `BrainSearch` caches the chosen brain in `AI.BrainHuntTarget` with an
+  `AI.BrainHuntRetargetTimer` of 15 s sim time and reuses it only while it is a live, non-dead
+  enemy actor in the `Brains` group and the timer has not expired; scans use numeric `for` loops
+  instead of `pairs`, and invalid cached or selected single brains clear the cache.
+- **Performance / dead code**: removed the write-only `Obstacles`/`CastObstacleRay` scan and
+  `scanAng` state from `SharedBehaviors.GoToWpt`.
+- **Bug fixes**: `HumanBehaviors.Sentry` checks `AI.SentryFacing ~= nil` so `false` guard
+  direction is honored; removed the duplicate `AI.LastAlarmVec = nil` in
+  `SharedBehaviors.ProcessAlarmEvent`; `NativeCrabAI` checks `Owner.FirearmIsEmpty` and calls
+  `Owner:ReloadFirearms()`, and `NativeTurretAI` calls `Owner:ReloadFirearms()` in the suppress
+  branch; `NativeDropShipAI` normalizes only nil/`AIMODE_NONE` to `AIMODE_DELIVER`, keys
+  Create/Update hover altitude on `Owner.AIMode`, drops the write-only `Members.AIMode` and the
+  broken auto-`AIMODE_BOMB`/inventory check, and guards a nil `Waypoint`; fixed the
+  `Actor.Actor.AIMODE_PATROL` typo in `BunkerBreach.lua`.
+- **Verification and benchmark**: code-reviewer APPROVE after fixes. Gates: `-headless -selftest`
+  45, determinism default 2/2 and scripted/windowed 2/2, network selftest 464/464, zero Lua
+  errors. AI Battle 10-seed A/B against the previous tuned baseline: baseline mean 4757 /
+  median 2964 updates, `engineerConstructorSpawns` 15; final mean 7464 (+56.9%, driven by the
+  chaotic seed-2 outlier at 38,128 updates; a repeat ran 39,780 due to pre-existing long-battle
+  nondeterminism), median 3220 (+8.6%), spawns 16 (>0 in 7/10 seeds). An isolation run without
+  the three timer primes matched the previous seed-2 run (5,581 updates). Endless War 3000
+  updates: 2.2535 ms/update, `raycast_total` 3,420,704, `CastTerrainPenetrationRay` 239,005,
+  zero errors. BunkerBreach 12k smoke exited 0 and exercised `DropShipAI` 217 calls with zero
+  errors. Known gaps: the `NativeTurretAI` fixes were verified statically only (no runtime
+  exercise), and the pre-existing BOMB-mode delivery gap remains.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the

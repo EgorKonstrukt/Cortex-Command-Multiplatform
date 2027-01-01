@@ -118,7 +118,6 @@ function SharedBehaviors.ProcessAlarmEvent(AI, Owner)
 						end
 					else
 						AI.LastAlarmVec = AlarmVec; -- don't look here again if the raycast failed
-						AI.LastAlarmVec = nil;
 					end
 				end
 			end
@@ -150,6 +149,18 @@ function SharedBehaviors.BrainSearch(AI, Owner, Abort)
 		Owner:EquipNamedDevice(AI.PlayerPreferredHD, true);
 	end
 
+	-- reuse the previous brain target for a while instead of rescanning/yielding every time
+	if not AI.BrainHuntRetargetTimer then
+		AI.BrainHuntRetargetTimer = Timer();
+		AI.BrainHuntRetargetTimer:SetSimTimeLimitMS(15000);
+	end
+	if AI.BrainHuntTarget and MovableMan:IsActor(AI.BrainHuntTarget) and AI.BrainHuntTarget.Team ~= Owner.Team and AI.BrainHuntTarget:HasObjectInGroup("Brains") and not AI.BrainHuntTarget:IsDead() and not AI.BrainHuntRetargetTimer:IsPastSimTimeLimit() then
+		Owner:ClearAIWaypoints();
+		Owner:AddAIMOWaypoint(AI.BrainHuntTarget);
+		AI:CreateGoToBehavior(Owner);
+		return true;
+	end
+
 	local Brains = {};
 	for Act in MovableMan.Actors do
 		if Act.Team ~= Owner.Team and Act:HasObjectInGroup("Brains") then
@@ -172,14 +183,20 @@ function SharedBehaviors.BrainSearch(AI, Owner, Abort)
 	if #Brains > 0 then
 		if #Brains == 1 then
 			if MovableMan:IsActor(Brains[1]) then
+				AI.BrainHuntTarget = Brains[1];
+				AI.BrainHuntRetargetTimer:SetSimTimeLimitMS(15000);
+				AI.BrainHuntRetargetTimer:Reset();
 				Owner:ClearAIWaypoints();
 				Owner:AddAIMOWaypoint(Brains[1]);
 				AI:CreateGoToBehavior(Owner);
+			else
+				AI.BrainHuntTarget = nil; -- cached single brain became invalid
 			end
 		else	-- lobotomy test
 			local ClosestBrain;
 			local minDist = math.huge;
-			for _, Act in pairs(Brains) do
+			for i = 1, #Brains do
+				local Act = Brains[i];
 				-- measure how easy the path to the destination is to traverse
 				if MovableMan:IsActor(Act) then
 					Owner:ClearAIWaypoints();
@@ -204,7 +221,8 @@ function SharedBehaviors.BrainSearch(AI, Owner, Abort)
 						table.insert(PathDump, WptPos);
 					end
 
-					for _, Wpt in pairs(PathDump) do
+					for i = 1, #PathDump do
+						local Wpt = PathDump[i];
 						pathLength = pathLength + 1;
 						if OldWpt then
 							deltaY = OldWpt.Y - Wpt.Y;
@@ -242,14 +260,19 @@ function SharedBehaviors.BrainSearch(AI, Owner, Abort)
 			--Owner:ClearAIWaypoints(); -- this part freezes the script when facing the opposing brain
 
 			if MovableMan:IsActor(ClosestBrain) then
+				AI.BrainHuntTarget = ClosestBrain;
+				AI.BrainHuntRetargetTimer:SetSimTimeLimitMS(15000);
+				AI.BrainHuntRetargetTimer:Reset();
 				Owner:ClearAIWaypoints(); -- moving the function here fixes it (4zK)
 				Owner:AddAIMOWaypoint(ClosestBrain);
 				AI:CreateGoToBehavior(Owner);
 			else
+				AI.BrainHuntTarget = nil;
 				return true; -- the brain we found died while we where searching, restart this behavior next frame
 			end
 		end
 	else	-- no enemy brains left
+		AI.BrainHuntTarget = nil;
 		AI:CreateSentryBehavior(Owner);
 	end
 
@@ -446,8 +469,6 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 	local nextAimAngle = Owner:GetAimAngle(false) * 0.95;
 	local flightThrust = false;
 	local flightActive = false;
-	local scanAng = 0; -- for obstacle detection
-	local Obstacles = {};
 	local PrevWptPos = Vector(Owner.Pos.X, Owner.Pos.Y);
 	local sweepCW = true;
 	local sweepRange = 0;
@@ -983,30 +1004,6 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 								AI.fire = false;
 							end
 
-							-- Scan for obstacles
-							local Trace = Vector(Owner.Radius*0.75, 0):RadRotate(scanAng);
-							local Free = Vector();
-							local index = math.floor(scanAng*2.5+2.01);
-							if SceneMan:CastObstacleRay(Owner.Pos, Trace, Vector(), Free, Owner.ID, Owner.IgnoresWhichTeam, rte.grassID, 3) > -1 then
-								Obstacles[index] = true;
-							else
-								Obstacles[index] = false;
-							end
-
-							if scanAng < 1.57 then	-- pi/2
-								if scanAng > 1.2 then
-									scanAng = 1.89;
-								else
-									scanAng = scanAng + 0.55;
-								end
-							else
-								if scanAng > 3.5 then
-									scanAng = -0.4;
-								else
-									scanAng = scanAng + 0.55;
-								end
-							end
-
 							local grounded = FeetOnGround();
 
 							-- While airborne require a tighter arrival so the actor actually reaches the corner waypoint
@@ -1349,6 +1346,11 @@ function SharedBehaviors.CalculateThreatLevel(MO, Owner)
 		if controller and controller:IsState(Controller.WEAPON_FIRE) then
 			priority = priority + 0.35;
 		end
+	end
+
+	-- enemy brains are high-value elimination/capture targets
+	if IsActor(MO) and MO:HasObjectInGroup("Brains") then
+		priority = priority + 0.8;
 	end
 
 	return priority - MO.Health / 500; -- prioritize damaged targets

@@ -770,7 +770,7 @@ function BunkerBreach:CreateDrop(loadout, aiMode, passengerCount, avoidPreviousC
 			if passenger:IsInGroup("Actors - Turrets") then
 				passenger.AIMode = Actor.AIMODE_SENTRY;
 			elseif IsACrab(passenger) and passenger.AIMode == Actor.AIMODE_GOLDDIG then
-				passenger.AIMode = Actor.Actor.AIMODE_PATROL;
+				passenger.AIMode = Actor.AIMODE_PATROL;
 			end
 			craft:AddInventoryItem(passenger);
 
