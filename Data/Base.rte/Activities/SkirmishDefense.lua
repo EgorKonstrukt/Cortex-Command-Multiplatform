@@ -1100,7 +1100,17 @@ function SkirmishDefense:CreateEngineer(Team)
 				Passenger:AddInventoryItem(RandomTDExplosive("Tools - Breaching", self.AI[Team].TechID));
 			end
 		end
-		Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", self.AI[Team].TechID));
+		local digger = RandomHDFirearm("Tools - Diggers", self.AI[Team].TechID);
+		if not digger then
+			digger = CreateHDFirearm("Medium Digger", "Base.rte");
+		end
+		if digger then
+			Passenger:AddInventoryItem(digger);
+		end
+		local constructor = CreateHDFirearm("Constructor", "Base.rte");
+		if constructor then
+			Passenger:AddInventoryItem(constructor);
+		end
 
 		Passenger.AIMode = Actor.AIMODE_GOLDDIG;
 		Passenger.Team = Team;

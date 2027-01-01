@@ -94,6 +94,9 @@ function AIBattle:UpdateActivity()
 				deaths[#deaths + 1] = team .. ":" .. self:GetTeamDeathCount(team);
 			end
 			ConsoleMan:PrintString(string.format("AIBATTLE_RESULT winner=%d teamsLeft=%d updates=%d deaths=%s", lastTeamLeft, teamsLeft, self.benchmarkUpdates, table.concat(deaths, ",")));
+			if self.deliveryCreationHandler and self.deliveryCreationHandler.stats then
+				ConsoleMan:PrintString(string.format("AIBATTLE_STATS engineerConstructorSpawns=%d", self.deliveryCreationHandler.stats.engineerConstructorSpawns or 0));
+			end
 		end
 		ActivityMan:EndActivity();
 	end

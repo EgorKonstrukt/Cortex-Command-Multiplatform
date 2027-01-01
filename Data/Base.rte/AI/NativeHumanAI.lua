@@ -4,6 +4,15 @@ require("AI/SharedBehaviors");
 
 NativeHumanAI = {};
 
+-- Tunable Engineer/Constructor fortification behavior
+local ENGINEER_BUILD_INITIAL_MIN_MS = 20000;
+local ENGINEER_BUILD_INITIAL_MAX_MS = 35000;
+local ENGINEER_DAMAGE_COOLDOWN_MIN_MS = 30000; -- cooldown between damage-driven fortifications (any role, including Brains)
+local ENGINEER_DAMAGE_COOLDOWN_MAX_MS = 45000;
+local ENGINEER_PEACETIME_COOLDOWN_MIN_MS = 90000; -- slow cooldown between undamaged defensive-role fortifications
+local ENGINEER_PEACETIME_COOLDOWN_MAX_MS = 150000;
+local ENGINEER_BUILD_DAMAGE_RATIO = 0.8;
+
 function NativeHumanAI:Create(Owner)
 	local Members = {};
 
@@ -46,9 +55,12 @@ function NativeHumanAI:Create(Owner)
 	Members.LastTargetPosTimer:SetSimTimeLimitMS(8000);
 	Members.lastHealth = Owner.Health;
 
-	-- how often a Constructor-armed AI may fortify its position
+	-- how often a Constructor-armed AI may fortify its position: one timer paces damage-driven builds,
+	-- a separate timer paces peacetime builds by defending Sentry/Patrol actors
 	Members.DefenseTimer = Timer();
-	Members.DefenseTimer:SetSimTimeLimitMS(math.random(20000, 35000));
+	Members.DefenseTimer:SetSimTimeLimitMS(math.random(ENGINEER_BUILD_INITIAL_MIN_MS, ENGINEER_BUILD_INITIAL_MAX_MS));
+	Members.PeacetimeTimer = Timer();
+	Members.PeacetimeTimer:SetSimTimeLimitMS(math.random(ENGINEER_BUILD_INITIAL_MIN_MS, ENGINEER_BUILD_INITIAL_MAX_MS));
 	
 	-- customizable variables, trend started by pawnis on 01/09/2023 :)
 	
@@ -611,12 +623,41 @@ function NativeHumanAI:Update(Owner)
 				end
 			end
 		elseif not (self.Target or self.UnseenTarget) then
-			-- fortify our position with a Constructor after taking damage
-			if not self.NextBehavior and not self.flying and Owner.Health < Owner.MaxHealth * 0.8 and self.DefenseTimer:IsPastSimTimeLimit() and Owner:HasObjectInGroup("Tools - Constructors") then
-				self.DefenseTimer:Reset();
-				self.NextBehavior = coroutine.create(HumanBehaviors.Engineer);
-				self.NextBehaviorName = "Engineer";
-				self.NextCleanup = nil;
+			-- Fortify our position with a Constructor while no target is visible. The enclosing branch
+			-- already guarantees no visible/unseen threat. Two separate triggers share this body:
+			--   * damage build: a damaged actor of any role (including Brains) may build once its
+			--     DefenseTimer elapses, matching baseline fortification behavior.
+			--   * peacetime build: an undamaged defending actor (Sentry/Patrol, never Brains) may build
+			--     once its slower PeacetimeTimer elapses, so defenses still appear more often than the
+			--     damage-only baseline. Generic idle actors and BRAINHUNT/GOLDDIG modes never build here
+			--     (Constructor.lua already auto-builds while mining in GoldDig mode).
+			if not self.NextBehavior and not self.flying and Owner:HasObjectInGroup("Tools - Constructors") then
+				local damaged = Owner.Health < Owner.MaxHealth * ENGINEER_BUILD_DAMAGE_RATIO;
+				local peacetimeDefender = not Owner:HasObjectInGroup("Brains") and (Owner.AIMode == Actor.AIMODE_SENTRY or Owner.AIMode == Actor.AIMODE_PATROL);
+				local damageBuild = damaged and self.DefenseTimer:IsPastSimTimeLimit();
+				local peacetimeBuild = not damaged and peacetimeDefender and self.PeacetimeTimer:IsPastSimTimeLimit();
+				if damageBuild or peacetimeBuild then
+					-- Abort any GoTo behavior so it does not fight the Engineer behavior over movement state.
+					if self.GoToBehavior then
+						local msg, done = coroutine.resume(self.GoToBehavior, self, Owner, true);
+						self.GoToBehavior = nil;
+						self.GoToName = nil;
+						if self.GoToCleanup then
+							self.GoToCleanup(self);
+							self.GoToCleanup = nil;
+						end
+					end
+					if damageBuild then
+						self.DefenseTimer:SetSimTimeLimitMS(math.random(ENGINEER_DAMAGE_COOLDOWN_MIN_MS, ENGINEER_DAMAGE_COOLDOWN_MAX_MS));
+						self.DefenseTimer:Reset();
+					else
+						self.PeacetimeTimer:SetSimTimeLimitMS(math.random(ENGINEER_PEACETIME_COOLDOWN_MIN_MS, ENGINEER_PEACETIME_COOLDOWN_MAX_MS));
+						self.PeacetimeTimer:Reset();
+					end
+					self.NextBehavior = coroutine.create(HumanBehaviors.Engineer);
+					self.NextBehaviorName = "Engineer";
+					self.NextCleanup = nil;
+				end
 			end
 
 			-- use medikit if not engaging enemy

@@ -1,5 +1,30 @@
 SharedBehaviors = {};
 
+-- Digging tunables
+local AI_DIG_SWEEP_RANGE = 0.35; -- Radians swept while digging (was a hardcoded 0.5)
+local AI_DIG_PROGRESS_TIMEOUT_MS = 3000; -- Give up a dig that does not advance the tunnel in this long
+local AI_DIG_RETRY_COOLDOWN_MS = 5000; -- Do not immediately retry a failed/too-hard dig
+local AI_TUNNEL_RETRY_INTERVAL_MS = 500; -- Minimum time between no-path tunnel raycasts
+local AI_TUNNEL_RAY_LENGTH = 240; -- Max distance searched for a blocking wall when there is no path
+local AI_TUNNEL_STEP = 48; -- Temporary tunnel waypoint placed this far beyond the blocking wall
+local AI_CONSTRUCTOR_DIG_STRENGTH = 200; -- Matches Constructor.lua self.digStrength
+local AI_DEFAULT_DIG_STRENGTH = 95; -- Legacy GoldDig fallback when Owner.DigStrength is unavailable
+
+-- Strongest terrain the actor can destroy with what it is carrying. The Constructor harvests terrain
+-- with its own script (digStrength 200) but only reports ~1 pathfinding dig strength, so account for
+-- it separately when the actor carries no real Digger. Keep the 95 fallback GoldDig used previously
+-- when the actor does not expose a valid DigStrength at all (real diggers report their own value).
+function SharedBehaviors.GetActorDigStrength(Owner)
+	local digStrength = Owner.DigStrength;
+	if digStrength == nil or digStrength <= 0 then
+		digStrength = AI_DEFAULT_DIG_STRENGTH;
+	end
+	if Owner:HasObjectInGroup("Tools - Constructors") then
+		digStrength = math.max(digStrength, AI_CONSTRUCTOR_DIG_STRENGTH);
+	end
+	return digStrength;
+end
+
 function SharedBehaviors.GetTeamShootingSkill(team)
 	local skill = 80;
 	local Activ = ActivityMan:GetActivity();
@@ -428,6 +453,15 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 	local sweepRange = 0;
 	local digState = AHuman.NOTDIGGING;
 	local obstacleState = Actor.PROCEEDING;
+	local DigProgressTimer = Timer();
+	DigProgressTimer:SetSimTimeLimitMS(AI_DIG_PROGRESS_TIMEOUT_MS);
+	local DigCooldownTimer = Timer();
+	DigCooldownTimer:SetSimTimeLimitMS(AI_DIG_RETRY_COOLDOWN_MS);
+	DigCooldownTimer.ElapsedSimTimeMS = AI_DIG_RETRY_COOLDOWN_MS + 1; -- allow the first dig immediately; Reset on abort starts the real cooldown
+	local TunnelTimer = Timer();
+	TunnelTimer:SetSimTimeLimitMS(AI_TUNNEL_RETRY_INTERVAL_MS);
+	local DigBlockedPos = nil;
+	local DigBestDist = 0;
 	local Obst = {R_LOW = 1, R_FRONT = 2, R_HIGH = 3, R_UP = 5, L_UP = 6, L_HIGH = 8, L_FRONT = 9, L_LOW = 10};
 	local Facings = {{aim=0, facing=0}, {aim=1.4, facing=1.4}, {aim=1.4, facing=math.pi-1.4}, {aim=0, facing=math.pi}};
 	local function HitsObstacleAt(angle)
@@ -472,6 +506,68 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 	local NeedsNewPath, Waypoint, HasMovePath, Dist, CurrDist;
 	NeedsNewPath = true;
 
+	local function GetDigCapacity()
+		return SharedBehaviors.GetActorDigStrength(Owner);
+	end
+
+	-- Equip the tool that can actually break the needed material: regular Diggers are chosen by their
+	-- pathfinding estimate, while the Constructor's script digs up to AI_CONSTRUCTOR_DIG_STRENGTH (200)
+	-- despite its tiny estimate. neededIntegrity nil means "keep the current Constructor if chosen".
+	local function EquipDiggingToolFor(neededIntegrity)
+		local diggerStrength = Owner.DigStrength or 0;
+		if Owner:HasObjectInGroup("Tools - Constructors") then
+			local heldTool = Owner.EquippedItem;
+			local holdingConstructor = heldTool and heldTool:HasObjectInGroup("Tools - Constructors");
+			if diggerStrength <= 35 then
+				return Owner:EquipDeviceInGroup("Tools - Constructors", true);
+			end
+			if neededIntegrity == nil then
+				if holdingConstructor then
+					return true;
+				end
+			elseif neededIntegrity > diggerStrength and neededIntegrity <= AI_CONSTRUCTOR_DIG_STRENGTH then
+				if holdingConstructor or Owner:EquipDeviceInGroup("Tools - Constructors", true) then
+					return true;
+				end
+			end
+		end
+		return Owner:EquipDiggingTool(true);
+	end
+
+	-- Returns the material structural integrity at a scene position, or 0 for air/unknown.
+	local function GetTerrainIntegrity(pos)
+		local materialID = SceneMan:GetTerrMatter(pos.X, pos.Y);
+		if materialID == rte.airID then
+			return 0;
+		end
+		local material = SceneMan:GetMaterialFromID(materialID);
+		if not material then
+			return 0;
+		end
+		return material.StructuralIntegrity or 0;
+	end
+
+	local function StopDigging()
+		digState = AHuman.NOTDIGGING;
+		obstacleState = Actor.PROCEEDING;
+		AI.deviceState = AHuman.STILL;
+		AI.fire = false;
+		DigBlockedPos = nil;
+		DigProgressTimer:Reset();
+		StuckTimer:SetSimTimeLimitMS(1000);
+		Owner:EquipFirearm(true);
+	end
+
+	local function AbortDigging()
+		StopDigging();
+		DigCooldownTimer:Reset();
+		-- Ask for a fresh path instead of grinding the same wall again.
+		Waypoint = nil;
+		NeedsNewPath = true;
+		UpdatePathTimer:Reset();
+		StuckTimer:Reset();
+	end
+
 	Owner:RemoveNumberValue("AI_StuckForTime");
 
 	while true do
@@ -497,27 +593,67 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 			-- only if we have a digging tool
 			if Waypoint.Type ~= "drop" and Owner:HasObjectInGroup("Tools - Diggers") then
 				local PathSegRay = SceneMan:ShortestDistance(PrevWptPos, Waypoint.Pos, false); -- detect material blocking the path and start digging through it
-				if AI.teamBlockState ~= Actor.BLOCKED and SceneMan:CastStrengthRay(PrevWptPos, PathSegRay, 4, Free, 2, rte.doorID, true) then
+				if AI.teamBlockState ~= Actor.BLOCKED and not AI.Target and SceneMan:CastStrengthRay(PrevWptPos, PathSegRay, 4, Free, 2, rte.doorID, true) then
 					if SceneMan:ShortestDistance(Owner.Pos, Free, false):MagnitudeIsLessThan(Owner.Height*0.4) then	-- check that we're close enough to start digging
-						digState = AHuman.STARTDIG;
-						AI.deviceState = AHuman.DIGGING;
-						obstacleState = Actor.DIGPAUSING;
-						AI.jump = false;
-						nextLatMove = Actor.LAT_STILL;
-						sweepRange = math.min(0.5, Owner.AimRange);
-						StuckTimer:SetSimTimeLimitMS(6000);
+						local digCapacity = GetDigCapacity();
+						local requiredIntegrity = GetTerrainIntegrity(Free);
+						if requiredIntegrity <= digCapacity then
+							if DigCooldownTimer:IsPastSimTimeLimit() then
+								if digState == AHuman.NOTDIGGING then
+									DigProgressTimer:Reset();
+									DigBestDist = math.huge;
+									DigBlockedPos = nil;
+									EquipDiggingToolFor(requiredIntegrity); -- use the strongest tool that can break this wall
+								end
+								digState = AHuman.STARTDIG;
+								AI.deviceState = AHuman.DIGGING;
+								obstacleState = Actor.DIGPAUSING;
+								AI.jump = false;
+								nextLatMove = Actor.LAT_STILL;
+								sweepRange = math.min(AI_DIG_SWEEP_RANGE, Owner.AimRange);
+								StuckTimer:SetSimTimeLimitMS(6000);
+							else
+								digState = AHuman.NOTDIGGING;
+								obstacleState = Actor.PROCEEDING;
+							end
+						else
+							-- Material is too hard for anything we carry: do not waste ammo grinding it, request another route.
+							if digState ~= AHuman.NOTDIGGING then
+								StopDigging();
+							else
+								digState = AHuman.NOTDIGGING;
+								obstacleState = Actor.PROCEEDING;
+							end
+							if DigCooldownTimer:IsPastSimTimeLimit() then
+								DigCooldownTimer:Reset();
+								Waypoint = nil;
+								NeedsNewPath = true;
+								UpdatePathTimer:Reset();
+								StuckTimer:Reset();
+							end
+						end
+					else
+						if digState ~= AHuman.NOTDIGGING then
+							StopDigging();
+						else
+							digState = AHuman.NOTDIGGING;
+							obstacleState = Actor.PROCEEDING;
+						end
+					end
+				else
+					if digState ~= AHuman.NOTDIGGING then
+						StopDigging();
 					else
 						digState = AHuman.NOTDIGGING;
 						obstacleState = Actor.PROCEEDING;
+						StuckTimer:SetSimTimeLimitMS(1000);
 					end
-				else
-					digState = AHuman.NOTDIGGING;
-					obstacleState = Actor.PROCEEDING;
-					StuckTimer:SetSimTimeLimitMS(1000);
 				end
+			elseif digState ~= AHuman.NOTDIGGING then
+				StopDigging();
 			end
 
-			if digState == AHuman.NOTDIGGING and AI.deviceState ~= AHuman.DIGGING then
+			if Waypoint and digState == AHuman.NOTDIGGING and AI.deviceState ~= AHuman.DIGGING then
 				-- if our path isn't blocked enough to dig, but the headroom is too little, start crawling to get through
 				local heading = SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false):SetMagnitude(Owner.Height*0.5);
 
@@ -542,6 +678,10 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 					AI.proneState = AHuman.NOTPRONE;
 				end
 			end
+		end
+
+		if (Waypoint == nil or Waypoint.Type == "air") and digState ~= AHuman.NOTDIGGING then
+			StopDigging();
 		end
 
 		if Waypoint == nil or not Waypoint.Type then
@@ -711,90 +851,132 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 							-- Never use the jetpack while digging: it destabilizes aim and wastes fuel.
 							AI.jump = false;
 							nextLatMove = Actor.LAT_STILL;
-							if not AI.Target and Owner:EquipDiggingTool(true) then	-- switch to the digger if we have one
-								if Owner.FirearmIsEmpty then	-- reload if it's empty
+							-- Combat takes priority over tunneling: drop the dig and rearm.
+							if AI.Target and MovableMan:ValidMO(AI.Target) then
+								StopDigging();
+								DigCooldownTimer:Reset();
+							elseif not EquipDiggingToolFor(nil) then	-- switch to the digger if we have one
+								StopDigging();
+								DigCooldownTimer:Reset();
+							else
+								local equippedTool = Owner.EquippedItem;
+								local isConstructor = equippedTool and equippedTool:HasObjectInGroup("Tools - Constructors");
+								local digCapacity = GetDigCapacity();
+								local toWaypoint = SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false);
+								if toWaypoint.Magnitude <= Owner.MoveProximityLimit * 0.75 then
+									-- Reached the dig target; switch back to a firearm.
+									StopDigging();
+								elseif Owner.FirearmIsEmpty and not isConstructor then	-- reload if the digger is empty
 									AI.fire = false;
 									AI.Ctrl:SetState(Controller.WEAPON_RELOAD, true);
+									if DigProgressTimer:IsPastSimTimeLimit() then
+										AbortDigging();
+									end
+								elseif AI.teamBlockState == Actor.BLOCKED then
+									AI.fire = false;
+									nextLatMove = Actor.LAT_STILL;
 								else
-									if AI.teamBlockState == Actor.BLOCKED then
-										AI.fire = false;
-										nextLatMove = Actor.LAT_STILL;
+									local centerAngle = toWaypoint.AbsRadAngle;
+									local FreeCheck = Vector();
+
+									-- Body-height clearance straight ahead: center plus two points above it.
+									local canAdvance = true;
+									for _, verticalOffset in ipairs({0, -8, -16}) do
+										if SceneMan:CastNotMaterialRay(Owner.Pos + Vector(0, verticalOffset), Vector(14, 0):RadRotate(centerAngle), rte.airID, 3, false) >= 0 then
+											canAdvance = false;
+											break;
+										end
+									end
+									if canAdvance then
+										if toWaypoint.X < -1 then
+											nextLatMove = Actor.LAT_LEFT;
+										elseif toWaypoint.X > 1 then
+											nextLatMove = Actor.LAT_RIGHT;
+										end
 									else
-										local toWaypoint = SceneMan:ShortestDistance(Owner.Pos, Waypoint.Pos, false);
-										if toWaypoint.Magnitude <= Owner.MoveProximityLimit * 0.75 then
-											-- Reached the dig target; switch back to a firearm.
-											digState = AHuman.NOTDIGGING;
-											obstacleState = Actor.PROCEEDING;
-											AI.deviceState = AHuman.STILL;
-											AI.fire = false;
-											Owner:EquipFirearm(true);
-										else
-											local centerAngle = toWaypoint.AbsRadAngle;
-											local lookVec = Vector(1, 0):RadRotate(centerAngle);
-											local FreeCheck = Vector();
+										nextLatMove = Actor.LAT_STILL;
+									end
 
-											-- Body-height clearance straight ahead: center plus two points above it.
-											local canAdvance = true;
-											for _, verticalOffset in ipairs({0, -8, -16}) do
-												if SceneMan:CastNotMaterialRay(Owner.Pos + Vector(0, verticalOffset), Vector(14, 0):RadRotate(centerAngle), rte.airID, 3, false) >= 0 then
-													canAdvance = false;
+									-- Fire only at material still blocking the body-height passage we need.
+									-- Check the hit material so we abort on walls harder than our digger instead of grinding them.
+									local hasObstacle = false;
+									local undiggableObstacle = false;
+									local obstaclePos = nil;
+									local maxObstacleIntegrity = 0;
+									for _, verticalOffset in ipairs({0, -8, -16, -24, 8}) do
+										if SceneMan:CastStrengthRay(Owner.Pos + Vector(0, verticalOffset), Vector(64, 0):RadRotate(centerAngle), 4, FreeCheck, 2, rte.doorID, true) then
+											local materialID = SceneMan:GetTerrMatter(FreeCheck.X, FreeCheck.Y);
+											if materialID ~= rte.airID then
+												local material = SceneMan:GetMaterialFromID(materialID);
+												local integrity = material and (material.StructuralIntegrity or 0) or 0;
+												if integrity > maxObstacleIntegrity then
+													maxObstacleIntegrity = integrity;
+												end
+												if integrity > digCapacity then
+													undiggableObstacle = true;
 													break;
 												end
 											end
-											if canAdvance then
-												if CurrDist.X < -1 then
-													nextLatMove = Actor.LAT_LEFT;
-												elseif CurrDist.X > 1 then
-													nextLatMove = Actor.LAT_RIGHT;
-												end
-											else
-												nextLatMove = Actor.LAT_STILL;
-											end
-
-											-- Fire whenever material is still in front of us at body height or along the aim line.
-											local hasObstacle = false;
-											for _, verticalOffset in ipairs({0, -8, -16, -24, 8}) do
-												if SceneMan:CastStrengthRay(Owner.Pos + Vector(0, verticalOffset), Vector(64, 0):RadRotate(centerAngle), 4, FreeCheck, 2, rte.doorID, true) then
-													hasObstacle = true;
-													break;
-												end
-											end
-
-											if hasObstacle then
-												obstacleState = Actor.PROCEEDING;
-												local aimAngle = Owner:GetAimAngle(true);
-												local AimVec = Vector(1, 0):RadRotate(aimAngle);
-												local angDiff = math.asin(AimVec:Cross(lookVec));
-												AI.fire = math.abs(angDiff) < sweepRange;
-												local DigTarget;
-												if sweepCW then
-													DigTarget = Vector(1, 0):RadRotate(centerAngle + sweepRange);
-												else
-													DigTarget = Vector(1, 0):RadRotate(centerAngle - sweepRange);
-												end
-												angDiff = math.asin(AimVec:Cross(DigTarget));
-												if math.abs(angDiff) < 0.1 then
-													AI.Ctrl.AnalogAim = DigTarget;
-													sweepCW = not sweepCW;
-												else
-													local sweepSpeed = 10.0;
-													local sweepDir = sweepCW and 1 or -1;
-													AI.Ctrl.AnalogAim = Vector(1, 0):RadRotate(aimAngle + sweepDir * TimerMan.AIDeltaTimeSecs * sweepSpeed);
-												end
-											else
-												obstacleState = Actor.PROCEEDING;
-												AI.Ctrl.AnalogAim = lookVec;
-												AI.fire = false;
+											hasObstacle = true;
+											if not obstaclePos then
+												obstaclePos = Vector(FreeCheck.X, FreeCheck.Y);
 											end
 										end
 									end
+
+									if undiggableObstacle then
+										AbortDigging();
+									elseif hasObstacle and obstaclePos then
+										-- Switch to the Constructor when the blocking material is harder than our digger can break.
+										if maxObstacleIntegrity > (Owner.DigStrength or 0) then
+											EquipDiggingToolFor(maxObstacleIntegrity);
+										end
+										obstacleState = Actor.PROCEEDING;
+										-- Aim at the nearest blocking point instead of the far waypoint direction, so the
+										-- tunnel follows the shortest line through the wall and does not waste ammo into air.
+										local digAngle = SceneMan:ShortestDistance(Owner.Pos, obstaclePos, false).AbsRadAngle;
+										local aimAngle = Owner:GetAimAngle(true);
+										local aimVec = Vector(1, 0):RadRotate(aimAngle);
+										local digVec = Vector(1, 0):RadRotate(digAngle);
+										local aimFacingDig = (aimVec.X * digVec.X + aimVec.Y * digVec.Y) > 0;
+										AI.fire = aimFacingDig and math.abs(math.asin(aimVec:Cross(digVec))) < sweepRange;
+										local DigTarget = Vector(1, 0):RadRotate(digAngle + (sweepCW and sweepRange or -sweepRange));
+										local aimFacingSweep = (aimVec.X * DigTarget.X + aimVec.Y * DigTarget.Y) > 0.7;
+										if aimFacingSweep and math.abs(math.asin(aimVec:Cross(DigTarget))) < 0.1 then
+											AI.Ctrl.AnalogAim = DigTarget;
+											sweepCW = not sweepCW;
+										else
+											local sweepSpeed = 10.0;
+											local sweepDir = sweepCW and 1 or -1;
+											AI.Ctrl.AnalogAim = Vector(1, 0):RadRotate(aimAngle + sweepDir * TimerMan.AIDeltaTimeSecs * sweepSpeed);
+										end
+
+										-- Progress check: stop digging when neither the actor nor the blocking material moves.
+										if not DigBlockedPos then
+											DigBlockedPos = obstaclePos;
+											DigBestDist = toWaypoint.Magnitude;
+											DigProgressTimer:Reset();
+										else
+											if SceneMan:ShortestDistance(DigBlockedPos, obstaclePos, SceneMan.SceneWrapsX).Magnitude > 6 then
+												DigBlockedPos = obstaclePos;
+												DigProgressTimer:Reset();
+											end
+											if toWaypoint.Magnitude < DigBestDist - 4 then
+												DigBestDist = toWaypoint.Magnitude;
+												DigProgressTimer:Reset();
+											end
+											if DigProgressTimer:IsPastSimTimeLimit() then
+												AbortDigging();
+											end
+										end
+									else
+										obstacleState = Actor.PROCEEDING;
+										AI.Ctrl.AnalogAim = Vector(1, 0):RadRotate(centerAngle);
+										AI.fire = false;
+										DigBlockedPos = nil;
+										DigProgressTimer:Reset();
+									end
 								end
-							else
-								digState = AHuman.NOTDIGGING;
-								obstacleState = Actor.PROCEEDING;
-								AI.deviceState = AHuman.STILL;
-								AI.fire = false;
-								Owner:EquipFirearm(true);
 							end
 						else	-- not digging
 							if not AI.Target then
@@ -1059,6 +1241,30 @@ function SharedBehaviors.GoToWpt(AI, Owner, Abort)
 			while Owner.IsWaitingOnNewMovePath do
 				local _ai, _ownr, _abrt = coroutine.yield();
 				if _abrt then return true end
+			end
+
+			-- No path found, but the objective may be behind terrain we can tunnel through. Add a short
+			-- temporary tunnel waypoint just past the first diggable obstacle and let the digging logic work.
+			if Owner.MovePathSize == 0 and not Owner.MOMoveTarget and Owner:GetWaypointListSize() > 0 and Owner:HasObjectInGroup("Tools - Diggers") and not AI.Target and TunnelTimer:IsPastSimTimeLimit() then
+				TunnelTimer:Reset();
+				local GoalPos = Owner:GetLastAIWaypoint();
+				local GoalVec = SceneMan:ShortestDistance(Owner.Pos, GoalPos, false);
+				if GoalVec.Magnitude > Owner.Height * 0.5 then
+					local CastOrigin = Owner.Pos + Vector(0, -Owner.Height * 0.15);
+					local CastRay = SceneMan:ShortestDistance(CastOrigin, GoalPos, false);
+					CastRay:CapMagnitude(AI_TUNNEL_RAY_LENGTH);
+					local Hit = Vector();
+					if SceneMan:CastStrengthRay(CastOrigin, CastRay, 4, Hit, 2, rte.doorID, true) then
+						local hitIntegrity = GetTerrainIntegrity(Hit);
+						if hitIntegrity > 0 and hitIntegrity <= GetDigCapacity() then
+							local tunnelPoint = Hit + CastRay.Normalized * AI_TUNNEL_STEP;
+							SceneMan:ForceBounds(tunnelPoint);
+							if SceneMan:ShortestDistance(Owner.Pos, tunnelPoint, false):MagnitudeIsGreaterThan(Owner.Height * 0.3) then
+								Owner:AddToMovePathEnd(tunnelPoint);
+							end
+						end
+					end
+				end
 			end
 
 			-- have we arrived?

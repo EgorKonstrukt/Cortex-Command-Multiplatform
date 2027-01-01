@@ -1163,7 +1163,10 @@ function MetaFight:SearchLZ(player)
 
 				-- Set an appropriate Loadout from this player's Tech
 				local orderOK = false;
-				if obstacleHeight < 30 then
+				-- Send an Engineer with a Constructor now and then, especially against dug-in positions.
+				if obstacleHeight >= 60 and math.random() < 0.3 then
+					orderOK = self:OrderEngineerLoadout(player, team);
+				elseif obstacleHeight < 30 then
 					if math.random() > self:GetCrabToHumanSpawnRatio(MetaMan:GetMetaPlayerOfInGamePlayer(player).NativeTechModule) then
 						if math.random() > 0.2 then
 							if math.random() < self.Difficulty/100 then
@@ -1423,7 +1426,10 @@ function MetaFight:OrderHeavyLoadout(player, team)
 		end
 
 		if diggers < 1 then
-			self:AddOverridePurchase(CreateHDFirearm("Light Digger", "Base.rte"), player);
+			local fallbackDigger = RandomHDFirearm("Tools - Diggers", MetaPlayer.NativeTechModule) or CreateHDFirearm("Medium Digger", "Base.rte");
+			if fallbackDigger then
+				self:AddOverridePurchase(fallbackDigger, player);
+			end
 		end
 
 		return true;
@@ -1484,7 +1490,10 @@ function MetaFight:OrderMediumLoadout(player, team)
 		end
 
 		if diggers < 1 then
-			self:AddOverridePurchase(CreateHDFirearm("Light Digger", "Base.rte"), player);
+			local fallbackDigger = RandomHDFirearm("Tools - Diggers", MetaPlayer.NativeTechModule) or CreateHDFirearm("Medium Digger", "Base.rte");
+			if fallbackDigger then
+				self:AddOverridePurchase(fallbackDigger, player);
+			end
 		end
 
 		return true;
@@ -1539,7 +1548,64 @@ function MetaFight:OrderLightLoadout(player, team)
 		end
 
 		if diggers < 1 then
-			self:AddOverridePurchase(CreateHDFirearm("Light Digger", "Base.rte"), player);
+			local fallbackDigger = RandomHDFirearm("Tools - Diggers", MetaPlayer.NativeTechModule) or CreateHDFirearm("Medium Digger", "Base.rte");
+			if fallbackDigger then
+				self:AddOverridePurchase(fallbackDigger, player);
+			end
+		end
+
+		return true;
+	end
+end
+
+function MetaFight:OrderEngineerLoadout(player, team)
+	local MetaPlayer = MetaMan:GetMetaPlayerOfInGamePlayer(player);
+
+	-- Pick a craft to deliver with
+	local Craft = MetaFight:PickCraft(MetaPlayer);
+	local passengerLimit = Craft.MaxPassengers;
+
+	-- Limit passengers based on difficulty
+	if passengerLimit > 1 then
+		if self.Difficulty < 70 then
+			passengerLimit = SelectRand(1, passengerLimit);
+		end
+
+		if passengerLimit > 1 and self.Difficulty < 30 then
+			passengerLimit = passengerLimit - 1;
+		end
+	end
+
+	if Craft then
+		self:AddOverridePurchase(Craft, player);
+
+		-- The max allowed weight of this craft plus cargo
+		local craftMaxMass = Craft.MaxInventoryMass;
+		if craftMaxMass < 0 then
+			craftMaxMass = math.huge;
+		elseif craftMaxMass < 1 then
+			if math.random() < 0.5 then
+				Craft = RandomACDropShip("Craft", "Base.rte");
+			else
+				Craft = RandomACRocket("Craft", "Base.rte");
+			end
+			craftMaxMass = Craft.MaxInventoryMass;
+		end
+
+		local totalMass = 0;
+		for actorsInCargo = 1, 10 do
+			if actorsInCargo == 1 then
+				-- At least one Engineer with a Constructor and a digger per Engineer drop
+				totalMass = totalMass + self:PurchaseEngineerInfantry(player, MetaPlayer.NativeTechModule);
+			else
+				local d, m = self:PurchaseLightInfantry(player, MetaPlayer.NativeTechModule);
+				totalMass = totalMass + m;
+			end
+
+			-- Stop adding actors when the cargo limit is reached
+			if actorsInCargo >= passengerLimit or totalMass > craftMaxMass then
+				break;
+			end
 		end
 
 		return true;
@@ -1600,7 +1666,10 @@ function MetaFight:OrderScoutLoadout(player, team)
 		end
 
 		if diggers < 1 then
-			self:AddOverridePurchase(CreateHDFirearm("Light Digger", "Base.rte"), player);
+			local fallbackDigger = RandomHDFirearm("Tools - Diggers", MetaPlayer.NativeTechModule) or CreateHDFirearm("Medium Digger", "Base.rte");
+			if fallbackDigger then
+				self:AddOverridePurchase(fallbackDigger, player);
+			end
 		end
 
 		return true;
@@ -1680,9 +1749,14 @@ function MetaFight:PurchaseHeavyInfantry(player, techID)
 				mass = mass + Cargo.Mass;
 			else
 				Cargo = RandomHDFirearm("Tools - Diggers", techID);
-				self:AddOverridePurchase(Cargo, player);
-				mass = mass + Cargo.Mass;
-				digger = 1;
+				if not Cargo then
+					Cargo = CreateHDFirearm("Medium Digger", "Base.rte");
+				end
+				if Cargo then
+					self:AddOverridePurchase(Cargo, player);
+					mass = mass + Cargo.Mass;
+					digger = 1;
+				end
 			end
 		else
 			Cargo = RandomTDExplosive("Bombs - Grenades", techID);
@@ -1726,9 +1800,14 @@ function MetaFight:PurchaseMediumInfantry(player, techID)
 				mass = mass + Cargo.Mass;
 			else
 				Cargo = RandomHDFirearm("Tools - Diggers", techID);
-				self:AddOverridePurchase(Cargo, player);
-				mass = mass + Cargo.Mass;
-				digger = 1;
+				if not Cargo then
+					Cargo = CreateHDFirearm("Medium Digger", "Base.rte");
+				end
+				if Cargo then
+					self:AddOverridePurchase(Cargo, player);
+					mass = mass + Cargo.Mass;
+					digger = 1;
+				end
 			end
 		else
 			Cargo = RandomHDFirearm("Weapons - Secondary", techID);
@@ -1772,9 +1851,14 @@ function MetaFight:PurchaseLightInfantry(player, techID)
 				mass = mass + Cargo.Mass;
 			else
 				Cargo = RandomHDFirearm("Tools - Diggers", techID);
-				self:AddOverridePurchase(Cargo, player);
-				mass = mass + Cargo.Mass;
-				digger = 1;
+				if not Cargo then
+					Cargo = CreateHDFirearm("Medium Digger", "Base.rte");
+				end
+				if Cargo then
+					self:AddOverridePurchase(Cargo, player);
+					mass = mass + Cargo.Mass;
+					digger = 1;
+				end
 			end
 		else
 			Cargo = RandomHDFirearm("Weapons - Secondary", techID);
@@ -1786,6 +1870,40 @@ function MetaFight:PurchaseLightInfantry(player, techID)
 	end
 
 	return digger, mass;
+end
+
+function MetaFight:PurchaseEngineerInfantry(player, techID)
+	local mass = 0;
+	local Cargo = RandomAHuman("Actors - Light", techID);
+	if not Cargo or Cargo.ModuleID ~= techID then
+		Cargo = RandomAHuman("Actors", techID);
+	end
+
+	if Cargo then
+		self:AddOverridePurchase(Cargo, player);
+		mass = mass + Cargo.Mass;
+
+		local Weapon = RandomHDFirearm("Weapons - Light", techID) or RandomHDFirearm("Weapons - Primary", techID);
+		if Weapon then
+			self:AddOverridePurchase(Weapon, player);
+			mass = mass + Weapon.Mass;
+		end
+
+		local Constructor = CreateHDFirearm("Constructor", "Base.rte");
+		if Constructor then
+			self:AddOverridePurchase(Constructor, player);
+			mass = mass + Constructor.Mass;
+		end
+
+		local Digger = RandomHDFirearm("Tools - Diggers", techID) or CreateHDFirearm("Medium Digger", "Base.rte");
+		if Digger then
+			self:AddOverridePurchase(Digger, player);
+			mass = mass + Digger.Mass;
+		end
+	end
+
+	self.EngineerPurchases = (self.EngineerPurchases or 0) + 1;
+	return mass;
 end
 
 function MetaFight:PurchaseScoutInfantry(player, techID)
@@ -1813,6 +1931,18 @@ function MetaFight:PurchaseScoutInfantry(player, techID)
 				mass = mass + Cargo.Mass;
 			end
 		end
+
+		if math.random() < rte.DiggersRate then
+			Cargo = RandomHDFirearm("Tools - Diggers", techID);
+			if not Cargo then
+				Cargo = CreateHDFirearm("Medium Digger", "Base.rte");
+			end
+			if Cargo then
+				self:AddOverridePurchase(Cargo, player);
+				mass = mass + Cargo.Mass;
+				digger = 1;
+			end
+		end
 	end
 
 	return digger, mass;
@@ -1833,7 +1963,13 @@ function MetaFight:CreateHeavyInfantry(mode, techID)
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techID));
 
 		if math.random() < rte.DiggersRate then
-			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techID));
+			local Digger = RandomHDFirearm("Tools - Diggers", techID);
+			if not Digger then
+				Digger = CreateHDFirearm("Medium Digger", "Base.rte");
+			end
+			if Digger then
+				Passenger:AddInventoryItem(Digger);
+			end
 		else
 			Passenger:AddInventoryItem(RandomTDExplosive("Bombs - Grenades", techID));
 			if math.random() < 0.5 then
@@ -1855,7 +1991,13 @@ function MetaFight:CreateMediumInfantry(mode, techID)
 		Passenger.AIMode = mode;
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Light", techID));
 		if math.random() < rte.DiggersRate then
-			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techID));
+			local Digger = RandomHDFirearm("Tools - Diggers", techID);
+			if not Digger then
+				Digger = CreateHDFirearm("Medium Digger", "Base.rte");
+			end
+			if Digger then
+				Passenger:AddInventoryItem(Digger);
+			end
 		else
 			Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techID));
 		end
@@ -1874,7 +2016,13 @@ function MetaFight:CreateLightInfantry(mode, techID)
 		Passenger.AIMode = mode;
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Light", techID));
 		if math.random() < rte.DiggersRate then
-			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techID));
+			local Digger = RandomHDFirearm("Tools - Diggers", techID);
+			if not Digger then
+				Digger = CreateHDFirearm("Medium Digger", "Base.rte");
+			end
+			if Digger then
+				Passenger:AddInventoryItem(Digger);
+			end
 		else
 			Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techID));
 		end

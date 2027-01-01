@@ -149,6 +149,66 @@ while the native AI's wins left more units alive. The duels are long and high va
 leaves orbit, which is why losses are clamped and treated as rough. A larger sample and a real
 cover system are the next steps.
 
+## Engineering pass (digging, fortifications, Engineer+Constructor)
+
+### Implementation
+
+- **Smart Digger tunneling (`SharedBehaviors.GoToWpt`)**: an AI Digger only tunnels when it has no
+  visible target, the next path segment is blocked within body height (`Height * 0.4`), and the
+  blocking material's `StructuralIntegrity` is within the actor's dig strength. It aims at the
+  blocking hit and fires only while facing it, stops once `CastStrengthRay` clears and re-equips its
+  firearm, aborts on hard material or no progress (3000 ms progress timeout, 5000 ms retry cooldown)
+  with a repath, and yields to combat when an enemy target appears. When no path exists and the
+  actor has a Digger, it appends a tunnel waypoint toward the objective. `GetActorDigStrength`
+  defaults to 95, and a Constructor raises it to 200 (GoldDig uses the helper as well).
+- **Engineer trigger tuning (`NativeHumanAI.lua`)**: initial trigger after 20-35 s; damage trigger
+  uses a 30-45 s cooldown for any role including Brains; undamaged Sentry/Patrol defenders build on
+  a slow 90-150 s peacetime timer (Brains remain damage-gated); GOLDDIG/BRAINHUNT/idle do not
+  trigger construction.
+- **Constructor layouts (`Constructor.lua`, `HumanBehaviors.Engineer`)**: 30 blocks for the standard
+  layout, 26 for Brains, with a queue cap of 30 and `AIBuildRemaining` gating; Engineer seeds aim
+  for 200 ms. Engineers always carry a Constructor in `DeliveryCreationHandler.CreateEngineerInfantry`,
+  MetaFight, SkirmishDefense, BunkerBreach, Siege and Endless War; MetaFight can order and purchase
+  Engineer+Constructor. `AIBattle` prints `AIBATTLE_STATS engineerConstructorSpawns` under
+  `CCCP_AI_BATTLE_REPORT`.
+- **Loadout constants**: Engineer weight 3 (baseline), Digger extra chance 0.35 (from 0.15),
+  `rte.DiggersRate` 0.5 (from 0.4), Endless War `TeamTech` defaults in `Index.ini` with a
+  deterministic fallback in `War.lua` (digger chance 0.22, Engineer wave Constructor 0.35,
+  base Digger preference 0.75).
+
+### Benchmark and tuning results
+
+10-seed A/B of AI Battle (baseline `HEAD` vs tuned new loader), 20 runs total, all clean:
+
+| Metric | Baseline HEAD | Tuned |
+| --- | ---: | ---: |
+| Median battle length | 4024 updates | 2964 updates (-26.3%) |
+| Mean battle length | 4634 updates | 4757 updates (+2.7%) |
+| Mean team deaths | 19.1 | 15.3 |
+| `engineerConstructorSpawns` | - | 15 total (>0 in 5/10 seeds) |
+| Clean runs | - | 20/20 |
+
+An earlier untuned peacetime trigger inflated the mean battle length to 10596 updates (+129%). It
+was fixed by damage-gating Brains, removing the idle trigger, moving peacetime building to the slow
+timer, reverting the layout sizes, and tuning Engineer weight. The team death metric is a rough
+counter (see notes below).
+
+Notes:
+
+- AI Battle per-seed runs are nondeterministic because of pre-existing AI threading; baseline
+  `HEAD` seeds also vary (baseline seed 2: 6906 vs 5981; new seed 8: 5299 vs 6196; new seeds 1, 3
+  and 6 were reproducible).
+- Negative team death counts come from the pre-existing orbit-return decrement
+  (`Activity.cpp:884`).
+
+### Verification
+
+- Zero Lua/script errors in `-headless -selftest` (45), default determinism (2/2 at 500 updates),
+  scripted/windowed determinism (2/2 at 300 updates), and network selftest (464).
+- AI Battle direct run and 10-seed A/B completed cleanly (20/20); Endless War ran 1 + 3000
+  updates. Runtime stress baseline at 3000 updates: wall 21.041 s, CPU 34.953 s, simulation
+  2.626 ms/update.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the

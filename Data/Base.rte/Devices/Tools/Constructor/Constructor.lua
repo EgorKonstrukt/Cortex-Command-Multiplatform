@@ -61,6 +61,7 @@ function Create(self)
 
 	self.buildTimer = Timer();
 	self.buildList = {};
+	self.maxAutoBuildBlocks = 30; -- cap the auto-build queue so repeated AI orders stay cheap (fits both auto-build layouts)
 	self.buildCost = 10;	--How much resource is required per one build 3 x 3 px piece
 	self.sprayCost = self.buildCost * 0.5;
 
@@ -166,7 +167,7 @@ function Create(self)
 
 		Vector(-1, -1),
 		Vector(0, -1),
-		Vector(1, -1),
+		Vector(1, -1)
 	};
 end
 
@@ -240,6 +241,9 @@ function Update(self)
 					end
 					local snappos = ConstructorSnapPos(actor.Pos, self.buildSize);
 					for i = 1, #buildscheme do
+						if #self.buildList >= self.maxAutoBuildBlocks then
+							break;
+						end
 						local temppos = snappos + Vector(buildscheme[i].X * self.buildSize, buildscheme[i].Y * self.buildSize);
 						local buildThis = {};
 						buildThis[1] = temppos.X;
@@ -545,8 +549,10 @@ function Update(self)
 
 		self.buildList = tempList;
 
-		-- report the remaining build queue so AI behaviors can wait for construction to finish
-		local remainingBuilds = self.operatedByAI and #self.buildList or 0;
+		-- report the remaining build queue so AI behaviors can wait for construction to finish.
+		-- Do not report work when the next block cannot be afforded, so AI engineers do not wait on a stalled queue.
+		local activeAutoBuild = self.operatedByAI and (actor.AIMode == Actor.AIMODE_GOLDDIG or self:GetNumberValue("AIWantsBuild") == 1);
+		local remainingBuilds = (activeAutoBuild and self.resource >= self.buildCost and #self.buildList > 0) and #self.buildList or 0;
 		if remainingBuilds ~= self.lastReportedBuildRemaining then
 			self.lastReportedBuildRemaining = remainingBuilds;
 			if remainingBuilds > 0 then

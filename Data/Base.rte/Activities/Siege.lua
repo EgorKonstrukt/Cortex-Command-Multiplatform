@@ -20,6 +20,14 @@ Add defender units by placing areas named:
 "Anti-Air1" to "Anti-Air5"
 --]]
 
+-- Safely add a Base.rte HDFirearm to an actor; CreateHDFirearm returns nil when a preset is missing.
+local function AddBaseFirearmIfCreated(actor, presetName)
+	local item = CreateHDFirearm(presetName, "Base.rte");
+	if item then
+		actor:AddInventoryItem(item);
+	end
+end
+
 function Siege:StartActivity()
 	self.PlayerTeam = Activity.TEAM_2;
 
@@ -841,7 +849,7 @@ function Siege:CreateRandomInfantry(mode, techName)
 			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techName));
 		else
 			if self.DiggersEssential then
-				Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+				AddBaseFirearmIfCreated(Passenger, "Light Digger");
 			end
 		end
 
@@ -869,7 +877,7 @@ function Siege:CreateSWATInfantry(mode, techName)
 		end
 
 		if self.DiggersEssential then
-			Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+			AddBaseFirearmIfCreated(Passenger, "Light Digger");
 		end
 
 		-- Set AI mode and team so it knows who and what to fight for!
@@ -890,7 +898,7 @@ function Siege:CreateLightInfantry(mode, techName)
 		end
 
 		if self.DiggersEssential then
-			Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+			AddBaseFirearmIfCreated(Passenger, "Light Digger");
 		end
 
 		-- Set AI mode and team so it knows who and what to fight for!
@@ -918,7 +926,7 @@ function Siege:CreateHeavyInfantry(mode, techName)
 			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techName));
 		else
 			if self.DiggersEssential then
-				Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+				AddBaseFirearmIfCreated(Passenger, "Light Digger");
 			end
 		end
 
@@ -943,7 +951,7 @@ function Siege:CreateArtilleryInfantry(mode, techName)
 			Passenger:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techName));
 		else
 			if self.DiggersEssential then
-				Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+				AddBaseFirearmIfCreated(Passenger, "Light Digger");
 			end
 		end
 
@@ -965,7 +973,7 @@ function Siege:CreateMediumInfantry(mode, techName)
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techName));
 
 		if self.DiggersEssential then
-			Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+			AddBaseFirearmIfCreated(Passenger, "Light Digger");
 		end
 
 		-- Set AI mode and team so it knows who and what to fight for!
@@ -987,7 +995,7 @@ function Siege:CreateScoutInfantry(mode, techName)
 		end
 
 		if self.DiggersEssential then
-			Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+			AddBaseFirearmIfCreated(Passenger, "Light Digger");
 		end
 
 		-- Set AI mode and team so it knows who and what to fight for!
@@ -1010,7 +1018,7 @@ function Siege:CreateSniper(mode, techName)
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techName));
 
 		if self.DiggersEssential then
-			Passenger:AddInventoryItem(CreateHDFirearm("Light Digger", "Base.rte"));
+			AddBaseFirearmIfCreated(Passenger, "Light Digger");
 		end
 
 		-- Set AI mode and team so it knows who and what to fight for!
@@ -1024,7 +1032,8 @@ function Siege:CreateEngineer(mode, techName)
 	local Passenger = RandomAHuman("Actors - Light", techName);
 	if Passenger then
 		Passenger:AddInventoryItem(RandomHDFirearm("Weapons - Light", techName));
-		Passenger:AddInventoryItem(CreateHDFirearm("Medium Digger", "Base.rte"));
+		AddBaseFirearmIfCreated(Passenger, "Medium Digger");
+		AddBaseFirearmIfCreated(Passenger, "Constructor");
 
 		-- Set AI mode and team so it knows who and what to fight for!
 		Passenger.AIMode = mode or Actor.AIMODE_GOLDDIG;
@@ -1047,7 +1056,7 @@ function Siege:CreateBrainBot(mode, team, techName)
 	local Act = RandomAHuman("Brains", techName);
 	if Act then
 		Act:AddInventoryItem(RandomHDFirearm("Weapons - Light", techName));
-		Act:AddInventoryItem(CreateHDFirearm("Medium Digger", "Base.rte"));
+		AddBaseFirearmIfCreated(Act, "Medium Digger");
 
 		if math.random() < 0.5 then
 			Act:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techName));

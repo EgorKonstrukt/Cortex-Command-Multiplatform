@@ -351,12 +351,61 @@ function War:SetupDifficulty()
 	War:DebugOnlyPrint("Spawn Time Variation: " .. self.RandomSpawnVariation)
 end
 
+-- Deterministic fallback tech when a team has no valid tech assigned (e.g. CLI launches without
+-- preset Team Techs). Prefers the standard faction order, then any installed faction sorted by name.
+function War:GetFallbackTeamTech(team)
+	local preferredTechs = {"Coalition.rte", "Ronin.rte", "Imperatus.rte", "Dummy.rte"}
+	if self.AllFactions == nil then
+		return nil
+	end
+	if team ~= nil and team >= 0 then
+		local preferred = preferredTechs[team + 1]
+		if preferred ~= nil and self.AllFactions[preferred] ~= nil then
+			return preferred
+		end
+	end
+	if self.SortedFactionTechs == nil then
+		self.SortedFactionTechs = {}
+		for fileName, _ in pairs(self.AllFactions) do
+			if fileName ~= "-All-" then
+				table.insert(self.SortedFactionTechs, fileName)
+			end
+		end
+		table.sort(self.SortedFactionTechs)
+	end
+	local factionCount = #self.SortedFactionTechs
+	if factionCount > 0 then
+		local index = 1
+		if team ~= nil and team >= 0 then
+			index = (team % factionCount) + 1
+		end
+		return self.SortedFactionTechs[index]
+	end
+	return "-All-"
+end
+
+function War:GetTeamTechName(team)
+	local tech = self:GetTeamTech(team)
+	if tech == nil or tech == "" or tech == "-Random-" then
+		tech = (self.TeamTechs ~= nil) and self.TeamTechs[team] or nil
+	end
+	if tech ~= nil and tech ~= "-All-" and (self.AllFactions == nil or self.AllFactions[tech] == nil) then
+		tech = nil
+	end
+	if tech == nil or tech == "" then
+		tech = War:GetFallbackTeamTech(team)
+	end
+	return tech
+end
+
 function War:SetupFactionTechs()
 	-- Collect list of all faction techs
 	self.TeamFactions = {}
 	self.UnusedFactions = {}
 	self.AllFactions = {}
 	self.AllBombs = {}
+	self.TeamTechs = {}
+	self.SortedFactionTechs = nil
 	for module in PresetMan.Modules do
 		if module.IsFaction then
 			local faction = {}
@@ -436,21 +485,6 @@ function War:SetupFactionTechs()
 		print("---------")
 	end
 
-	-- Handle the "All" faction which results in nil value for self.TeamFactions
-	for _, team in pairs(self.GameState.ActiveTeams) do
-		if self.TeamFactions[team] == nil then
-			self.TeamFactions[team] = {
-				Name = "All",
-				FileName = "Base.rte",
-				HasDropship = true,
-				HasRocket = true,
-				HasCrate = true,
-				HasSniper = true,
-				HasExplosive = true,
-				HasCQB = true
-			}
-		end
-	end
 	self.AllFactions["-All-"] = {
 		Name = "All",
 		FileName = "Base.rte",
@@ -461,6 +495,35 @@ function War:SetupFactionTechs()
 		HasExplosive = true,
 		HasCQB = true
 	}
+
+	-- Resolve a valid tech for every active team. Presets normally set Team1Tech..Team4Tech, but
+	-- if a team launches without one (e.g. CLI) or names a missing tech, choose a deterministic
+	-- installed faction so later self.AllFactions[tech] lookups are never nil.
+	local usedTechs = {}
+	for _, team in pairs(self.GameState.ActiveTeams) do
+		local tech = self:GetTeamTech(team)
+		if tech ~= "-All-" and (tech == nil or tech == "" or tech == "-Random-" or self.AllFactions[tech] == nil) then
+			tech = War:GetFallbackTeamTech(team)
+		end
+		self.TeamTechs[team] = tech
+		if self.TeamFactions[team] == nil then
+			if tech ~= "-All-" and tech ~= nil and self.AllFactions[tech] ~= nil then
+				self.TeamFactions[team] = self.AllFactions[tech]
+			else
+				self.TeamFactions[team] = self.AllFactions["-All-"]
+			end
+		end
+		if tech ~= nil and tech ~= "-All-" then
+			usedTechs[tech] = true
+		end
+	end
+
+	-- Keep the unused pool consistent with fallback assignments (used by mercenary / "-All-" waves)
+	for i = #self.UnusedFactions, 1, -1 do
+		if usedTechs[self.UnusedFactions[i].FileName] then
+			table.remove(self.UnusedFactions, i)
+		end
+	end
 end
 
 function War:SetupScene()
@@ -1462,10 +1525,17 @@ function War:GenerateWaveSettings(team, firstWave)
 	local previousWave = self.GameState.UpcomingWaves[#self.GameState.UpcomingWaves]
 	local newWave = {}
 	newWave.Team = team
-	newWave.Tech = self:GetTeamTech(team)
+	newWave.Tech = War:GetTeamTechName(team)
 	if newWave.Tech == "-All-" then
-		local randomFaction = self.UnusedFactions[math.random(1, #self.UnusedFactions)]
-		newWave.Tech = randomFaction.FileName
+		if #self.UnusedFactions > 0 then
+			local randomFaction = self.UnusedFactions[math.random(1, #self.UnusedFactions)]
+			newWave.Tech = randomFaction.FileName
+		else
+			newWave.Tech = War:GetFallbackTeamTech(team)
+		end
+	end
+	if newWave.Tech == nil or newWave.Tech == "" then
+		newWave.Tech = War:GetFallbackTeamTech(team)
 	end
 	newWave.WaveTimer = Timer()
 	newWave.GoldMultiplier = 1
@@ -1496,9 +1566,13 @@ function War:GenerateWaveSettings(team, firstWave)
 
 	-- Mercenaries use random unused faction (including mods)
 	if newWave.WaveType == "Mercenary" then
-		local mercenary = self.UnusedFactions[math.random(1, #self.UnusedFactions)]
-		newWave.Tech = mercenary.FileName
-		newWave.MercenaryName = mercenary.Name
+		if #self.UnusedFactions > 0 then
+			local mercenary = self.UnusedFactions[math.random(1, #self.UnusedFactions)]
+			newWave.Tech = mercenary.FileName
+			newWave.MercenaryName = mercenary.Name
+		elseif newWave.Tech == nil or newWave.Tech == "" or (newWave.Tech ~= "-All-" and self.AllFactions[newWave.Tech] == nil) then
+			newWave.Tech = War:GetFallbackTeamTech(team)
+		end
 	end
 
 	newWave.DropZoneSelected = false
@@ -1601,33 +1675,36 @@ function War:GetRandomWaveType(team, tech)
 	waveWeights["Grenadier"] = tonumber(self.Config.SpecialistWeightGrenadier)--10
 	waveWeights["Close Quarters"] = tonumber(self.Config.SpecialistWeightCQB)--10
 
+	local faction = self.AllFactions[tech] or self.AllFactions["-All-"]
+
 	-- Remove mercenary if this is an "-All-" team
-	if self:GetTeamTech(team) == "-All-" then
+	if War:GetTeamTechName(team) == "-All-" then
 		waveWeights["Mercenary"] = 0
 	end
 
 	-- Remove Mecha for techs with crab ratio of 0
-	if War:GetCrabToHumanSpawnRatio(PresetMan:GetModuleID(tech)) == 0 then
+	local techID = (tech ~= nil and tech ~= "") and PresetMan:GetModuleID(tech) or -1
+	if War:GetCrabToHumanSpawnRatio(techID) == 0 then
 		waveWeights["Mecha"] = 0
 	end
 
 	-- Remove orbital drop if faction only has crates
-	if not self.AllFactions[tech].HasDropship and not self.AllFactions[tech].HasDropship and self.AllFactions[tech].HasCrate then
+	if not faction.HasDropship and not faction.HasDropship and faction.HasCrate then
 		waveWeights["Orbital Drop"] = 0
 	end
 
 	local normalOffset = 0
 	-- Remove special weapons waves for techs without them
 	-- Add their weight to Normal to not throw off balance
-	if not self.AllFactions[tech].HasSniper then
+	if not faction.HasSniper then
 		normalOffset = normalOffset + waveWeights["Sniper"]
 		waveWeights["Sniper"] = 0
 	end
-	if not self.AllFactions[tech].HasExplosive then
+	if not faction.HasExplosive then
 		normalOffset = normalOffset + waveWeights["Grenadier"]
 		waveWeights["Grenadier"] = 0
 	end
-	if not self.AllFactions[tech].HasCQB then
+	if not faction.HasCQB then
 		normalOffset = normalOffset + waveWeights["Close Quarters"]
 		waveWeights["Close Quarters"] = 0
 	end
@@ -1645,8 +1722,9 @@ function War:GetRandomWaveType(team, tech)
 end
 
 function War:GetWaveTypeSettings(waveType, tech)
+	local techID = (tech ~= nil and tech ~= "") and PresetMan:GetModuleID(tech) or -1
 	local settings = {
-		mechaChance = War:GetCrabToHumanSpawnRatio(PresetMan:GetModuleID(tech)),
+		mechaChance = War:GetCrabToHumanSpawnRatio(techID),
 		heavyActorChance = 0.2,
 		primaryWeaponChance = 1,
 		sniperChance = 0,
@@ -1660,8 +1738,9 @@ function War:GetWaveTypeSettings(waveType, tech)
 		explosiveChance = 0.25,
 		explosiveLimit = 1,
 		medikitChance = 0.15,
-		diggerChance = 0.15,
+		diggerChance = 0.22,
 		baseDiggerChance = 0.5,
+		constructorChance = 0,
 		toolChance = 0,
 		toolLimit = 0
 	}
@@ -1702,6 +1781,8 @@ function War:GetWaveTypeSettings(waveType, tech)
 		settings.secondaryWeaponChance = 1
 		settings.explosiveChance = 0.8
 		settings.diggerChance = 1
+		settings.baseDiggerChance = 0.75
+		settings.constructorChance = 0.35
 		settings.toolChance = 0.5
 		settings.toolLimit = 2
 	end
@@ -1843,11 +1924,23 @@ function War:DeployReinforcements(wave, initialFunds)
 	local remainingFunds
 	remainingFunds = initialFunds
 
+	local tech = wave.Tech
+	if tech == nil or tech == "" or tech == "-Random-" or (tech ~= "-All-" and (self.AllFactions == nil or self.AllFactions[tech] == nil)) then
+		tech = War:GetTeamTechName(wave.Team)
+	end
+	if tech == nil or tech == "" then
+		tech = War:GetFallbackTeamTech(wave.Team)
+	end
+	wave.Tech = tech
+
 	local reinforcements = {}
 
 	-- Generate reinforcements until out of funds
 	while remainingFunds > 0 do
-		local reinforceCraft = War:GetRandomCraft(wave.Tech, wave.WaveType)
+		local reinforceCraft = War:GetRandomCraft(tech, wave.WaveType)
+		if reinforceCraft == nil then
+			break
+		end
 		reinforceCraft.Team = wave.Team
 		-- First craft is always free to make sure at least one is deployed
 		if #reinforcements ~= 0 then
@@ -1870,7 +1963,7 @@ function War:DeployReinforcements(wave, initialFunds)
 			and reinforceCraft.MaxPassengers > numPassengers
 			and craftMaxInventoryMass > reinforceCraft.InventoryMass
 		do
-			local passenger = War:GenerateRandomInfantry(wave.Team, wave.Tech, wave.WaveType)
+			local passenger = War:GenerateRandomInfantry(wave.Team, tech, wave.WaveType)
 			local newMass = reinforceCraft.InventoryMass + passenger.Mass
 			local add = true
 
@@ -2053,13 +2146,17 @@ end
 function War:GetRandomCraft(tech, waveType)
 	local craftWeights = {}
 
-	if self.AllFactions[tech].HasCrate or self.Config.UseModCraftOnly ~= "Yes" then
+	if tech == nil or tech == "" or tech == "-Random-" or (tech ~= "-All-" and (self.AllFactions == nil or self.AllFactions[tech] == nil)) then
+		tech = War:GetFallbackTeamTech(nil)
+	end
+	local faction = self.AllFactions[tech] or self.AllFactions["-All-"]
+	if faction.HasCrate or self.Config.UseModCraftOnly ~= "Yes" then
 		craftWeights["Crate"] = 1
 	end
-	if self.AllFactions[tech].HasRocket or self.Config.UseModCraftOnly ~= "Yes" then
+	if faction.HasRocket or self.Config.UseModCraftOnly ~= "Yes" then
 		craftWeights["Rocket"] = 2
 	end
-	if self.AllFactions[tech].HasDropship or self.Config.UseModCraftOnly ~= "Yes" then
+	if faction.HasDropship or self.Config.UseModCraftOnly ~= "Yes" then
 		craftWeights["Dropship"] = 2
 	end
 
@@ -2206,6 +2303,18 @@ function War:GenerateRandomInfantry(team, tech, waveType)
 			item = RandomHDFirearm("Tools - Diggers", diggerTech)
 			if item ~= nil and War:ItemIsValid(actor, item) then
 				actor:AddInventoryItem(item)
+			end
+		end
+
+		-- Probability to give a Constructor (Engineer wave)
+		if waveSettings.constructorChance > 0 and math.random() < waveSettings.constructorChance then
+			item = CreateHDFirearm("Constructor", "Base.rte")
+			if item ~= nil then
+				-- The generic cost cap is 3x the actor's base value; a dedicated Engineer wave always carries
+				-- a digger already, so allow the 100 gold Constructor rather than rejecting it on cheap actors.
+				if waveSettings.diggerChance >= 1 or War:ItemIsValid(actor, item) then
+					actor:AddInventoryItem(item)
+				end
 			end
 		end
 

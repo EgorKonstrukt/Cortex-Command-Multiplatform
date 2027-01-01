@@ -79,6 +79,8 @@ function DeliveryCreationHandler:Initialize(activity, verboseLogging)
 	self.verboseLogging = verboseLogging;
 	
 	self.Activity = activity;
+
+	self.stats = {engineerConstructorSpawns = 0};
 	
 	self.infantryTypeFunctionTable = {};
 	self.infantryTypeFunctionTable.Light = self.CreateLightInfantry;
@@ -146,7 +148,7 @@ function DeliveryCreationHandler:Initialize(activity, verboseLogging)
 		self.saveTable.teamExtraItemChances[i].Medikit = 0.5;
 		self.saveTable.teamExtraItemChances[i].BreachingTool = 0.25;
 		self.saveTable.teamExtraItemChances[i].Grenade = 0.25;
-		self.saveTable.teamExtraItemChances[i].Digger = 0.15;
+		self.saveTable.teamExtraItemChances[i].Digger = 0.35;
 			
 	end
 	
@@ -363,7 +365,7 @@ function DeliveryCreationHandler:AddVirtualTeam(team, techName)
 		self.saveTable.teamExtraItemChances[team].Medikit = 0.5;
 		self.saveTable.teamExtraItemChances[team].BreachingTool = 0.25;
 		self.saveTable.teamExtraItemChances[team].Grenade = 0.25;
-		self.saveTable.teamExtraItemChances[team].Digger = 0.15;
+		self.saveTable.teamExtraItemChances[team].Digger = 0.35;
 		
 		local iterator = self.teamTechTable[team].Presets;
 		-- handle -All-
@@ -605,16 +607,20 @@ function DeliveryCreationHandler:GiveActorRandomAdditions(team, actor, multiplie
 		actor:AddInventoryItem(CreateHDFirearm("Medikit", "Base.rte"));
 		return;
 	end
-	
-	if rand < self.saveTable.teamExtraItemChances[team].Digger * multiplier then
+
+	-- Digger and breaching tool use their own roll: the shared roll above is already mostly (or
+	-- fully) consumed by the grenade/medikit thresholds at the default chances.
+	local extraRand = math.random();
+	local diggerChance = self.saveTable.teamExtraItemChances[team].Digger * multiplier;
+	if extraRand < diggerChance then
 		presetName, createFunc, techName = self:SelectPresetByGroupPair(team, "Tools - Diggers", "Tools - Diggers", "Tools - Diggers", "Tools - Diggers");
 		
 		local weapon = _G[createFunc](presetName, techName);
 		actor:AddInventoryItem(weapon)
 		return;
 	end
-	
-	if rand < self.saveTable.teamExtraItemChances[team].BreachingTool * multiplier then
+
+	if extraRand < diggerChance + self.saveTable.teamExtraItemChances[team].BreachingTool * multiplier then
 		if math.random() < 0.75 then
 			actor:AddInventoryItem(RandomHDFirearm("Tools - Breaching", self.teamTechTable[team].FileName));
 		else
@@ -925,19 +931,32 @@ function DeliveryCreationHandler:CreateEngineerInfantry(team)
 	presetName, createFunc, techName = self:SelectPresetByGroupPair(team, "Weapons - Primary", "Weapons - Light", "Weapons - Primary", "Weapons - Primary");
 	
 	local weapon = _G[createFunc](presetName, techName);
-	actor:AddInventoryItem(weapon)
+	if weapon then
+		actor:AddInventoryItem(weapon)
+	end
 	
 	-- Digger
 	presetName, createFunc, techName = self:SelectPresetByGroupPair(team, "Tools - Diggers", "Tools - Diggers", "Tools - Diggers", "Tools - Diggers");
 	
 	local weapon = _G[createFunc](presetName, techName);
-	actor:AddInventoryItem(weapon)
+	if weapon then
+		actor:AddInventoryItem(weapon)
+	end
 	
 	-- Breaching tool
 	presetName, createFunc, techName = self:SelectPresetByGroupPair(team, "Tools - Breaching", "Tools - Breaching", "Tools - Breaching", "Tools - Breaching");
 	
 	local weapon = _G[createFunc](presetName, techName);
-	actor:AddInventoryItem(weapon)
+	if weapon then
+		actor:AddInventoryItem(weapon)
+	end
+	
+	-- Constructor for fortifications
+	local constructor = CreateHDFirearm("Constructor", "Base.rte");
+	if constructor then
+		actor:AddInventoryItem(constructor);
+		self.stats.engineerConstructorSpawns = self.stats.engineerConstructorSpawns + 1;
+	end
 	
 	-- No additions
 	--self:GiveActorRandomAdditions(team, actor, 0.75);

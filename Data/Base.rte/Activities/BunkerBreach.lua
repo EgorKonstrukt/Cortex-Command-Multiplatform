@@ -848,7 +848,17 @@ function BunkerBreach:CreateInfantry(techID, loadout)
 				actor:AddInventoryItem(CreateHDFirearm("Medikit", "Base.rte"));
 			end
 		end
-		actor:AddInventoryItem(RandomHDFirearm("Tools - Diggers", techID));
+		local digger = RandomHDFirearm("Tools - Diggers", techID);
+		if not digger then
+			digger = CreateHDFirearm("Medium Digger", "Base.rte");
+		end
+		if digger then
+			actor:AddInventoryItem(digger);
+		end
+		local constructor = CreateHDFirearm("Constructor", "Base.rte");
+		if constructor then
+			actor:AddInventoryItem(constructor);
+		end
 		if self.AI.isAttackerTeam and math.random() < 0.5 then
 			actor:AddInventoryItem(RandomTDExplosive("Tools - Breaching", techID));
 		end
@@ -889,7 +899,10 @@ function BunkerBreach:CreateBrainBot(team, techID)
 		actor = RandomAHuman("Brains", techID);
 		actor:AddInventoryItem(RandomHDFirearm("Weapons - Light", techID));
 		if team == self.attackerTeam then
-			actor:AddInventoryItem(CreateHDFirearm("Constructor", "Base.rte"));
+			local constructor = CreateHDFirearm("Constructor", "Base.rte");
+			if constructor then
+				actor:AddInventoryItem(constructor);
+			end
 		else
 			actor:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techID));
 			actor:AddInventoryItem(RandomHDFirearm("Weapons - Secondary", techID));

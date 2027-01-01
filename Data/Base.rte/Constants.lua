@@ -4,7 +4,7 @@ rte = {};
 rte.NoMOID = 255;
 rte.SpawnIntervalScale = 1.0;
 rte.StartingFundsScale = 1.0;
-rte.DiggersRate = 0.4;
+rte.DiggersRate = 0.5;
 rte.MetabaseArea = "MetabaseServiceArea";
 rte.PxTravelledPerFrame = GetPPM() * TimerMan.DeltaTimeSecs;
 

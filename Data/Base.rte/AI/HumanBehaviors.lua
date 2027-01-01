@@ -403,7 +403,7 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 	local BestGoldLocation = {X = 0, Y = 0};
 	local smallestPenalty = math.huge;
 	local rayStart = Owner.Pos;
-	local digStrength = Owner.DigStrength or 95;
+	local digStrength = SharedBehaviors.GetActorDigStrength(Owner) or 95;
 	local sceneWidth = SceneMan.SceneWidth;
 	local sceneHeight = SceneMan.SceneHeight;
 	local wrapsX = SceneMan.SceneWrapsX;
@@ -519,12 +519,12 @@ function HumanBehaviors.GoldDig(AI, Owner, Abort)
 			local Target = Owner.Pos + Vector(rayLenght, -5);
 			local Trace = SceneMan:ShortestDistance(Owner.Pos, Target, false);
 			local str_r = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 5, rte.goldID);
-			local obst_r = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, wrapsX);
+			local obst_r = SceneMan:CastStrengthRay(Owner.Pos, Trace, digStrength, Vector(), 2, rte.grassID, wrapsX);
 
 			Target = Owner.Pos + Vector(-rayLenght, -5);
 			Trace = SceneMan:ShortestDistance(Owner.Pos, Target, false);
 			local str_l = SceneMan:CastStrengthSumRay(Owner.Pos, Target, 5, rte.goldID);
-			local obst_l = SceneMan:CastStrengthRay(Owner.Pos, Trace, 95, Vector(), 2, rte.grassID, wrapsX);
+			local obst_l = SceneMan:CastStrengthRay(Owner.Pos, Trace, digStrength, Vector(), 2, rte.grassID, wrapsX);
 
 			local goLeft;
 			if obst_l then
@@ -583,6 +583,9 @@ function HumanBehaviors.Engineer(AI, Owner, Abort)
 	seedTimer:SetSimTimeLimitMS(200);
 	AI.Ctrl.AnalogAim = Vector(0, 1);
 	while not seedTimer:IsPastSimTimeLimit() do
+		AI.deviceState = AHuman.POINTING;
+		AI.lateralMoveState = Actor.LAT_STILL;
+		AI.Ctrl.AnalogAim = Vector(0, 1); -- keep aiming at the ground so the Constructor can seed its layout
 		AI.fire = true;
 		local _ai, _ownr, _abrt = coroutine.yield();
 		if _abrt then break end
