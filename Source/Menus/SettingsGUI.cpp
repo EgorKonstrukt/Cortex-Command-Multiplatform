@@ -1,6 +1,7 @@
 #include "SettingsGUI.h"
 #include "WindowMan.h"
 #include "SettingsMan.h"
+#include "FrameMan.h"
 #include "AudioMan.h"
 #include "CameraMan.h"
 #include "System.h"
@@ -93,6 +94,7 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	m_SettingsMenuTabs[SettingsMenuScreen::MiscSettingsMenu]->SetVisible(false);
 	m_SettingsMenuTabs[SettingsMenuScreen::InputSettingsMenu]->SetVisible(UI::IsTouchInterface());
 	if (m_AndroidPauseSettings) {
+		// Pause settings never expose the Display tab: resolution and HUD rebuilds must happen outside an Activity.
 		m_SettingsMenuTabs[SettingsMenuScreen::VideoSettingsMenu]->SetVisible(false);
 	}
 	std::vector<SettingsMenuScreen> visibleTabs;
@@ -230,13 +232,13 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	GUILabel* resolutionLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidResolutionLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(resolutionLabel, "Failed to create Android resolution label");
 	resolutionLabel->SetText("Render resolution");
-	resolutionLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(66.0F));
-	resolutionLabel->Resize(TouchUI::S(840.0F), TouchUI::S(38.0F));
+	resolutionLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(54.0F));
+	resolutionLabel->Resize(TouchUI::S(840.0F), TouchUI::S(30.0F));
 
 	m_AndroidResolutionCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidResolutionCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(m_AndroidResolutionCombo, "Failed to create Android resolution combo box");
-	m_AndroidResolutionCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(108.0F));
-	m_AndroidResolutionCombo->Resize(TouchUI::S(840.0F), TouchUI::S(50.0F));
+	m_AndroidResolutionCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(86.0F));
+	m_AndroidResolutionCombo->Resize(TouchUI::S(840.0F), TouchUI::S(44.0F));
 	m_AndroidResolutionCombo->SetDropHeight(TouchUI::S(300.0F));
 	m_AndroidResolutionCombo->SetDropDownStyle(GUIComboBox::DropDownList);
 
@@ -281,44 +283,68 @@ void SettingsGUI::BuildAndroidTouchSettings() {
 	}
 	m_AndroidResolutionCombo->SetSelectedIndex(selectedResolutionIndex);
 
+	GUILabel* frameLimitLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidFrameLimitLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(frameLimitLabel, "Failed to create Android frame limit label");
+	frameLimitLabel->SetText("Frame limit");
+	frameLimitLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(138.0F));
+	frameLimitLabel->Resize(TouchUI::S(840.0F), TouchUI::S(30.0F));
+
+	m_AndroidFrameLimitCombo = dynamic_cast<GUIComboBox*>(m_GUIControlManager->AddControl("AndroidFrameLimitCombo", "COMBOBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidFrameLimitCombo, "Failed to create Android frame limit combo box");
+	m_AndroidFrameLimitCombo->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(170.0F));
+	m_AndroidFrameLimitCombo->Resize(TouchUI::S(840.0F), TouchUI::S(44.0F));
+	m_AndroidFrameLimitCombo->SetDropHeight(TouchUI::S(160.0F));
+	m_AndroidFrameLimitCombo->SetDropDownStyle(GUIComboBox::DropDownList);
+	m_AndroidFrameLimitCombo->AddItem("60 FPS");
+	m_AndroidFrameLimitCombo->AddItem("Display (VSync)");
+	m_AndroidFrameLimitCombo->AddItem("Unlimited");
+	m_AndroidFrameLimitCombo->SetSelectedIndex(static_cast<int>(g_SettingsMan.GetFrameLimitMode()));
+
 	m_AndroidFrostedGlassCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidFrostedGlassCheckbox", "CHECKBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(m_AndroidFrostedGlassCheckbox, "Failed to create Android frosted glass checkbox");
 	m_AndroidFrostedGlassCheckbox->SetText("Frosted glass UI (blur)");
 	m_AndroidFrostedGlassCheckbox->SetCheck(g_SettingsMan.GetUIFrostedGlassEnabled() ? 1 : 0);
-	m_AndroidFrostedGlassCheckbox->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(176.0F));
-	m_AndroidFrostedGlassCheckbox->Resize(TouchUI::S(700.0F), TouchUI::S(42.0F));
+	m_AndroidFrostedGlassCheckbox->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(222.0F));
+	m_AndroidFrostedGlassCheckbox->Resize(TouchUI::S(420.0F), TouchUI::S(42.0F));
 
-	float displayNoteY = 244.0F;
+	m_AndroidHighResHudCheckbox = dynamic_cast<GUICheckbox*>(m_GUIControlManager->AddControl("AndroidHighResHudCheckbox", "CHECKBOX", m_AndroidDisplayBox, 0, 0, 10, 10));
+	RTEAssert(m_AndroidHighResHudCheckbox, "Failed to create Android high-res HUD checkbox");
+	m_AndroidHighResHudCheckbox->SetText("High-res HUD (32bpp overlay)");
+	m_AndroidHighResHudCheckbox->SetCheck(g_SettingsMan.GetHighResHUDEnabled() ? 1 : 0);
+	m_AndroidHighResHudCheckbox->Move(contentX + TouchUI::S(452.0F), contentY + TouchUI::S(222.0F));
+	m_AndroidHighResHudCheckbox->Resize(TouchUI::S(416.0F), TouchUI::S(42.0F));
+
+	float displayNoteY = 272.0F;
 	if (!UI::IsTouchInterface()) {
 		GUILabel* scaleLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("DesktopUIScaleLabel", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 		RTEAssert(scaleLabel, "Failed to create desktop UI scale label");
 		scaleLabel->SetText("Menu UI scale");
-		scaleLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(226.0F));
-		scaleLabel->Resize(TouchUI::S(420.0F), TouchUI::S(34.0F));
+		scaleLabel->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(270.0F));
+		scaleLabel->Resize(TouchUI::S(420.0F), TouchUI::S(32.0F));
 		m_UIScaleValueLabel = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("DesktopUIScaleValue", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 		RTEAssert(m_UIScaleValueLabel, "Failed to create desktop UI scale value label");
 		m_UIScaleValueLabel->SetText(std::to_string(static_cast<int>(std::lround(g_SettingsMan.GetUIMenuScale() * 100.0F))) + "%");
-		m_UIScaleValueLabel->Move(contentX + TouchUI::S(600.0F), contentY + TouchUI::S(226.0F));
-		m_UIScaleValueLabel->Resize(TouchUI::S(260.0F), TouchUI::S(34.0F));
+		m_UIScaleValueLabel->Move(contentX + TouchUI::S(600.0F), contentY + TouchUI::S(270.0F));
+		m_UIScaleValueLabel->Resize(TouchUI::S(260.0F), TouchUI::S(32.0F));
 		m_UIScaleSlider = dynamic_cast<GUISlider*>(m_GUIControlManager->AddControl("DesktopUIScaleSlider", "SLIDER", m_AndroidDisplayBox, 0, 0, 10, 10));
 		RTEAssert(m_UIScaleSlider, "Failed to create desktop UI scale slider");
 		m_UIScaleSlider->SetMinimum(65);
 		m_UIScaleSlider->SetMaximum(125);
 		m_UIScaleSlider->SetValueResolution(1);
 		m_UIScaleSlider->SetValue(static_cast<int>(std::lround(g_SettingsMan.GetUIMenuScale() * 100.0F)));
-		m_UIScaleSlider->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(262.0F));
-		m_UIScaleSlider->Resize(TouchUI::S(840.0F), TouchUI::S(40.0F));
-		displayNoteY = 328.0F;
+		m_UIScaleSlider->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(304.0F));
+		m_UIScaleSlider->Resize(TouchUI::S(840.0F), TouchUI::S(38.0F));
+		displayNoteY = 350.0F;
 	}
 
 	GUILabel* displayNote = dynamic_cast<GUILabel*>(m_GUIControlManager->AddControl("AndroidDisplayNote", "LABEL", m_AndroidDisplayBox, 0, 0, 10, 10));
 	RTEAssert(displayNote, "Failed to create Android display note");
 	displayNote->SetFont(m_GUIControlManager->GetSkin()->GetFont("FontTouchSmall.png"));
 	displayNote->SetText(UI::IsTouchInterface()
-	                         ? "The game renders UI text, HUD and the 3D frame at full screen resolution.\nLower logical resolutions render the game world at a lower pixel scale.\nFrosted glass blurs the scene behind menu panels on the GPU."
-	                         : "The unified glass UI scales cleanly with the menu UI scale setting.\nRender multiplier increases the window/render resolution while keeping the same logical layout.\nFrosted glass blurs the scene behind menu panels on the GPU.");
+	                         ? "The game renders UI text, HUD and the 3D frame at full screen resolution.\nHigh-res HUD applies above 1x render scale only (off by default on Android, max 2x).\nFrame limit 60 caps rendering at 60 FPS; Display uses VSync; Unlimited runs uncapped.\nFrosted glass blurs the scene behind menu panels on the GPU."
+	                         : "The unified glass UI scales cleanly with the menu UI scale setting.\nRender multiplier raises the render scale; high-res HUD applies above 1x only (max 2x).\nFrame limit 60 caps rendering at 60 FPS; Display uses VSync; Unlimited runs uncapped.\nFrosted glass blurs the scene behind menu panels on the GPU.");
 	displayNote->Move(contentX + TouchUI::S(20.0F), contentY + TouchUI::S(displayNoteY));
-	displayNote->Resize(TouchUI::S(840.0F), TouchUI::S(120.0F));
+	displayNote->Resize(TouchUI::S(840.0F), TouchUI::S(100.0F));
 
 	// --- ANDROID TOUCH CONTROLS PANEL ---
 	GUICollectionBox* controlsBox = dynamic_cast<GUICollectionBox*>(m_GUIControlManager->AddControl("AndroidControlsBox", "COLLECTIONBOX", baseControl, 0, 0, contentW, contentH));
@@ -571,9 +597,23 @@ bool SettingsGUI::HandleAndroidTouchEvent(GUIEvent& guiEvent) {
 			}
 			return true;
 		}
+		if (guiEvent.GetControl() == m_AndroidFrameLimitCombo && guiEvent.GetMsg() == GUIComboBox::Closed) {
+			const int index = std::clamp(m_AndroidFrameLimitCombo->GetSelectedIndex(), 0, 2);
+			g_SettingsMan.SetFrameLimitMode(static_cast<SettingsMan::FrameLimitMode>(index));
+			g_WindowMan.ApplySwapInterval();
+			g_SettingsMan.UpdateSettingsFile();
+			return true;
+		}
 		if (guiEvent.GetControl() == m_AndroidFrostedGlassCheckbox) {
 			g_SettingsMan.SetUIFrostedGlassEnabled(m_AndroidFrostedGlassCheckbox->GetCheck() != 0);
 			g_SettingsMan.UpdateSettingsFile();
+			return true;
+		}
+		if (guiEvent.GetControl() == m_AndroidHighResHudCheckbox) {
+			g_SettingsMan.SetHighResHUDEnabled(m_AndroidHighResHudCheckbox->GetCheck() != 0);
+			g_SettingsMan.UpdateSettingsFile();
+			// Applied immediately when no Activity is loaded; otherwise deferred until the next Activity start (activity GUIs cache the HUD bitmap).
+			g_FrameMan.ApplyHighResHUDSettings();
 			return true;
 		}
 		if (m_UIScaleSlider && guiEvent.GetControl() == m_UIScaleSlider) {
@@ -661,6 +701,7 @@ void SettingsGUI::SetActiveSettingsMenuScreen(SettingsMenuScreen activeMenu, boo
 		return;
 	}
 	if (m_AndroidPauseSettings && activeMenu == SettingsMenuScreen::VideoSettingsMenu) {
+		// Display tab is hidden during an Activity: resolution/HUD changes are only applied outside gameplay.
 		activeMenu = SettingsMenuScreen::GameplaySettingsMenu;
 	}
 	// Animate tab changes as a group: the old panel slides out, then the new panel slides in with easing.

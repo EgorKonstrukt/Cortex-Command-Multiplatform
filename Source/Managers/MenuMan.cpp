@@ -288,7 +288,7 @@ void MenuMan::ClearHighResMenuFrame() const {
 }
 
 void MenuMan::Draw() const {
-	g_FrameMan.ClearBackBuffer32();
+	// The 32bpp backbuffer is already cleared by WindowMan::ClearBackbuffer() at the start of every menu frame (Main.cpp), so no duplicate clear here.
 
 	// Early return when changing resolution so screen remains black while everything is being recreated instead of being stuck showing a badly aligned title screen.
 	if (g_WindowMan.ResolutionChanged()) {

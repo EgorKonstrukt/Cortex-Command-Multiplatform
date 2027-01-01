@@ -33,7 +33,9 @@
 #include "tracy/TracyOpenGL.hpp"
 #include <SDL3_image/SDL_image.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 using namespace RTE;
 
@@ -64,6 +66,13 @@ FrameMan::~FrameMan() {
 }
 
 void FrameMan::Clear() {
+	// Delete the high resolution HUD fonts before the screen and bitmap they were loaded on.
+	delete m_HighResSmallFont;
+	m_HighResSmallFont = nullptr;
+	delete m_HighResLargeFont;
+	m_HighResLargeFont = nullptr;
+	delete m_HighResConsoleFont;
+	m_HighResConsoleFont = nullptr;
 	if (m_HighResHUDScreen) {
 		delete m_HighResHUDScreen;
 		m_HighResHUDScreen = nullptr;
@@ -72,13 +81,9 @@ void FrameMan::Clear() {
 		destroy_bitmap(m_HighResHUDBitmap);
 		m_HighResHUDBitmap = nullptr;
 	}
-	delete m_HighResSmallFont;
-	m_HighResSmallFont = nullptr;
-	delete m_HighResLargeFont;
-	m_HighResLargeFont = nullptr;
-	delete m_HighResConsoleFont;
-	m_HighResConsoleFont = nullptr;
 	m_HudRenderScale = 1.0F;
+	m_AppliedHighResHUDEnabled = true;
+	m_HighResHUDSettingsPending = false;
 	m_MirrorHudText = false;
 	m_HudMirrorOffsetX = 0;
 	m_HudMirrorOffsetY = 0;
@@ -151,21 +156,14 @@ int FrameMan::CreateBackBuffers() {
 	const int renderY = std::max(resY, g_WindowMan.GetRenderResY());
 	const FloatRect logicalSize(0, 0, resX, resY);
 
-	// Release the previous HUD resources before recreating them, they depend on the render resolution.
-	delete m_HighResSmallFont;
-	m_HighResSmallFont = nullptr;
-	delete m_HighResLargeFont;
-	m_HighResLargeFont = nullptr;
-	delete m_HighResConsoleFont;
-	m_HighResConsoleFont = nullptr;
-	if (m_HighResHUDScreen) {
-		delete m_HighResHUDScreen;
-		m_HighResHUDScreen = nullptr;
+	// The cached GUI screens wrap the back buffers that are about to be replaced, so delete only the screens here.
+	// The cached GUIFont objects are kept alive and reloaded onto the new screens below so long-lived GUIFont* pointers
+	// (e.g. PieMenu::m_LargeFont, InventoryMenuGUI fonts) stay valid across backbuffer replacement.
+	const std::array<bool, 2> hadGUIScreen = {m_GUIScreens[0] != nullptr, m_GUIScreens[1] != nullptr};
+	for (const GUIScreen* guiScreen: m_GUIScreens) {
+		delete guiScreen;
 	}
-	if (m_HighResHUDBitmap) {
-		destroy_bitmap(m_HighResHUDBitmap);
-		m_HighResHUDBitmap = nullptr;
-	}
+	m_GUIScreens.fill(nullptr);
 
 	// Create the back buffer, this is still in 8bpp, we will do any post-processing on the PostProcessing bitmap
 	m_BackBuffer8 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(8, resX, resY));
@@ -181,12 +179,32 @@ int FrameMan::CreateBackBuffers() {
 	m_OverlayBitmap32 = std::unique_ptr<BITMAP, BitmapDeleter>(create_bitmap_ex(c_BPP, resX, resY));
 	clear_to_color(m_OverlayBitmap32.get(), 0);
 
-	// HUD text is rendered natively at the render resolution so it stays crisp instead of being upscaled with the frame.
-	m_HudRenderScale = std::max(1.0F, g_WindowMan.GetRenderScale());
-	if (m_HudRenderScale > 1.01F) {
-		m_HighResHUDBitmap = create_bitmap_ex(32, renderX, renderY);
-		clear_to_color(m_HighResHUDBitmap, 0);
-		m_HighResHUDScreen = new AllegroScreen(m_HighResHUDBitmap, m_HudRenderScale);
+	// Recreate the cached GUI screens on the new back buffers and reload the existing standard fonts onto them in place.
+	// LoadPreferred() reloads the same font data (name, size, path) onto the passed screen without replacing the GUIFont object,
+	// so any GUIFont* cached by an Activity, menu or entity remains valid. Fonts not created yet stay null and are lazily created by GetFont().
+	for (size_t colorIndex = 0; colorIndex < m_GUIScreens.size(); colorIndex++) {
+		const bool trueColor = colorIndex == 1;
+		const bool hasFonts = m_SmallFonts[colorIndex] != nullptr || m_LargeFonts[colorIndex] != nullptr;
+		if (!hadGUIScreen[colorIndex] && !hasFonts) {
+			continue;
+		}
+		m_GUIScreens[colorIndex] = new AllegroScreen(trueColor ? m_BackBuffer32.get() : m_BackBuffer8.get());
+		if (m_SmallFonts[colorIndex]) {
+			m_SmallFonts[colorIndex]->LoadPreferred(m_GUIScreens[colorIndex], trueColor ? "Base.rte/GUIs/Skins/Menus/FontSmall.png" : "Base.rte/GUIs/Skins/FontSmall.png", 10);
+		}
+		if (m_LargeFonts[colorIndex]) {
+			m_LargeFonts[colorIndex]->LoadPreferred(m_GUIScreens[colorIndex], trueColor ? "Base.rte/GUIs/Skins/Menus/FontLarge.png" : "Base.rte/GUIs/Skins/FontLarge.png", 15);
+		}
+	}
+
+	// HUD text is rendered natively at up to 2x the logical resolution so it stays crisp instead of being upscaled with the frame.
+	// The high resolution HUD can be disabled entirely (default off on Android) to render the HUD at logical resolution only.
+	// With an Activity loaded, its GUI screens may still cache the old HUD bitmap/screen, so defer the rebuild until the next safe
+	// boundary before a new Activity starts (ActivityMan::StartActivity calls ApplyPendingHighResHUDSettings after destroying the old Activity).
+	if (g_ActivityMan.GetActivity() == nullptr) {
+		RebuildHighResHUDResources(true);
+	} else {
+		m_HighResHUDSettingsPending = true;
 	}
 
 	m_PlayerScreenWidth = m_BackBuffer8->w;
@@ -211,9 +229,80 @@ int FrameMan::CreateBackBuffers() {
 		m_PlayerScreen = m_BackBuffer;
 	}
 
-	m_ScreenDumpBuffer = std::unique_ptr<SDL_Surface, SurfaceDeleter>(SDL_CreateSurface(renderX, renderY, SDL_PIXELFORMAT_RGB24));
+	// m_ScreenDumpBuffer is allocated lazily on the first screenshot (see EnsureScreenDumpBuffer) so an unused ~renderW*renderH*3 byte surface is not kept around.
 
 	return 0;
+}
+
+float FrameMan::ComputeHighResHudRenderScale() const {
+	if (!g_SettingsMan.GetHighResHUDEnabled()) {
+		return 1.0F;
+	}
+	float hudRenderScale = std::clamp(g_WindowMan.GetRenderScale(), 1.0F, 2.0F);
+	if (hudRenderScale < 1.01F) {
+		hudRenderScale = 1.0F;
+	}
+	return hudRenderScale;
+}
+
+void FrameMan::RebuildHighResHUDResources(bool force) {
+	const bool highResHudEnabled = g_SettingsMan.GetHighResHUDEnabled();
+	const float newHudRenderScale = ComputeHighResHudRenderScale();
+	const bool appliedEnabledMatches = m_AppliedHighResHUDEnabled == highResHudEnabled;
+	m_AppliedHighResHUDEnabled = highResHudEnabled;
+	m_HighResHUDSettingsPending = false;
+	// Skip the rebuild only when both the setting and the effective HUD render scale match the currently built resources:
+	// there is no visual change then, so keep the existing resources.
+	if (!force && appliedEnabledMatches && newHudRenderScale == m_HudRenderScale) {
+		return;
+	}
+
+	// Release the previous HUD resources. Delete the fonts before the screen and bitmap they were loaded on.
+	delete m_HighResSmallFont;
+	m_HighResSmallFont = nullptr;
+	delete m_HighResLargeFont;
+	m_HighResLargeFont = nullptr;
+	delete m_HighResConsoleFont;
+	m_HighResConsoleFont = nullptr;
+	if (m_HighResHUDScreen) {
+		delete m_HighResHUDScreen;
+		m_HighResHUDScreen = nullptr;
+	}
+	if (m_HighResHUDBitmap) {
+		destroy_bitmap(m_HighResHUDBitmap);
+		m_HighResHUDBitmap = nullptr;
+	}
+	m_MirrorHudText = false;
+	m_HudMirrorOffsetX = 0;
+	m_HudMirrorOffsetY = 0;
+	m_HudRenderScale = newHudRenderScale;
+
+	if (m_HudRenderScale > 1.01F) {
+		const int hudResX = std::max(1, static_cast<int>(std::lround(static_cast<float>(g_WindowMan.GetResX()) * m_HudRenderScale)));
+		const int hudResY = std::max(1, static_cast<int>(std::lround(static_cast<float>(g_WindowMan.GetResY()) * m_HudRenderScale)));
+		m_HighResHUDBitmap = create_bitmap_ex(32, hudResX, hudResY);
+		clear_to_color(m_HighResHUDBitmap, 0);
+		m_HighResHUDScreen = new AllegroScreen(m_HighResHUDBitmap, m_HudRenderScale);
+	}
+}
+
+void FrameMan::ApplyHighResHUDSettings() {
+	// An Activity object (running, paused or finished but not yet replaced) can hold GUI screens that cache the high resolution HUD bitmap and screen,
+	// so only rebuild immediately when no Activity exists; otherwise defer until the next safe boundary before an Activity starts.
+	if (g_ActivityMan.GetActivity() != nullptr) {
+		m_HighResHUDSettingsPending = true;
+		return;
+	}
+	RebuildHighResHUDResources();
+}
+
+void FrameMan::ApplyPendingHighResHUDSettings() {
+	if (!m_HighResHUDSettingsPending) {
+		return;
+	}
+	// Force the rebuild: a deferred CreateBackBuffers() can change the logical resolution while the HUD render scale stays the same,
+	// so an unchanged scale alone does not mean the existing HUD bitmap dimensions are still valid.
+	RebuildHighResHUDResources(true);
 }
 
 void FrameMan::CreatePresetColorTables() {
@@ -605,6 +694,7 @@ int FrameMan::SaveBitmap(SaveBitmapMode modeToSave, const std::string& nameBase,
 			}
 			break;
 		case ScreenDump:
+			EnsureScreenDumpBuffer();
 			if (m_ScreenDumpBuffer) {
 				SaveScreenToBitmap();
 
@@ -673,6 +763,14 @@ int FrameMan::SaveBitmap(SaveBitmapMode modeToSave, const std::string& nameBase,
 		return -1;
 	} else {
 		return 0;
+	}
+}
+
+void FrameMan::EnsureScreenDumpBuffer() {
+	const int renderX = std::max(1, std::max(g_WindowMan.GetResX(), g_WindowMan.GetRenderResX()));
+	const int renderY = std::max(1, std::max(g_WindowMan.GetResY(), g_WindowMan.GetRenderResY()));
+	if (!m_ScreenDumpBuffer || m_ScreenDumpBuffer->w != renderX || m_ScreenDumpBuffer->h != renderY) {
+		m_ScreenDumpBuffer = std::unique_ptr<SDL_Surface, SurfaceDeleter>(SDL_CreateSurface(renderX, renderY, SDL_PIXELFORMAT_RGB24));
 	}
 }
 
@@ -939,17 +1037,22 @@ void FrameMan::Draw() {
 	}
 	Shader& backgroundShader = *m_BackgroundShader;
 	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-	clear_to_color(m_BackBuffer8.get(), 0);
-	m_BackBuffer->Begin(true);
+
+	// Count how many split screens we'll need
+	int screenCount = (m_HSplit ? 2 : 1) * (m_VSplit ? 2 : 1);
+	RTEAssert(screenCount <= 1 || m_PlayerScreen, "Splitscreen surface not ready when needed!");
+
+	// Single-screen: m_PlayerScreen aliases m_BackBuffer, and the per-screen Begin(true) in the loop clears it (color and depth).
+	// Split-screen: each player screen covers only one quadrant, so clear the full backbuffers once up front.
+	if (screenCount > 1) {
+		clear_to_color(m_BackBuffer8.get(), 0);
+		m_BackBuffer->Begin(true);
+	}
 
 	if (m_HighResHUDBitmap) {
 		clear_to_color(m_HighResHUDBitmap, 0);
 		m_MirrorHudText = true;
 	}
-
-	// Count how many split screens we'll need
-	int screenCount = (m_HSplit ? 2 : 1) * (m_VSplit ? 2 : 1);
-	RTEAssert(screenCount <= 1 || m_PlayerScreen, "Splitscreen surface not ready when needed!");
 
 	g_PostProcessMan.ClearScreenPostEffects();
 
@@ -977,9 +1080,8 @@ void FrameMan::Draw() {
 		// rlSetUniformSampler(backgroundShader.GetUniformLocation("rtePalette"), g_PostProcessMan.GetPaletteTexture());
 		BITMAP* drawScreen = (screenCount == 1) ? m_BackBuffer8.get() : m_PlayerScreen8.get();
 		BITMAP* drawScreenGUI = (screenCount == 1) ? m_BackBuffer8.get() : m_PlayerScreen8.get();
-		// Need to clear the backbuffers because Scene background layers can be too small to fill the whole backbuffer or drawn masked resulting in artifacts from the previous frame.
-		clear_to_color(drawScreenGUI, ColorKeys::g_MaskColor);
-		// If in online multiplayer mode clear to mask color otherwise the scene background layers will get drawn over.
+		// Need to clear the backbuffer because Scene background layers can be too small to fill the whole backbuffer or are drawn masked resulting in artifacts from the previous frame.
+		// drawScreen and drawScreenGUI alias the same bitmap and the mask color is 0, so a single clear covers both.
 		clear_to_color(drawScreen, 0);
 
 		AllegroBitmap playerGUIBitmap(drawScreenGUI);

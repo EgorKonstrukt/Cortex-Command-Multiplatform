@@ -43,10 +43,9 @@ void PostProcessMan::Clear() {
 	m_BlueGlow = nullptr;
 	m_BlueGlowHash = 0;
 	m_TempEffectBitmaps.clear();
-	m_BackBuffer8 = 0;
 	m_Palette8Texture = 0;
+	m_PaletteCacheValid = false;
 	m_PostProcessFramebuffer = 0;
-	m_VertexBuffer = 0;
 	m_VertexArray = 0;
 	for (int i = 0; i < c_MaxScreenCount; ++i) {
 		m_ScreenRelativeEffects[i].clear();
@@ -57,7 +56,6 @@ int PostProcessMan::Initialize() {
 	InitializeGLPointers();
 	CreateGLBackBuffers();
 
-	m_Blit8 = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/Blit8.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/Blit8.frag"));
 	m_PostProcessShader = std::make_unique<Shader>(g_PresetMan.GetFullModulePath("Base.rte/Shaders/PostProcess.vert"), g_PresetMan.GetFullModulePath("Base.rte/Shaders/PostProcess.frag"));
 	// TODO: Make more robust and load more glows!
 	ContentFile glowFile("Base.rte/Effects/Glows/YellowTiny.png");
@@ -83,30 +81,23 @@ int PostProcessMan::Initialize() {
 }
 
 void PostProcessMan::InitializeGLPointers() {
-	GL_CHECK(glGenTextures(1, &m_BackBuffer8));
 	GL_CHECK(glGenTextures(1, &m_Palette8Texture));
 	GL_CHECK(glGenVertexArrays(1, &m_VertexArray));
-	GL_CHECK(glGenBuffers(1, &m_VertexBuffer));
 }
 
 void PostProcessMan::DestroyGLPointers() {
-	GL_CHECK(glDeleteTextures(1, &m_BackBuffer8));
 	GL_CHECK(glDeleteTextures(1, &m_Palette8Texture));
 	GL_CHECK(glDeleteVertexArrays(1, &m_VertexArray));
-	GL_CHECK(glDeleteBuffers(1, &m_VertexBuffer));
 }
 
 void PostProcessMan::CreateGLBackBuffers() {
-	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_BackBuffer8));
-	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_FrameMan.GetBackBuffer8()->w, g_FrameMan.GetBackBuffer8()->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0));
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_Palette8Texture));
 	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, c_PaletteEntriesNumber, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+	m_PaletteCacheValid = false;
 	UpdatePalette();
 
 	m_ProjectionMatrix = std::make_unique<glm::mat4>(glm::ortho(0.0F, static_cast<float>(g_WindowMan.GetResX()), 0.0F, static_cast<float>(g_WindowMan.GetResY()), -1.0F, 1.0F));
@@ -116,14 +107,12 @@ void PostProcessMan::CreateGLBackBuffers() {
 	const int renderY = std::max(g_WindowMan.GetResY(), g_WindowMan.GetRenderResY());
 	const FloatRect logicalSize(0, 0, g_WindowMan.GetResX(), g_WindowMan.GetResY());
 
-	m_BlitFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
 	m_PostProcessFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
 
 	GL_CHECK(glActiveTexture(GL_TEXTURE0));
 }
 
 void PostProcessMan::UpdatePalette() {
-	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_Palette8Texture));
 	std::array<unsigned int, c_PaletteEntriesNumber> palette;
 	for (int i = 0; i < c_PaletteEntriesNumber; ++i) {
 		if (i == g_MaskColor) {
@@ -132,9 +121,14 @@ void PostProcessMan::UpdatePalette() {
 		}
 		palette[i] = makeacol32(getr8(i), getg8(i), getb8(i), 255);
 	}
+	// Skip the GL bind/upload when the palette is unchanged since the last upload (palette fades and LoadPalette changes are detected automatically).
+	if (m_PaletteCacheValid && palette == m_LastUploadedPalette) {
+		return;
+	}
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_Palette8Texture));
 	GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, c_PaletteEntriesNumber, 1, GL_RGBA, GL_UNSIGNED_BYTE, palette.data()));
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
-	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+	m_LastUploadedPalette = palette;
+	m_PaletteCacheValid = true;
 }
 
 void PostProcessMan::Destroy() {
@@ -342,11 +336,9 @@ void PostProcessMan::PostProcess() {
 	TracyGpuZone("PostProcess");
 	UpdatePalette();
 
-	// First copy the current 8bpp backbuffer to the 32bpp buffer; we'll add effects to it
-	m_PostProcessFramebuffer->Begin(true);
-	//m_Blit8->Begin();
-	//int paletteUniform = m_Blit8->GetUniformLocation("rtePalette");
-	//rlSetUniformSampler(paletteUniform, m_Palette8Texture);
+	// First copy the current 8bpp backbuffer to the 32bpp buffer; we'll add effects to it.
+	// The full-screen copy below overwrites every pixel with blending and depth test disabled, so the target does not need clearing.
+	m_PostProcessFramebuffer->Begin(false);
 	rlDisableColorBlend();
 	rlDisableDepthTest();
 	const Texture2D& backBufferTexture = g_FrameMan.GetBackBuffer()->GetColorTexture();
@@ -354,7 +346,6 @@ void PostProcessMan::PostProcess() {
 	               {0, 0, static_cast<float>(backBufferTexture.width), -static_cast<float>(backBufferTexture.height)},
 	               {0, 0, static_cast<float>(g_WindowMan.GetResX()), static_cast<float>(g_WindowMan.GetResY())},
 	               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
-	//m_Blit8->End();
 	// Draw the copy while blending is still off, otherwise anything drawn translucent comes out darker.
 	rlDrawRenderBatchActive();
 
@@ -448,9 +439,9 @@ void PostProcessMan::DrawPostScreenEffects() {
 			    g_GLResourceMan.GetStaticTextureFromBitmap(postEffect.m_Bitmap),
 			    Rectangle(0, 0, postEffect.m_Bitmap->w, postEffect.m_Bitmap->h),
 			    Rectangle(effectPosX, effectPosY, postEffect.m_Bitmap->w, postEffect.m_Bitmap->h),
-				Vector2(postEffect.m_Bitmap->w / 2, postEffect.m_Bitmap->h / 2),
+			    Vector2(postEffect.m_Bitmap->w / 2, postEffect.m_Bitmap->h / 2),
 			    postEffect.m_Angle,
-			    {.r=effectStrength, .g=effectStrength, .b=effectStrength, .a=255});
+			    {.r = effectStrength, .g = effectStrength, .b = effectStrength, .a = 255});
 		}
 	}
 }

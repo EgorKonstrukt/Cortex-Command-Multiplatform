@@ -105,6 +105,7 @@ void WindowMan::Clear() {
 	m_ResMultiplier = 1;
 	m_Fullscreen = false;
 	m_EnableVSync = true;
+	m_ReportedSwapIntervalFailure = false;
 	m_ScreenScalingFilter = ScreenScalingFilter::Nearest;
 	m_UseMultiDisplays = false;
 	m_LaunchMinimised = false;
@@ -331,11 +332,7 @@ void WindowMan::InitializeOpenGL() {
 		RTEAbort("Failed to load GL functions!");
 	}
 
-#ifndef _WIN32
-	SDL_GL_SetSwapInterval(m_EnableVSync ? 1 : 0);
-#else
-	SDL_GL_SetSwapInterval(m_Fullscreen && m_EnableVSync ? 1 : 0);
-#endif
+	ApplySwapInterval();
 
 	rlLoadExtensions((void*)SDL_GL_GetProcAddress);
 	rlglInit(m_ResX, m_ResY);
@@ -403,16 +400,26 @@ void WindowMan::SetScreenScalingFilter(int filter) {
 
 void WindowMan::SetVSyncEnabled(bool enable) {
 	m_EnableVSync = enable;
+	// Legacy EnableVSync property: kept read/written for Settings.ini compatibility. FrameLimit is authoritative for pacing, so just refresh the interval request.
+	ApplySwapInterval();
+}
 
-	// Workaround for DWM frame stutter
-	// See https://github.com/libsdl-org/SDL/issues/5797
-#ifndef _WIN32
-	int sdlEnableVSync = m_EnableVSync ? 1 : 0;
-#else
-	int sdlEnableVSync = m_Fullscreen && m_EnableVSync ? 1 : 0;
-#endif
-
-	SDL_GL_SetSwapInterval(sdlEnableVSync);
+void WindowMan::ApplySwapInterval() {
+	// FrameLimit controls pacing: Display -> VSync (interval 1); 60 -> interval 0 plus the sleep limiter in Main.cpp; Unlimited -> interval 0, no limiter.
+	// Windowed VSync is honored on every platform; the old Windows windowed interval-0 workaround (DWM stutter, SDL issue #5797) is gone because FrameLimit 60 is the default.
+	const bool displaySync = g_SettingsMan.GetFrameLimitMode() == SettingsMan::FrameLimitDisplay;
+	const int swapInterval = displaySync ? 1 : 0;
+	if (!SDL_GL_SetSwapInterval(swapInterval) && !m_ReportedSwapIntervalFailure) {
+		m_ReportedSwapIntervalFailure = true;
+		const std::string errorDetail = SDL_GetError();
+		std::string message = "WARNING: Failed to set GL swap interval to " + std::to_string(swapInterval) + " (" + (errorDetail.empty() ? "unknown error" : errorDetail) + ").";
+		if (displaySync) {
+			message += " Display (VSync) pacing may run uncapped.";
+		} else {
+			message += " Frame pacing continues via the frame limiter.";
+		}
+		g_ConsoleMan.PrintString(message);
+	}
 }
 
 void WindowMan::RefocusWindow() const {
@@ -672,6 +679,7 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 	CreateBackBufferTexture();
 	g_FrameMan.CreateBackBuffers();
 	g_PostProcessMan.CreateGLBackBuffers();
+	ApplySwapInterval();
 	g_SettingsMan.UpdateSettingsFile();
 	return;
 #endif
@@ -731,9 +739,7 @@ void WindowMan::ChangeResolution(int newResX, int newResY, float newResMultiplie
 		g_FrameMan.CreateBackBuffers();
 		g_PostProcessMan.CreateGLBackBuffers();
 	}
-#ifdef _WIN32
-	SDL_GL_SetSwapInterval(m_Fullscreen && m_EnableVSync ? 1 : 0);
-#endif
+	ApplySwapInterval();
 	g_ConsoleMan.PrintString("SYSTEM: " + std::string(!recoveredToPreviousSettings ? "Switched to different resolution." : "Failed to switch to different resolution. Reverted to previous settings."));
 }
 
@@ -765,9 +771,7 @@ void WindowMan::ToggleFullscreen() {
 	}
 	m_Fullscreen = fullscreen;
 
-#ifdef _WIN32
-	SDL_GL_SetSwapInterval(m_Fullscreen && m_EnableVSync ? 1 : 0);
-#endif
+	ApplySwapInterval();
 	SetViewportLetterboxed();
 }
 
@@ -996,6 +1000,7 @@ void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, i
 }
 
 void WindowMan::UploadFrame() {
+	PROFILE_SCOPE("WindowMan UploadFrame");
 	BITMAP* highResMenu = (g_MenuMan.GetIsInMenuScreen() && g_MenuMan.IsHighResMenuActive()) ? g_MenuMan.GetHighResMenuBitmap() : nullptr;
 	BITMAP* highResHud = (!g_MenuMan.GetIsInMenuScreen() && g_ActivityMan.IsInActivity()) ? g_FrameMan.GetHighResHUDBitmap() : nullptr;
 
@@ -1038,7 +1043,8 @@ void WindowMan::UploadFrame() {
 		// Composite the base frame (post-processed world, or the menu rendered into the screen buffer) with the low-res GUI overlay
 		// into a separate target, so the source texture is never also the active render target (undefined on strict GLES drivers).
 		const Texture2D& baseTexture = m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture();
-		m_CompositeBuffer->Begin();
+		// The ScreenBlit quad below covers the full target with blending and depth test disabled, so no clear is needed.
+		m_CompositeBuffer->Begin(false);
 
 		m_ScreenBlitShader->Begin();
 		m_ScreenBlitShader->SetInt("rteUseLowGui", 0);

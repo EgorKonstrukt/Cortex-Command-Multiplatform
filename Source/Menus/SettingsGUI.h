@@ -96,7 +96,9 @@ namespace RTE {
 		GUICollectionBox* m_AndroidDisplayBox{nullptr};
 		GUICollectionBox* m_AndroidControlsBox{nullptr};
 		GUIComboBox* m_AndroidResolutionCombo{nullptr};
+		GUIComboBox* m_AndroidFrameLimitCombo{nullptr};
 		GUICheckbox* m_AndroidFrostedGlassCheckbox{nullptr};
+		GUICheckbox* m_AndroidHighResHudCheckbox{nullptr};
 		GUISlider* m_UIScaleSlider{nullptr};
 		GUILabel* m_UIScaleValueLabel{nullptr};
 		GUICheckbox* m_AndroidTouchAutoFire{nullptr};

@@ -56,6 +56,14 @@ namespace RTE {
 
 		/// Draws the current frame to the screen.
 		void Draw();
+
+		/// Applies a changed high resolution HUD setting by rebuilding only the high resolution HUD resources (HUD bitmap, screen, fonts and scale), leaving the back buffers and standard GUI fonts untouched.
+		/// Applied immediately when no Activity object is loaded; otherwise deferred until the next safe boundary before an Activity starts (see ApplyPendingHighResHUDSettings).
+		void ApplyHighResHUDSettings();
+
+		/// Applies a deferred high resolution HUD setting rebuild.
+		/// Only safe to call where no Activity GUI can be using the HUD resources: this is called from ActivityMan::StartActivity after the previous Activity and its GUI are destroyed and before the new Activity creates its GUI.
+		void ApplyPendingHighResHUDSettings();
 #pragma endregion
 
 #pragma region Getters
@@ -388,6 +396,8 @@ namespace RTE {
 		GUIFont* m_HighResLargeFont = nullptr; //!< High resolution version of the large HUD font. Owned by this.
 		GUIFont* m_HighResConsoleFont = nullptr; //!< High resolution version of the monospace console font. Owned by this.
 		float m_HudRenderScale = 1.0F; //!< Render scale for the high resolution HUD.
+		bool m_AppliedHighResHUDEnabled = true; //!< HighResHUDEnabled setting value the current high resolution HUD resources were built with. Consumed by RebuildHighResHUDResources to skip rebuilds when neither the setting nor the effective HUD render scale changed.
+		bool m_HighResHUDSettingsPending = false; //!< Whether a high resolution HUD rebuild (setting change or backbuffer resolution change while an Activity exists) is deferred until the next safe boundary before an Activity starts.
 		bool m_MirrorHudText = false; //!< Whether HUD text draws are being mirrored into the high resolution HUD bitmap.
 		int m_HudMirrorOffsetX = 0; //!< X offset of the current player screen inside the high resolution HUD bitmap, in logical pixels.
 		int m_HudMirrorOffsetY = 0; //!< Y offset of the current player screen inside the high resolution HUD bitmap, in logical pixels.
@@ -423,6 +433,14 @@ namespace RTE {
 		/// @return An error return value signaling success or any particular failure. Anything below 0 is an error signal.
 		int CreateBackBuffers();
 
+		/// Computes the high resolution HUD render scale for the current HighResHUDEnabled setting and window render scale.
+		/// @return The HUD render scale, 1 when the high resolution HUD is not used.
+		float ComputeHighResHudRenderScale() const;
+
+		/// Rebuilds only the high resolution HUD bitmap, screen and fonts for the current setting and render resolution. Leaves the back buffers, cached GUI screens and standard fonts untouched.
+		/// @param force Whether to rebuild even when the effective HUD render scale is unchanged (e.g. the render resolution changed).
+		void RebuildHighResHUDResources(bool force = false);
+
 		/// Creates the RGB lookup table and color table presets for drawing with transparency in indexed color mode. This is called during Initialize().
 		void CreatePresetColorTables();
 #pragma endregion
@@ -457,6 +475,9 @@ namespace RTE {
 		/// @param bitmapToSave The individual bitmap that will be dumped. 0 or nullptr if not in SingleBitmap mode.
 		/// @return An error return value signaling success or any particular failure. Anything below 0 is an error signal.
 		int SaveBitmap(SaveBitmapMode modeToSave, const std::string& nameBase, BITMAP* bitmapToSave = nullptr);
+
+		/// Lazily creates the screen dump buffer at the current render resolution on first screenshot.
+		void EnsureScreenDumpBuffer();
 
 		/// Saves the front buffer to the screen dump buffer.
 		void SaveScreenToBitmap();

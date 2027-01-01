@@ -13,6 +13,8 @@
 #include "SimConfig.h"
 #include "NetProtocol.h"
 
+#include <cctype>
+
 using namespace RTE;
 
 const std::string SettingsMan::c_ClassName = "SettingsMan";
@@ -95,7 +97,17 @@ void SettingsMan::Clear() {
 	m_TouchStickDeadzone = 0.14F;
 	m_TouchAutoFire = true;
 	m_TouchLeftHanded = false;
+#ifdef __ANDROID__
+	m_UIFrostedGlass = false; // Frosted glass is off by default on Android to avoid extra full-screen blur passes on mobile.
+#else
 	m_UIFrostedGlass = true;
+#endif
+	m_FrameLimitMode = FrameLimit60;
+#ifdef __ANDROID__
+	m_HighResHUDEnabled = false;
+#else
+	m_HighResHUDEnabled = true;
+#endif
 	m_UIMenuScale = 1.0F;
 	m_UIMenuScaleChanged = false;
 	m_ReopenSettingsAfterUIReload = false;
@@ -193,6 +205,18 @@ void SettingsMan::UpdateSettingsFile() const {
 	g_SettingsMan.Save(settingsWriter);
 }
 
+std::string SettingsMan::FrameLimitModeToString(FrameLimitMode mode) {
+	switch (mode) {
+		case FrameLimitDisplay:
+			return "Display";
+		case FrameLimitUnlimited:
+			return "Unlimited";
+		case FrameLimit60:
+		default:
+			return "60";
+	}
+}
+
 int SettingsMan::GetNumberOfLuaStatesOverride() const {
 	constexpr int luaStatesWhenCheckingDeterminism = 4;
 	if (m_NumberOfLuaStatesOverride == -1 && DeterminismChecker::IsActive()) {
@@ -209,6 +233,20 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("ResolutionY", { reader >> g_WindowMan.m_ResY; });
 	MatchProperty("ResolutionMultiplier", { reader >> g_WindowMan.m_ResMultiplier; });
 	MatchProperty("EnableVSync", { reader >> g_WindowMan.m_EnableVSync; });
+	MatchProperty("FrameLimit", {
+		// Accept canonical strings ("60", "Display", "Unlimited"), case-insensitive aliases, and numeric values matching the FrameLimitMode enum (0 = 60, 1 = Display, 2 = Unlimited).
+		std::string value = reader.ReadPropValue();
+		std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (value == "display" || value == "vsync" || value == "1") {
+			m_FrameLimitMode = FrameLimitDisplay;
+		} else if (value == "unlimited" || value == "off" || value == "2") {
+			m_FrameLimitMode = FrameLimitUnlimited;
+		} else {
+			// Covers "60" and "0", plus any unknown value, mapped to the default 60 FPS limiter.
+			m_FrameLimitMode = FrameLimit60;
+		}
+	});
+	MatchProperty("HighResHUDEnabled", { reader >> m_HighResHUDEnabled; });
 	MatchProperty("ScreenScalingFilter", { reader >> g_WindowMan.m_ScreenScalingFilter; });
 	MatchProperty("Fullscreen", { reader >> g_WindowMan.m_Fullscreen; });
 	MatchProperty("UseMultiDisplays", { reader >> g_WindowMan.m_UseMultiDisplays; });
@@ -355,6 +393,8 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewPropertyWithValue("ResolutionMultiplier", g_WindowMan.m_ResMultiplier);
 	writer.NewPropertyWithValue("Fullscreen", g_WindowMan.m_Fullscreen);
 	writer.NewPropertyWithValue("EnableVSync", g_WindowMan.m_EnableVSync);
+	writer.NewPropertyWithValue("FrameLimit", FrameLimitModeToString(m_FrameLimitMode));
+	writer.NewPropertyWithValue("HighResHUDEnabled", m_HighResHUDEnabled);
 	writer.NewPropertyWithValue("ScreenScalingFilter", g_WindowMan.m_ScreenScalingFilter);
 	writer.NewPropertyWithValue("UseMultiDisplays", g_WindowMan.m_UseMultiDisplays);
 	writer.NewPropertyWithValue("LaunchMinimised", g_WindowMan.m_LaunchMinimised);

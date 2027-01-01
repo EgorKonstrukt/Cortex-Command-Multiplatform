@@ -2,6 +2,7 @@
 
 #include "Singleton.h"
 #include "Box.h"
+#include "Constants.h"
 #include "GLHeader.h"
 #include "glm/fwd.hpp"
 #include "SceneMan.h"
@@ -166,14 +167,12 @@ namespace RTE {
 		std::unordered_map<int, BITMAP*> m_TempEffectBitmaps; //!< Stores temporary bitmaps to rotate post effects in for quick access.
 
 	private:
-		GLuint m_BackBuffer8; //!< Backbuffer texture for incoming indexed drawings.
 		GLuint m_Palette8Texture; //!< Palette texture for incoming indexed drawings.
-		std::shared_ptr<RenderTarget> m_BlitFramebuffer; //!< Framebuffer for blitting the 8bpp backbuffer to the 32bpp backbuffer.
+		std::array<unsigned int, c_PaletteEntriesNumber> m_LastUploadedPalette{}; //!< Last palette uploaded to m_Palette8Texture, to skip redundant per-frame uploads.
+		bool m_PaletteCacheValid{false}; //!< Whether m_LastUploadedPalette matches the current GPU palette texture contents.
 		std::shared_ptr<RenderTarget> m_PostProcessFramebuffer; //!< Framebuffer for post-processing effects.
 		std::unique_ptr<glm::mat4> m_ProjectionMatrix; //!< Projection matrix for post-processing effects.
-		GLuint m_VertexBuffer; //!< Vertex buffer for post-processing effects.
 		GLuint m_VertexArray; //!< Vertex array for post-processing effects.
-		std::unique_ptr<Shader> m_Blit8; //!< Shader for blitting the 8bpp backbuffer to the 32bpp backbuffer.
 		std::unique_ptr<Shader> m_PostProcessShader; //!< Shader for drawing bitmap post effects.
 
 #pragma region Post Effect Handling

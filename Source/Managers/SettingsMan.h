@@ -420,11 +420,39 @@ namespace RTE {
 		/// Sets whether the touch layout is mirrored for left-handed play.
 		void SetTouchControlsLeftHanded(bool leftHanded) { m_TouchLeftHanded = leftHanded; }
 
-		/// Gets whether touch menus use the frosted glass blur effect.
+		/// Gets whether menus use the frosted glass blur effect (enabled by default on desktop, disabled by default on Android).
 		bool GetUIFrostedGlassEnabled() const { return m_UIFrostedGlass; }
 
-		/// Sets whether touch menus use the frosted glass blur effect.
+		/// Sets whether menus use the frosted glass blur effect.
 		void SetUIFrostedGlassEnabled(bool enabled) { m_UIFrostedGlass = enabled; }
+
+		/// Render pacing mode. FrameLimit is authoritative for pacing; the legacy EnableVSync setting is kept read/written only for Settings.ini compatibility.
+		enum FrameLimitMode {
+			FrameLimit60 = 0, //!< Sleep-based 60 FPS frame limiter in the render loops, swap interval 0.
+			FrameLimitDisplay = 1, //!< VSync (swap interval 1), no CPU limiter.
+			FrameLimitUnlimited = 2 //!< Swap interval 0 with no limiter.
+		};
+
+		/// Gets the render frame pacing mode.
+		/// @return The active frame limit mode.
+		FrameLimitMode GetFrameLimitMode() const { return m_FrameLimitMode; }
+
+		/// Sets the render frame pacing mode, clamping invalid values to 60 FPS.
+		/// @param mode The new frame limit mode.
+		void SetFrameLimitMode(FrameLimitMode mode) { m_FrameLimitMode = (mode == FrameLimit60 || mode == FrameLimitDisplay || mode == FrameLimitUnlimited) ? mode : FrameLimit60; }
+
+		/// Gets the canonical Settings.ini string for a frame limit mode ("60", "Display", or "Unlimited").
+		/// @param mode The frame limit mode to format.
+		/// @return The canonical settings string.
+		static std::string FrameLimitModeToString(FrameLimitMode mode);
+
+		/// Gets whether the high resolution 32bpp HUD overlay is enabled. When disabled the HUD is drawn at the logical game resolution only.
+		/// @return Whether the high resolution HUD overlay is enabled.
+		bool GetHighResHUDEnabled() const { return m_HighResHUDEnabled; }
+
+		/// Sets whether the high resolution 32bpp HUD overlay is enabled. Takes effect at the next safe render boundary, never mid-frame.
+		/// @param enabled Whether the high resolution HUD overlay should be enabled.
+		void SetHighResHUDEnabled(bool enabled) { m_HighResHUDEnabled = enabled; }
 
 		/// Gets the desktop menu UI scale multiplier (0.65..1.25).
 		float GetUIMenuScale() const { return m_UIMenuScale; }
@@ -583,6 +611,8 @@ namespace RTE {
 		bool m_TouchAutoFire; //!< Whether pushing the aim stick fires automatically.
 		bool m_TouchLeftHanded; //!< Whether the touch layout is mirrored for left-handed play.
 		bool m_UIFrostedGlass; //!< Whether menus use the frosted glass blur effect.
+		FrameLimitMode m_FrameLimitMode; //!< Render pacing mode (authoritative over legacy m_EnableVSync).
+		bool m_HighResHUDEnabled; //!< Whether the high resolution 32bpp HUD overlay is enabled (desktop default on, Android default off).
 		float m_UIMenuScale; //!< Desktop unified menu UI scale multiplier.
 		bool m_UIMenuScaleChanged; //!< Whether the UI scale changed and menus need to be rebuilt.
 		bool m_ReopenSettingsAfterUIReload{false}; //!< Whether the rebuilt menu UI should reopen the Settings screen.

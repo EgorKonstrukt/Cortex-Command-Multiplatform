@@ -970,6 +970,30 @@ void PollSDLEvents() {
 }
 
 /// <summary>
+/// Render-only 60 FPS frame limiter for the menu and game draw loops (FrameLimit = 60). Sleeps on a steady_clock deadline
+/// (never busy-spins, resets the deadline when behind to avoid catch-up bursts) and never touches TimerMan or simulation stepping.
+/// Skipped for headless runs, automation/determinism flags, completion-marker harness runs, the profiler, and while a network
+/// session is active/requested (lockstep tick polling must not be delayed by the sleep limiter; Display VSync remains a user option).
+/// </summary>
+static void LimitFrameRate() {
+	if (System::IsInHeadlessMode() || g_SettingsMan.GetFrameLimitMode() != SettingsMan::FrameLimit60) {
+		return;
+	}
+	if (g_MultiplayerMan.IsNetRequested() || s_SimUpdatesToQuitAfter >= 0 || s_QuitWhenActivityOver || s_InputScript.IsLoaded() || DeterminismChecker::IsActive() || !s_CompletionMarkerPath.empty() || Profiler::Instance().IsEnabled()) {
+		return;
+	}
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point nextFrameDeadline = Clock::now();
+	const Clock::time_point now = Clock::now();
+	if (now > nextFrameDeadline) {
+		// Fell behind (long frame): restart the cadence instead of bursting to catch up.
+		nextFrameDeadline = now;
+	}
+	nextFrameDeadline += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+	std::this_thread::sleep_until(nextFrameDeadline);
+}
+
+/// <summary>
 /// Game menus loop.
 /// </summary>
 void RunMenuLoop() {
@@ -1025,6 +1049,7 @@ void RunMenuLoop() {
 		std::string lobbyActivityName;
 		if (g_MultiplayerMan.ConsumeStartActivityRequest(lobbyActivityType, lobbyActivityName)) {
 			s_NetCancelRequested = false;
+			// StartActivity applies any pending high resolution HUD rebuild after destroying the previous Activity and before the new Activity creates its GUI.
 			if (g_ActivityMan.StartActivity(lobbyActivityType, lobbyActivityName) >= 0) {
 				g_UInputMan.EndFrame();
 				break;
@@ -1046,6 +1071,7 @@ void RunMenuLoop() {
 		g_ConsoleMan.Draw(g_FrameMan.GetBackBuffer32());
 		g_WindowMan.GetScreenBuffer()->End();
 		g_WindowMan.UploadFrame();
+		LimitFrameRate();
 	}
 
 	g_MenuMan.SetIsInMenuScreen(false);
@@ -1063,6 +1089,7 @@ void RunGameLoop() {
 	if (g_ActivityMan.ActivitySetToRestart()) {
 		g_LoadingScreen.DrawLoadingSplash();
 		g_WindowMan.UploadFrame();
+		// RestartActivity goes through StartActivity, which applies any pending high resolution HUD rebuild after destroying the previous Activity and before the new Activity creates its GUI.
 		if (!g_ActivityMan.RestartActivity()) {
 			// This doesn't work.
 			// Somewhat related to https://github.com/cortex-command-community/Cortex-Command-Community-Project-Source/issues/472
@@ -1119,6 +1146,7 @@ void RunGameLoop() {
 				std::string activityName;
 				if (g_MultiplayerMan.ConsumeStartActivityRequest(activityType, activityName)) {
 					if (!g_ActivityMan.IsInActivity()) {
+						// StartActivity applies any pending high resolution HUD rebuild after destroying the previous Activity and before the new Activity creates its GUI.
 						if (g_ActivityMan.StartActivity(activityType, activityName) < 0) {
 							const std::string message = "NET ERROR: failed to start activity '" + activityType + "' '" + activityName + "'";
 							std::cerr << message << std::endl;
@@ -1272,6 +1300,7 @@ void RunGameLoop() {
 			if (g_ActivityMan.ActivitySetToRestart()) {
 				g_LoadingScreen.DrawLoadingSplash();
 				g_WindowMan.UploadFrame();
+				// RestartActivity goes through StartActivity, which applies any pending high resolution HUD rebuild after destroying the previous Activity and before the new Activity creates its GUI.
 				if (!g_ActivityMan.RestartActivity()) {
 					break;
 				}
@@ -1300,6 +1329,8 @@ void RunGameLoop() {
 		if (Profiler::Instance().IsEnabled()) {
 			Profiler::Instance().RecordFrame(static_cast<uint64_t>(g_TimerMan.GetAbsoluteTime() - updateStartTime) * 1000);
 		}
+
+		LimitFrameRate();
 
 		if (netMode && System::IsInHeadlessMode() && !g_MultiplayerMan.IsTickReady()) {
 			// Avoid busy-spinning while waiting for a lockstep bundle/handshake; simulation ticks stay gated.

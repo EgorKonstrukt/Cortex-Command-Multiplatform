@@ -115,9 +115,14 @@ namespace RTE {
 		/// @return Whether VSync is enabled.
 		bool GetVSyncEnabled() const { return m_EnableVSync; }
 
-		/// Sets whether VSync is enabled.
+		/// Sets whether the legacy EnableVSync setting is enabled. Pacing itself is controlled by SettingsMan::GetFrameLimitMode(); this refreshes the swap interval request.
 		/// @param enable Whether to enable VSync.
 		void SetVSyncEnabled(bool enable);
+
+		/// Applies the GL swap interval for the current SettingsMan frame limit mode. FrameLimit is authoritative for pacing:
+		/// 60 (swap interval 0 + sleep limiter in Main.cpp), Display (swap interval 1 / VSync), Unlimited (swap interval 0, no limiter).
+		/// The legacy EnableVSync setting is kept for Settings.ini compatibility only; windowed VSync is honored on Windows too.
+		void ApplySwapInterval();
 
 		/// How the final screen buffer is scaled to the window.
 		enum ScreenScalingFilter {
@@ -237,7 +242,7 @@ namespace RTE {
 		GLuint m_HighResMenuTexture; //!< Streaming texture for the high resolution menu frame buffer.
 		int m_HighResMenuTextureWidth; //!< Width of the high resolution menu texture.
 		int m_HighResMenuTextureHeight; //!< Height of the high resolution menu texture.
-		
+
 		std::shared_ptr<RenderTarget> m_ScreenBuffer{};
 		std::shared_ptr<RenderTarget> m_CompositeBuffer{}; //!< Final composited frame (world/menu + low-res GUI overlay); separate target avoids sampling the render target being written.
 		int m_ViewportLeftOffset; //!< Left letterbox offset of the game viewport in window pixels.
@@ -285,6 +290,7 @@ namespace RTE {
 		bool m_Fullscreen; //!< Whether the game window is currently in fullscreen.
 
 		bool m_EnableVSync; //!< Whether vertical synchronization is enabled.
+		bool m_ReportedSwapIntervalFailure; //!< Whether a failed SDL_GL_SetSwapInterval call has already been logged, to avoid spamming.
 		int m_ScreenScalingFilter; //!< Filter used when the screen buffer is scaled to the window, one of ScreenScalingFilter.
 		bool m_UseMultiDisplays; //!< Whether the multi-display arrangement should be ignored and only the display the main window is currently positioned at should be used for fullscreen.
 		bool m_LaunchMinimised; //!< Whether the game window starts out minimised, so that launching the game doesn't take input focus or cover other windows.

@@ -25,7 +25,7 @@
 using namespace RTE;
 
 std::string SettingsVideoGUI::PresetResolutionRecord::GetDisplayString() const {
-#if __cpp_lib_format >= 201907L && !(defined(__APPLE__) && defined(__GNUC__)) //FIXME: macOS CI borken without this.
+#if __cpp_lib_format >= 201907L && !(defined(__APPLE__) && defined(__GNUC__)) // FIXME: macOS CI borken without this.
 	return std::format("{}x{} ({:.1g}x Fullscreen scale)", Width, Height, Scale);
 #else
 	return std::to_string(Width) + "x" + std::to_string(Height);
@@ -227,7 +227,11 @@ void SettingsVideoGUI::UpdateCustomResolutionLimits() {
 }
 
 void SettingsVideoGUI::ApplyNewResolution(bool displaysWereMapped) {
-	bool needWarning = (g_WindowMan.GetResX() != m_NewResX) && (g_WindowMan.GetResY() != m_NewResY);
+	// Any change that makes ChangeResolution() reallocate the render targets (width, height, multiplier or fullscreen state) requires ending a running Activity first.
+	// ChangeResolution() rebuilds the back buffers even when only the multiplier or fullscreen state changes at the same resolution.
+	const bool resMultiplierChanged = !glm::epsilonEqual(g_WindowMan.GetResMultiplier(), m_NewResMultiplier, glm::epsilon<float>());
+	const bool fullscreenChanged = g_WindowMan.IsFullscreen() != m_NewFullscreen;
+	const bool needWarning = (g_WindowMan.GetResX() != m_NewResX) || (g_WindowMan.GetResY() != m_NewResY) || resMultiplierChanged || fullscreenChanged;
 	if (needWarning && g_ActivityMan.GetActivity() && (g_ActivityMan.GetActivity()->GetActivityState() == Activity::Running || g_ActivityMan.GetActivity()->GetActivityState() == Activity::Editing)) {
 		m_ResolutionChangeDialogBox->SetVisible(true);
 		m_VideoSettingsBox->SetEnabled(false);

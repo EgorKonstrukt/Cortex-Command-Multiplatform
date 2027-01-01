@@ -493,6 +493,10 @@ int ActivityMan::StartActivity(Activity* activity) {
 	m_StartActivity.reset(activity);
 	m_Activity.reset(dynamic_cast<Activity*>(m_StartActivity->Clone()));
 
+	// The previous Activity and its cached GUI screens were just destroyed and the new Activity has not created any GUI yet,
+	// so this is the safe boundary to apply any deferred high resolution HUD rebuild (setting or resolution change while an Activity existed).
+	g_FrameMan.ApplyPendingHighResHUDSettings();
+
 	// Snapshot local settings in normal mode, or verify and apply a frozen/deterministic SimConfig before Activity::Start().
 	SimConfig::CaptureAndApplyAtActivityStart();
 
