@@ -5,6 +5,7 @@
 #include "glm/fwd.hpp"
 #include "GLHeader.h"
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -285,6 +286,11 @@ namespace RTE {
 		std::shared_ptr<RenderTarget> m_GlassBlurBufferB; //!< Quarter-resolution ping-pong buffer B for the frosted glass blur.
 		int m_GlassBlurWidth{0}; //!< Width of the current frosted glass blur buffers.
 		int m_GlassBlurHeight{0}; //!< Height of the current frosted glass blur buffers.
+		bool m_GlassBlurCacheValid{false}; //!< Whether m_GlassBlurBufferA already holds the blur for the cached inputs.
+		uint64_t m_GlassBlurCacheSerial{0}; //!< Source content serial the cached glass blur was computed from.
+		unsigned int m_GlassBlurCacheSourceTextureId{0}; //!< Source texture id the cached glass blur was computed from.
+		int m_GlassBlurCacheSourceWidth{0}; //!< Source width the cached glass blur was computed from.
+		int m_GlassBlurCacheSourceHeight{0}; //!< Source height the cached glass blur was computed from.
 		std::unique_ptr<Shader> m_ScreenUpscaleShader; //!< Shader used for the sharp-bilinear upscale of the screen buffer to the window.
 
 		bool m_AnyWindowHasFocus; //!< Whether any game window has focus.
@@ -317,7 +323,7 @@ namespace RTE {
 		bool m_UseMultiDisplays; //!< Whether the multi-display arrangement should be ignored and only the display the main window is currently positioned at should be used for fullscreen.
 		bool m_LaunchMinimised; //!< Whether the game window starts out minimised, so that launching the game doesn't take input focus or cover other windows.
 
-		bool m_DrawPostProcessBuffer; //!< Whether to draw the PostProcessBuffer while not in Activity. Resets on Frame Clear.
+		bool m_DrawPostProcessBuffer = false; //!< Whether to draw the PostProcessBuffer while not in Activity. Resets on Frame Clear.
 
 		int m_RenderResX; //!< Horizontal resolution the game frame is actually rendered at.
 		int m_RenderResY; //!< Vertical resolution the game frame is actually rendered at.
@@ -338,7 +344,8 @@ namespace RTE {
 		/// @param sourceTextureId OpenGL texture id of the scene texture to blur.
 		/// @param sourceWidth Width of the source texture in pixels.
 		/// @param sourceHeight Height of the source texture in pixels.
-		void RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight);
+		/// @param contentSerial Monotonic serial of the source content; 0 means the source is animated and must not be cached.
+		void RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight, uint64_t contentSerial);
 #pragma endregion
 
 #pragma region Resolution Handling

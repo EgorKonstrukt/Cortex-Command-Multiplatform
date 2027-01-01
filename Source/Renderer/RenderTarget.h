@@ -8,7 +8,6 @@ namespace RTE {
 	class Shader;
 	class RenderTarget {
 	public:
-
 		/// @brief RenderTarget constructor
 		/// @param size Size of render target in pixels
 		/// @param defaultViewport The default viewport to set up at Begin().
@@ -17,14 +16,16 @@ namespace RTE {
 		/// @param defaultFB0 Make this target for the window backbuffer.
 		/// @param projectionSize Size of the coordinate space used for drawing into this target. When empty, it matches the pixel size of the target.
 		///        Passing a smaller projection size lets the target hold a higher resolution image while all drawing keeps using the smaller logical coordinate space.
-		RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth = 32, Texture2D colorTexture = {0, 0, 0, 0, -1}, bool defaultFB0 = false, const FloatRect& projectionSize = {});
+		/// @param needDepth Whether to allocate and attach a depth buffer. 2D-only targets can skip it; callers must disable depth testing for depthless targets.
+		///        Begin(clear) clears only the color attachment for depthless targets (color-only FBOs are complete on GL and GLES).
+		RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth = 32, Texture2D colorTexture = {0, 0, 0, 0, -1}, bool defaultFB0 = false, const FloatRect& projectionSize = {}, bool needDepth = true);
 		/// Destructor.
 		virtual ~RenderTarget();
-		
+
 		/// Enables this RenderTarget for drawing and sets up projection matrix. Draws current batch, resets draw depth and model matrix.
 		/// @param clear Whether to clear the target.
 		void Begin(bool clear = true, float zoom = 1.0f);
-		
+
 		/// Disables this RenderTarget and flushes the active batch.
 		void End();
 
@@ -53,5 +54,6 @@ namespace RTE {
 		Texture2D m_Texture{};
 		Texture2D m_Depth{};
 		bool m_ColorTextureOwned{true};
+		bool m_HasDepth{false}; //!< Whether this target has an attached depth buffer.
 	};
 } // namespace RTE

@@ -84,6 +84,11 @@ void WindowMan::Clear() {
 	m_HighResMenuTexture = 0;
 	m_HighResMenuTextureWidth = 0;
 	m_HighResMenuTextureHeight = 0;
+	m_GlassBlurCacheValid = false;
+	m_GlassBlurCacheSerial = 0;
+	m_GlassBlurCacheSourceTextureId = 0;
+	m_GlassBlurCacheSourceWidth = 0;
+	m_GlassBlurCacheSourceHeight = 0;
 	m_ScreenVAO = 0;
 	m_ScreenVBO = 0;
 	ClearMultiDisplayData();
@@ -112,6 +117,7 @@ void WindowMan::Clear() {
 	m_ScreenScalingFilter = ScreenScalingFilter::Nearest;
 	m_UseMultiDisplays = false;
 	m_LaunchMinimised = false;
+	m_DrawPostProcessBuffer = false;
 
 	m_RenderResX = c_DefaultResX;
 	m_RenderResY = c_DefaultResY;
@@ -446,12 +452,14 @@ void WindowMan::CreateBackBufferTexture() {
 	m_RenderResX = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResX) * m_RenderScale)));
 	m_RenderResY = std::max(1, static_cast<int>(std::lround(static_cast<float>(m_ResY) * m_RenderScale)));
 
+	// These 2D composition targets never use depth; skip their depth attachments. All render passes into them run with depth testing disabled.
 	m_ScreenBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
-	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
+	                                                32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY), false);
 	m_CompositeBuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, m_RenderResX, m_RenderResY), FloatRect(0, 0, m_RenderResX, m_RenderResY),
-	                                                   32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY));
+	                                                   32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(0, 0, m_ResX, m_ResY), false);
 
-	// The screen buffer is displayed at 1:1 (or gently downscaled), so bilinear is the right filter here.
+	// The screen buffer is displayed at 1:1 (or gently downscaled), so bilinear is the right filter here; the ScreenBlit
+	// pass also enables its anti-aliased sampling, which keeps the upscaled menu (base includes the render-scale buffer) smooth.
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, m_ScreenBuffer->GetColorTexture().id));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
 	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
@@ -1041,18 +1049,21 @@ void WindowMan::ClearBackbuffer(bool clearFrameMan) {
 	m_DrawPostProcessBuffer = false;
 }
 
-void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight) {
+void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, int sourceHeight, uint64_t contentSerial) {
 	if (!m_GlassBlurShader || sourceTextureId == 0 || sourceWidth <= 0 || sourceHeight <= 0) {
 		return;
 	}
 	const int blurWidth = std::max(1, sourceWidth / 4);
 	const int blurHeight = std::max(1, sourceHeight / 4);
-	if (!m_GlassBlurBufferA || !m_GlassBlurBufferB || m_GlassBlurWidth != blurWidth || m_GlassBlurHeight != blurHeight) {
+	const bool buffersMatch = m_GlassBlurBufferA && m_GlassBlurBufferB && m_GlassBlurWidth == blurWidth && m_GlassBlurHeight == blurHeight;
+	if (!buffersMatch) {
 		const FloatRect blurRect(0.0F, 0.0F, static_cast<float>(blurWidth), static_cast<float>(blurHeight));
-		m_GlassBlurBufferA = std::make_shared<RenderTarget>(blurRect, blurRect);
-		m_GlassBlurBufferB = std::make_shared<RenderTarget>(blurRect, blurRect);
+		// Depthless: the blur passes draw full opaque quads with depth testing and blending disabled.
+		m_GlassBlurBufferA = std::make_shared<RenderTarget>(blurRect, blurRect, 32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(), false);
+		m_GlassBlurBufferB = std::make_shared<RenderTarget>(blurRect, blurRect, 32, Texture2D{0, 0, 0, 0, -1}, false, FloatRect(), false);
 		m_GlassBlurWidth = blurWidth;
 		m_GlassBlurHeight = blurHeight;
+		m_GlassBlurCacheValid = false;
 		for (const std::shared_ptr<RenderTarget>& buffer: {m_GlassBlurBufferA, m_GlassBlurBufferB}) {
 			GL_CHECK(glBindTexture(GL_TEXTURE_2D, buffer->GetColorTexture().id));
 			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
@@ -1061,6 +1072,13 @@ void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, i
 			GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
 		}
 		GL_CHECK(glBindTexture(GL_TEXTURE_2D, 0));
+	}
+
+	// Reuse the previous blur when the source buffer content is unchanged (e.g. a paused match whose post-process output is static).
+	// Animated sources pass serial 0 and are never cached.
+	if (contentSerial != 0 && m_GlassBlurCacheValid && m_GlassBlurCacheSerial == contentSerial && m_GlassBlurCacheSourceTextureId == sourceTextureId &&
+	    m_GlassBlurCacheSourceWidth == sourceWidth && m_GlassBlurCacheSourceHeight == sourceHeight) {
+		return;
 	}
 
 	rlDisableDepthTest();
@@ -1075,7 +1093,8 @@ void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, i
 
 	const float blurSpread = sourceWidth >= 1600 ? 1.0F : 0.5F;
 	auto runBlurPass = [&](RenderTarget& target, const Texture2D& input, const glm::vec2& step, int mode) {
-		target.Begin();
+		// Full-target opaque quad with blending and depth disabled, so no clear is needed.
+		target.Begin(false);
 		m_GlassBlurShader->Begin();
 		m_GlassBlurShader->SetInt("rteBlurMode", mode);
 		m_GlassBlurShader->SetFloat("rteBlurSpread", blurSpread);
@@ -1091,6 +1110,16 @@ void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, i
 	runBlurPass(*m_GlassBlurBufferA, inputTexture, glm::vec2(1.0F / static_cast<float>(sourceWidth), 1.0F / static_cast<float>(sourceHeight)), 0);
 	runBlurPass(*m_GlassBlurBufferB, m_GlassBlurBufferA->GetColorTexture(), glm::vec2(1.0F / static_cast<float>(blurWidth), 0.0F), 1);
 	runBlurPass(*m_GlassBlurBufferA, m_GlassBlurBufferB->GetColorTexture(), glm::vec2(0.0F, 1.0F / static_cast<float>(blurHeight)), 1);
+
+	if (contentSerial != 0) {
+		m_GlassBlurCacheValid = true;
+		m_GlassBlurCacheSerial = contentSerial;
+		m_GlassBlurCacheSourceTextureId = sourceTextureId;
+		m_GlassBlurCacheSourceWidth = sourceWidth;
+		m_GlassBlurCacheSourceHeight = sourceHeight;
+	} else {
+		m_GlassBlurCacheValid = false;
+	}
 }
 
 void WindowMan::UploadFrame() {
@@ -1124,25 +1153,53 @@ void WindowMan::UploadFrame() {
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
 	GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_FrameMan.GetBackBuffer32()->w, g_FrameMan.GetBackBuffer32()->h, GL_RGBA, GL_UNSIGNED_BYTE, g_FrameMan.GetBackBuffer32()->line[0]));
 
+	// Central base-source selection. All candidate textures are top-down render targets sampled with a flipped source rect
+	// ({0, 0, w, -h}), so the FrameMan backbuffer is orientation-identical to the post-process copy when effects were skipped.
+	// The returned serial is nonzero only when the content is immutable until the serial changes (cacheable).
+	auto resolveBaseTexture = [this](uint64_t* contentSerial) -> const Texture2D& {
+		if (contentSerial) {
+			*contentSerial = 0;
+		}
+		if (m_DrawPostProcessBuffer) {
+			if (g_PostProcessMan.HasPostProcessOutput()) {
+				if (contentSerial) {
+					*contentSerial = g_PostProcessMan.GetOutputSerial();
+				}
+				return g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture();
+			}
+			// PostProcess() skipped its copy this frame; the FrameMan backbuffer holds the same content.
+			return g_FrameMan.GetBackBuffer()->GetColorTexture();
+		}
+		return m_ScreenBuffer->GetColorTexture();
+	};
+
 	const bool glassActive = highResMenu != nullptr && g_SettingsMan.GetUIFrostedGlassEnabled();
 	const float uiAnimationTime = static_cast<float>(SDL_GetTicks()) * 0.001F;
 	unsigned int glassBlurTextureId = 0;
 	if (glassActive) {
-		const Texture2D& sourceTexture = m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture();
-		RenderGlassBlur(sourceTexture.id, sourceTexture.width, sourceTexture.height);
+		uint64_t glassSourceSerial = 0;
+		const Texture2D& sourceTexture = resolveBaseTexture(&glassSourceSerial);
+		RenderGlassBlur(sourceTexture.id, sourceTexture.width, sourceTexture.height, glassSourceSerial);
 		glassBlurTextureId = m_GlassBlurBufferA ? m_GlassBlurBufferA->GetColorTexture().id : 0;
 	}
+	// Only enable the glass shader branch when the blur sampler it reads is actually bound.
+	const bool glassEnabled = glassActive && glassBlurTextureId != 0;
 
-	if (!highResMenu) {
+	// Single-display paths below merge the low-res GUI composite directly into the final ScreenBlit/upscale pass, so the
+	// composite buffer only needs to be produced for multi-display presentation.
+	if (!highResMenu && !m_MultiDisplayWindows.empty()) {
 		// Composite the base frame (post-processed world, or the menu rendered into the screen buffer) with the low-res GUI overlay
 		// into a separate target, so the source texture is never also the active render target (undefined on strict GLES drivers).
-		const Texture2D& baseTexture = m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture();
+		const Texture2D& baseTexture = resolveBaseTexture(nullptr);
 		// The ScreenBlit quad below covers the full target with blending and depth test disabled, so no clear is needed.
 		m_CompositeBuffer->Begin(false);
 
 		m_ScreenBlitShader->Begin();
 		m_ScreenBlitShader->SetInt("rteUseLowGui", 0);
 		m_ScreenBlitShader->SetInt("rteGlassEnabled", 0);
+		m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
+		const bool compositeExact = baseTexture.width == m_RenderResX && baseTexture.height == m_RenderResY && m_ResX == m_RenderResX && m_ResY == m_RenderResY;
+		m_ScreenBlitShader->SetInt("rteAA", compositeExact ? 0 : 1);
 		rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
 		DrawTexturePro(baseTexture,
 		               {0.0f, 0.0f, static_cast<float>(baseTexture.width), -static_cast<float>(baseTexture.height)},
@@ -1160,32 +1217,45 @@ void WindowMan::UploadFrame() {
 		rlMatrixMode(RL_MODELVIEW);
 		rlLoadIdentity();
 		GL_CHECK(glViewport(m_PrimaryWindowViewport->x, m_PrimaryWindowViewport->y, m_PrimaryWindowViewport->w, m_PrimaryWindowViewport->h));
-		const Texture2D& screenTexture = highResMenu ? (m_DrawPostProcessBuffer ? g_PostProcessMan.GetPostProcessColorBuffer()->GetColorTexture() : m_ScreenBuffer->GetColorTexture()) : m_CompositeBuffer->GetColorTexture();
+		const int viewportWidth = m_PrimaryWindowViewport->w;
+		const int viewportHeight = m_PrimaryWindowViewport->h;
+		const Texture2D& baseTexture = resolveBaseTexture(nullptr);
+		const bool baseMatchesViewport = baseTexture.width == viewportWidth && baseTexture.height == viewportHeight;
+		const bool lowGuiMatchesViewport = m_ResX == viewportWidth && m_ResY == viewportHeight;
+		const bool highResGuiMatchesViewport = m_HighResMenuTextureWidth == viewportWidth && m_HighResMenuTextureHeight == viewportHeight;
 		if (highResMenu || highResHud) {
 			m_ScreenBlitShader->Begin();
-			// With a high resolution menu the low resolution back buffer UI layer (title screen text, overlays, site markers) still has to be composited.
-			m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
-			m_ScreenBlitShader->SetInt("rteGlassEnabled", glassActive ? 1 : 0);
+			// Both high-resolution paths blend the base, the low-resolution GUI overlay, and the high-resolution bitmap in one pass;
+			// this matches the previous composite-then-final blendOver order (base -> lowGui -> highResGui) without the intermediate target.
+			m_ScreenBlitShader->SetInt("rteUseLowGui", 1);
+			m_ScreenBlitShader->SetInt("rteGlassEnabled", glassEnabled ? 1 : 0);
 			m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
-			if (highResMenu) {
-				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
-			}
-			if (glassActive && glassBlurTextureId != 0) {
+			m_ScreenBlitShader->SetInt("rteAA", (baseMatchesViewport && lowGuiMatchesViewport && highResGuiMatchesViewport) ? 0 : 1);
+			rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
+			if (glassEnabled) {
 				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteBlurTexture"), glassBlurTextureId);
 			}
 			rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);
-			DrawTexturePro(screenTexture,
-			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+			DrawTexturePro(baseTexture,
+			               {0.0f, 0.0f, static_cast<float>(baseTexture.width), -static_cast<float>(baseTexture.height)},
 			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
 			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
 			rlDrawRenderBatchActive();
 			m_ScreenBlitShader->End();
 		} else {
-			DrawTexturePro(screenTexture,
-			               {0.0f, 0.0f, static_cast<float>(screenTexture.width), -static_cast<float>(screenTexture.height)},
+			// Direct final blit of the base frame with the low-res GUI overlay blended in one pass (merges the old composite + plain blit).
+			m_ScreenBlitShader->Begin();
+			m_ScreenBlitShader->SetInt("rteUseLowGui", 0);
+			m_ScreenBlitShader->SetInt("rteGlassEnabled", 0);
+			m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
+			m_ScreenBlitShader->SetInt("rteAA", (baseMatchesViewport && lowGuiMatchesViewport) ? 0 : 1);
+			rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_BackBuffer32Texture);
+			DrawTexturePro(baseTexture,
+			               {0.0f, 0.0f, static_cast<float>(baseTexture.width), -static_cast<float>(baseTexture.height)},
 			               {0.0f, 0.0f, static_cast<float>(m_ResX), static_cast<float>(m_ResY)},
 			               {0.0f, 0.0f}, 0.0f, {255, 255, 255, 255});
 			rlDrawRenderBatchActive();
+			m_ScreenBlitShader->End();
 		}
 	} else {
 		for (size_t i = 0; i < m_MultiDisplayWindows.size(); ++i) {
@@ -1203,12 +1273,14 @@ void WindowMan::UploadFrame() {
 			if (highResMenu || highResHud) {
 				m_ScreenBlitShader->Begin();
 				m_ScreenBlitShader->SetInt("rteUseLowGui", highResMenu ? 1 : 0);
-				m_ScreenBlitShader->SetInt("rteGlassEnabled", glassActive ? 1 : 0);
+				m_ScreenBlitShader->SetInt("rteGlassEnabled", glassEnabled ? 1 : 0);
 				m_ScreenBlitShader->SetFloat("rteUITime", uiAnimationTime);
+				// Multi-display windows present arbitrary per-display sizes; keep seam-safe sampling enabled.
+				m_ScreenBlitShader->SetInt("rteAA", 1);
 				if (highResMenu) {
 					rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteLowGuiTexture"), m_BackBuffer32Texture);
 				}
-				if (glassActive && glassBlurTextureId != 0) {
+				if (glassEnabled) {
 					rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteBlurTexture"), glassBlurTextureId);
 				}
 				rlSetUniformSampler(m_ScreenBlitShader->GetUniformLocation("rteGUITexture"), m_HighResMenuTexture);

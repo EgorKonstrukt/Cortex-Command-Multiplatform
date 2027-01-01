@@ -11,7 +11,7 @@
 
 using namespace RTE;
 
-RenderTarget::RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth, Texture2D colorTexture, bool defaultFB0, const FloatRect& projectionSize) {
+RenderTarget::RenderTarget(const FloatRect& size, const FloatRect& defaultViewport, int bitDepth, Texture2D colorTexture, bool defaultFB0, const FloatRect& projectionSize, bool needDepth) {
 	m_Size = size;
 	m_Viewport = defaultViewport;
 	m_ProjectionSize = (projectionSize.w > 0.0F && projectionSize.h > 0.0F) ? projectionSize : size;
@@ -28,20 +28,27 @@ RenderTarget::RenderTarget(const FloatRect& size, const FloatRect& defaultViewpo
 			    .format = bitDepth == 8 ? PIXELFORMAT_UNCOMPRESSED_GRAYSCALE : PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
 			};
 		}
-		m_Depth = {
-		    .id = rlLoadTextureDepth(size.w, size.h, false),
-		    .width = static_cast<int>(size.w),
-		    .height = static_cast<int>(size.h),
-		    .mipmaps = 0,
-		    .format = GL_DEPTH_COMPONENT,
-		};
+		// 2D-only targets skip the depth texture; a color-only FBO is complete on GL and GLES.
+		m_HasDepth = needDepth;
+		if (needDepth) {
+			m_Depth = {
+			    .id = rlLoadTextureDepth(size.w, size.h, false),
+			    .width = static_cast<int>(size.w),
+			    .height = static_cast<int>(size.h),
+			    .mipmaps = 0,
+			    .format = GL_DEPTH_COMPONENT,
+			};
+		}
 		m_FBO = rlLoadFramebuffer();
 		rlEnableFramebuffer(m_FBO);
 		rlFramebufferAttach(m_FBO, m_Texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
-		rlFramebufferAttach(m_FBO, m_Depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+		if (needDepth) {
+			rlFramebufferAttach(m_FBO, m_Depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+		}
 		rlDisableFramebuffer();
 	} else {
 		m_ColorTextureOwned = false;
+		m_HasDepth = false;
 		m_Depth.id = 0;
 		m_Texture.id = 0;
 	}
@@ -54,7 +61,9 @@ RenderTarget::~RenderTarget() {
 	if (m_ColorTextureOwned) {
 		rlUnloadTexture(m_Texture.id);
 	}
-	rlUnloadTexture(m_Depth.id);
+	if (m_Depth.id != 0) {
+		rlUnloadTexture(m_Depth.id);
+	}
 }
 
 void RenderTarget::Begin(bool clear, float zoom) {
@@ -76,7 +85,12 @@ void RenderTarget::Begin(bool clear, float zoom) {
 	rlScalef(zoom, zoom, 1.0f);
 
 	if (clear) {
-		rlClearScreenBuffers();
+		if (m_HasDepth) {
+			rlClearScreenBuffers();
+		} else {
+			// Depthless targets only have a color attachment; avoid requesting a depth clear.
+			GL_CHECK(glClear(GL_COLOR_BUFFER_BIT));
+		}
 	}
 }
 

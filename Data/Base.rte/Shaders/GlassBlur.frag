@@ -19,14 +19,17 @@ void main() {
 			texture(rteTexture, textureUV + vec2(-s.x, -s.y)).rgb;
 		FragColor = vec4(color * 0.25, 1.0);
 	} else {
-		// Separable 11-tap Gaussian, sigma = 2.5 quarter-resolution texels (spread keeps blur relative to screen size).
+		// Separable Gaussian equivalent to the previous 11-tap sigma = 2.5 kernel, folded into 6 bilinear fetches.
+		// The centre and +/-1 taps share two linear samples at +/-0.64896 d (weights 0.23330 each); taps (+2,+3) fold into one
+		// sample at +2.40121 d (weight 0.19890) and its mirror; taps (+4,+5) fold into +4.32743 d (weight 0.06780) and its mirror.
+		// At spread 1.0 (one tap step = one texel) this reproduces the 11-tap weights exactly with GL_LINEAR filtering.
 		vec2 d = rteBlurStep * rteBlurSpread;
-		vec3 color = texture(rteTexture, textureUV).rgb * 0.1638;
-		color += (texture(rteTexture, textureUV + d).rgb + texture(rteTexture, textureUV - d).rgb) * 0.1514;
-		color += (texture(rteTexture, textureUV + d * 2.0).rgb + texture(rteTexture, textureUV - d * 2.0).rgb) * 0.1191;
-		color += (texture(rteTexture, textureUV + d * 3.0).rgb + texture(rteTexture, textureUV - d * 3.0).rgb) * 0.0798;
-		color += (texture(rteTexture, textureUV + d * 4.0).rgb + texture(rteTexture, textureUV - d * 4.0).rgb) * 0.0456;
-		color += (texture(rteTexture, textureUV + d * 5.0).rgb + texture(rteTexture, textureUV - d * 5.0).rgb) * 0.0222;
+		vec3 color = texture(rteTexture, textureUV + d * 0.64896).rgb * 0.23330;
+		color += texture(rteTexture, textureUV - d * 0.64896).rgb * 0.23330;
+		color += texture(rteTexture, textureUV + d * 2.40121).rgb * 0.19890;
+		color += texture(rteTexture, textureUV - d * 2.40121).rgb * 0.19890;
+		color += texture(rteTexture, textureUV + d * 4.32743).rgb * 0.06780;
+		color += texture(rteTexture, textureUV - d * 4.32743).rgb * 0.06780;
 		FragColor = vec4(color, 1.0);
 	}
 }

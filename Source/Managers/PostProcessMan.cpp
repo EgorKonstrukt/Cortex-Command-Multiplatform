@@ -46,6 +46,7 @@ void PostProcessMan::Clear() {
 	m_Palette8Texture = 0;
 	m_PaletteCacheValid = false;
 	m_PostProcessFramebuffer = 0;
+	m_HasPostProcessOutput = false;
 	m_VertexArray = 0;
 	for (int i = 0; i < c_MaxScreenCount; ++i) {
 		m_ScreenRelativeEffects[i].clear();
@@ -107,7 +108,11 @@ void PostProcessMan::CreateGLBackBuffers() {
 	const int renderY = std::max(g_WindowMan.GetResY(), g_WindowMan.GetRenderResY());
 	const FloatRect logicalSize(0, 0, g_WindowMan.GetResX(), g_WindowMan.GetResY());
 
-	m_PostProcessFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize);
+	// 2D-only target: no depth buffer; the copy and effects paths run with depth testing disabled.
+	m_PostProcessFramebuffer = std::make_unique<RenderTarget>(FloatRect(0, 0, renderX, renderY), FloatRect(0, 0, renderX, renderY), 32, Texture2D{0, 0, 0, 0, -1}, false, logicalSize, false);
+	// Recreating the buffer invalidates any cached output and any blur cached from its contents.
+	m_HasPostProcessOutput = false;
+	++m_OutputSerial;
 
 	GL_CHECK(glActiveTexture(GL_TEXTURE0));
 }
@@ -336,6 +341,15 @@ void PostProcessMan::PostProcess() {
 	TracyGpuZone("PostProcess");
 	UpdatePalette();
 
+	// Without registered effects the full-resolution copy below would just duplicate the FrameMan backbuffer, so skip it.
+	// The palette update above always runs (its texture is also sampled by the background shader and PrimitiveMan).
+	if (m_PostScreenEffects.empty() && m_PostScreenGlowBoxes.empty()) {
+		m_PostScreenEffects.clear();
+		m_PostScreenGlowBoxes.clear();
+		m_HasPostProcessOutput = false;
+		return;
+	}
+
 	// First copy the current 8bpp backbuffer to the 32bpp buffer; we'll add effects to it.
 	// The full-screen copy below overwrites every pixel with blending and depth test disabled, so the target does not need clearing.
 	m_PostProcessFramebuffer->Begin(false);
@@ -366,6 +380,10 @@ void PostProcessMan::PostProcess() {
 	m_PostScreenEffects.clear();
 	m_PostProcessShader->End();
 	m_PostProcessFramebuffer->End();
+
+	// The post-process output buffer now holds this frame's result; bump the serial so dependent caches (glass blur) refresh.
+	m_HasPostProcessOutput = true;
+	++m_OutputSerial;
 }
 
 void PostProcessMan::DrawDotGlowEffects() {

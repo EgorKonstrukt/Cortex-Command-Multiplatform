@@ -11,6 +11,7 @@ uniform sampler2D rteBlurTexture;
 uniform int rteUseLowGui;
 uniform int rteGlassEnabled;
 uniform float rteUITime;
+uniform int rteAA;
 
 vec4 textureAA(sampler2D tex, vec2 uv) {
 	vec2 texsize = vec2(textureSize(tex, 0));
@@ -21,6 +22,14 @@ vec4 textureAA(sampler2D tex, vec2 uv) {
 	return texture(tex, uv_texspace / texsize);
 }
 
+// rteAA is set by the renderer only when every sampled texture maps 1:1 onto destination pixels; plain sampling is exact there.
+vec4 sampleScreenTexture(sampler2D tex, vec2 uv) {
+	if (rteAA != 0) {
+		return textureAA(tex, uv);
+	}
+	return texture(tex, uv);
+}
+
 vec4 blendOver(vec4 base, vec4 guiColor) {
 	float guiSolid = float((guiColor.r + guiColor.g + guiColor.b) > 0.0);
 	float blendRatio = max(guiColor.a, guiSolid);
@@ -28,12 +37,12 @@ vec4 blendOver(vec4 base, vec4 guiColor) {
 }
 
 void main() {
-	vec4 result = textureAA(rteTexture, textureUV);
+	vec4 result = sampleScreenTexture(rteTexture, textureUV);
 	if (rteUseLowGui != 0) {
-		vec4 lowGuiColor = textureAA(rteLowGuiTexture, vec2(textureUV.x, -textureUV.y));
+		vec4 lowGuiColor = sampleScreenTexture(rteLowGuiTexture, vec2(textureUV.x, -textureUV.y));
 		result = blendOver(result, lowGuiColor);
 	}
-	vec4 guiColor = textureAA(rteGUITexture, vec2(textureUV.x, -textureUV.y));
+	vec4 guiColor = sampleScreenTexture(rteGUITexture, vec2(textureUV.x, -textureUV.y));
 
 	// GUI pixels with an intermediate alpha byte are glass surfaces: original RGB is the tint, alpha the opacity.
 	// Normal UI pixels use alpha 0 or 255 and keep their existing opaque behaviour.

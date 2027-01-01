@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <list>
 #include <vector>
@@ -60,6 +61,7 @@ namespace RTE {
 		void ClearScreenPostEffects() {
 			m_PostScreenEffects.clear();
 			m_PostScreenGlowBoxes.clear();
+			m_HasPostProcessOutput = false;
 		}
 
 		/// Clears the list of registered post-processing scene effects and glow areas.
@@ -144,6 +146,16 @@ namespace RTE {
 		/// @return The opengl backbuffer texture for indexed drawings.
 		std::shared_ptr<RenderTarget> GetPostProcessColorBuffer() { return m_PostProcessFramebuffer; }
 
+		/// Gets whether the post-process output buffer contains this frame's rendered result. False when PostProcess() skipped
+		/// the copy because no post-processing effects were registered; consumers should then read the FrameMan backbuffer directly.
+		/// @return Whether the post-process buffer holds valid output for this frame.
+		bool HasPostProcessOutput() const { return m_HasPostProcessOutput; }
+
+		/// Gets a monotonic serial that changes whenever the post-process output buffer is written or recreated. Used to cache
+		/// derived images (such as the frosted glass blur) that depend on the post-process output.
+		/// @return The current post-process output write serial.
+		uint64_t GetOutputSerial() const { return m_OutputSerial; }
+
 		GLuint GetPaletteTexture() { return m_Palette8Texture; }
 
 	protected:
@@ -171,6 +183,8 @@ namespace RTE {
 		std::array<unsigned int, c_PaletteEntriesNumber> m_LastUploadedPalette{}; //!< Last palette uploaded to m_Palette8Texture, to skip redundant per-frame uploads.
 		bool m_PaletteCacheValid{false}; //!< Whether m_LastUploadedPalette matches the current GPU palette texture contents.
 		std::shared_ptr<RenderTarget> m_PostProcessFramebuffer; //!< Framebuffer for post-processing effects.
+		bool m_HasPostProcessOutput{false}; //!< Whether m_PostProcessFramebuffer holds valid output from this frame's PostProcess().
+		uint64_t m_OutputSerial{0}; //!< Monotonic serial incremented whenever the post-process output buffer is written or recreated.
 		std::unique_ptr<glm::mat4> m_ProjectionMatrix; //!< Projection matrix for post-processing effects.
 		GLuint m_VertexArray; //!< Vertex array for post-processing effects.
 		std::unique_ptr<Shader> m_PostProcessShader; //!< Shader for drawing bitmap post effects.
