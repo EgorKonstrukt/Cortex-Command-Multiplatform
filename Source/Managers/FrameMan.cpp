@@ -12,6 +12,8 @@
 #include "SettingsMan.h"
 #include "UInputMan.h"
 #include "GLResourceMan.h"
+#include "MovableMan.h"
+#include "Constants.h"
 
 #include "SLTerrain.h"
 #include "SLBackground.h"
@@ -96,6 +98,7 @@ void FrameMan::Clear() {
 	m_PlayerScreenHeight = 0;
 	m_ScreenDumpBuffer.reset();
 	m_WorldDumpBuffer.reset();
+	m_FullMOLayerDrawForWorldDump = false;
 	m_ScenePreviewDumpGradient.reset();
 	m_ScreenDumpNamePlaceholder.reset();
 	m_BackBuffer8.reset();
@@ -150,6 +153,7 @@ int FrameMan::Initialize() {
 }
 
 int FrameMan::CreateBackBuffers() {
+	TextPrimitive::ClearTextCache();
 	int resX = g_WindowMan.GetResX();
 	int resY = g_WindowMan.GetResY();
 	const int renderX = std::max(resX, g_WindowMan.GetRenderResX());
@@ -257,6 +261,9 @@ void FrameMan::RebuildHighResHUDResources(bool force) {
 		return;
 	}
 
+	// Cached text bitmaps depend on the HUD fonts built here, so drop them before replacing those fonts.
+	TextPrimitive::ClearTextCache();
+
 	// Release the previous HUD resources. Delete the fonts before the screen and bitmap they were loaded on.
 	delete m_HighResSmallFont;
 	m_HighResSmallFont = nullptr;
@@ -325,6 +332,7 @@ void FrameMan::CreatePresetColorTables() {
 }
 
 void FrameMan::Destroy() {
+	TextPrimitive::ClearTextCache();
 	m_BackgroundShader.reset();
 	m_BackgroundShaderSource = nullptr;
 	for (const GUIScreen* guiScreen: m_GUIScreens) {
@@ -514,7 +522,7 @@ void FrameMan::ClearScreenText(int whichScreen) {
 }
 
 void FrameMan::SetBlendMode(DrawBlendMode blendMode) {
-	GLint invertLoc = rlGetLocationUniformCurrent("rteBlendInvert");
+	GLint invertLoc = Shader::GetCachedBlendInvertUniformLocation(rlGetShaderCurrent());
 	glUniform1i(invertLoc, 0);
 	switch (blendMode) {
 		case BlendTransparency: {
@@ -734,6 +742,13 @@ int FrameMan::SaveBitmap(SaveBitmapMode modeToSave, const std::string& nameBase,
 				}
 				destroy_bitmap(scenePreviewDumpBuffer);
 			} else {
+				// The MO color layer is normally culled to the current camera view while drawing, but a WorldDump composites the entire scene.
+				// Redraw every MO unculled on top of the existing layer so off-screen objects are present without discarding trails or bypassing tracked layer clears.
+				if (BITMAP* moColorBitmap = (g_SceneMan.GetScene() != nullptr) ? g_SceneMan.GetMOColorBitmap() : nullptr) {
+					m_FullMOLayerDrawForWorldDump = true;
+					g_MovableMan.Draw(moColorBitmap);
+					m_FullMOLayerDrawForWorldDump = false;
+				}
 				DrawWorldDump();
 
 				BITMAP* depthConvertBitmap = create_bitmap_ex(24, m_WorldDumpBuffer->w, m_WorldDumpBuffer->h);
@@ -965,6 +980,13 @@ GUIFont* FrameMan::GetHighResHudFont(const GUIFont* source) {
 	std::transform(fontName.begin(), fontName.end(), fontName.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	const bool isLarge = fontName.find("large") != std::string::npos || fontName.find("fat") != std::string::npos || fontName.find("mainmenu") != std::string::npos;
 	const bool isConsole = fontName.find("console") != std::string::npos || fontName.find("monospace") != std::string::npos;
+	// Keep the high resolution font's TTF style identical to the source font it mirrors; the cached fonts' names can imply a different style.
+	const auto inheritSourceStyle = [source](GUIFont* highResFont) {
+		if (highResFont) {
+			highResFont->SetTTFLargeStyle(source->IsTTFLargeStyle());
+		}
+		return highResFont;
+	};
 
 	if (isConsole) {
 		if (!m_HighResConsoleFont) {
@@ -974,7 +996,7 @@ GUIFont* FrameMan::GetHighResHudFont(const GUIFont* source) {
 				m_HighResConsoleFont = nullptr;
 			}
 		}
-		return m_HighResConsoleFont;
+		return inheritSourceStyle(m_HighResConsoleFont);
 	}
 
 	if (isLarge) {
@@ -985,7 +1007,7 @@ GUIFont* FrameMan::GetHighResHudFont(const GUIFont* source) {
 				m_HighResLargeFont = nullptr;
 			}
 		}
-		return m_HighResLargeFont;
+		return inheritSourceStyle(m_HighResLargeFont);
 	}
 
 	if (!m_HighResSmallFont) {
@@ -995,7 +1017,7 @@ GUIFont* FrameMan::GetHighResHudFont(const GUIFont* source) {
 			m_HighResSmallFont = nullptr;
 		}
 	}
-	return m_HighResSmallFont;
+	return inheritSourceStyle(m_HighResSmallFont);
 }
 
 void FrameMan::UpdateScreenOffsetForSplitScreen(int playerScreen, Vector& screenOffset) const {

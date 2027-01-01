@@ -11,7 +11,6 @@
 #include <array>
 #include "Draw.h"
 #include "GLHeader.h"
-#include "Shader.h"
 #include "PresetMan.h"
 
 using namespace RTE;
@@ -232,28 +231,43 @@ void PrimitiveMan::DrawPrimitives(int player, BITMAP* targetBitmap, const Vector
 		return;
 	}
 
-	int lastDrawMode = DRAW_MODE_SOLID;
 	DrawBlendMode lastBlendMode = DrawBlendMode::NoBlend;
 	std::array<int, 4> lastBlendAmounts = {BlendAmountLimits::MinBlend, BlendAmountLimits::MinBlend, BlendAmountLimits::MinBlend, BlendAmountLimits::MinBlend};
+	bool blendStateValid = false;
 	GLint currentShader = rlGetShaderCurrent();
 	rlDrawRenderBatchActive();
-	if (GLAD_GL_KHR_blend_equation_advanced_coherent){
+	const bool advancedBlendAvailable = GLAD_GL_KHR_blend_equation_advanced && glad_glBlendBarrierKHR != nullptr;
+	const bool advancedBlendCoherent = advancedBlendAvailable && GLAD_GL_KHR_blend_equation_advanced_coherent;
+	if (advancedBlendCoherent) {
 		glBlendBarrierKHR();
 		rlEnableAdvancedColorBlend();
 	}
 	const Shader* background = dynamic_cast<const Shader*>(g_PresetMan.GetEntityPreset("Shader", "Background"));
 	rlEnableColorBlend();
+	const auto usesAdvancedBlendEquation = [](DrawBlendMode blendMode) {
+		switch (blendMode) {
+			case DrawBlendMode::BlendBurn:
+			case DrawBlendMode::BlendDodge:
+			case DrawBlendMode::BlendColor:
+			case DrawBlendMode::BlendLuminance:
+			case DrawBlendMode::BlendSaturation:
+				return true;
+			default:
+				return false;
+		}
+	};
 	for (const std::unique_ptr<GraphicalPrimitive>& primitive: m_ScheduledPrimitives) {
 		if (int playerToDrawFor = primitive->m_Player; playerToDrawFor == player || playerToDrawFor == -1) {
-			rlDrawRenderBatchActive();
 			if (DrawBlendMode blendMode = primitive->m_BlendMode; blendMode > DrawBlendMode::NoBlend) {
-				if (const std::array<int, 4>& blendAmounts = primitive->m_ColorChannelBlendAmounts; blendMode != lastBlendMode || blendAmounts != lastBlendAmounts) {
+				if (const std::array<int, 4>& blendAmounts = primitive->m_ColorChannelBlendAmounts; !blendStateValid || blendMode != lastBlendMode || blendAmounts != lastBlendAmounts) {
+					// Pending batched vertices were recorded with the previous shader/blend/uniform state, so flush them before changing it.
+					rlDrawRenderBatchActive();
 					if (lastBlendMode == BlendDissolve) {
 						background->Begin();
 					}
 					rlEnableShader(rlGetShaderCurrent());
 					g_FrameMan.SetBlendMode(blendMode);
-					GLint colorUniform = glGetUniformLocation(rlGetShaderCurrent(), "rteColor");
+					GLint colorUniform = Shader::GetCachedColorUniformLocation(rlGetShaderCurrent());
 					// Blend amounts go from 0 for the full effect to 100 for invisible. Transparency uses the RGB amounts, averaged since alpha blending can't do each channel separately, and the other modes only use the alpha amount.
 					int blendAmount = (blendMode == BlendTransparency) ? (blendAmounts[0] + blendAmounts[1] + blendAmounts[2]) / 3 : blendAmounts[3];
 					float strength = 1.0f - RoundToNearestMultiple(blendAmount, c_BlendAmountStep) / static_cast<float>(MaxBlend);
@@ -265,15 +279,25 @@ void PrimitiveMan::DrawPrimitives(int player, BITMAP* targetBitmap, const Vector
 					}
 					lastBlendMode = blendMode;
 					lastBlendAmounts = blendAmounts;
+					blendStateValid = true;
+				} else if (advancedBlendCoherent && usesAdvancedBlendEquation(lastBlendMode)) {
+					// Preserve the per-primitive blend barrier boundary for advanced blend equations on drivers that expose the coherent extension.
+					rlDrawRenderBatchActive();
 				}
-			} else {
+			} else if (!blendStateValid || lastBlendMode != DrawBlendMode::NoBlend) {
+				// Pending batched vertices were recorded with the previous shader/blend/uniform state, so flush them before changing it.
+				rlDrawRenderBatchActive();
+				if (lastBlendMode == BlendDissolve) {
+					background->Begin();
+				}
 				g_FrameMan.SetBlendMode(BlendTransparency);
 				rlEnableShader(currentShader);
-				GLint colorUniform = glGetUniformLocation(rlGetShaderCurrent(), "rteColor");
+				GLint colorUniform = Shader::GetCachedColorUniformLocation(rlGetShaderCurrent());
 				glUniform4f(colorUniform, 1.0f, 1.0f, 1.0f, 1.0f);
 				lastBlendMode = DrawBlendMode::NoBlend;
+				blendStateValid = true;
 			}
-			if (GLAD_GL_KHR_blend_equation_advanced_coherent) {
+			if (advancedBlendCoherent && usesAdvancedBlendEquation(lastBlendMode)) {
 				glBlendBarrierKHR();
 			}
 			rlZDepth(primitive->m_Depth);
@@ -285,12 +309,14 @@ void PrimitiveMan::DrawPrimitives(int player, BITMAP* targetBitmap, const Vector
 		}
 	}
 	rlDrawRenderBatchActive();
-	if (GLAD_GL_KHR_blend_equation_advanced_coherent) {
+	if (advancedBlendCoherent) {
 		rlDisableAdvancedColorBlend();
 	}
 	rlSetBlendMode(RL_BLEND_ALPHA);
 	background->Begin();
-	GLint colorUniform = glGetUniformLocation(rlGetShaderCurrent(), "rteColor");
+	// Begin() binds the shared Background program; reset rteBlendInvert there so later backbuffer/HUD draws don't inherit BlendInvert.
+	g_FrameMan.SetBlendMode(BlendTransparency);
+	GLint colorUniform = Shader::GetCachedColorUniformLocation(rlGetShaderCurrent());
 	glUniform4f(colorUniform, 1.0f, 1.0f, 1.0f, 1.0f);
 	rlZDepth(c_DefaultDrawDepth);
 	drawing_mode(DRAW_MODE_SOLID, nullptr, 0, 0);

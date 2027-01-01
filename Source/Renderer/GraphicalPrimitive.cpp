@@ -14,6 +14,12 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iterator>
+#include <list>
+#include <unordered_map>
 
 using namespace RTE;
 
@@ -223,38 +229,205 @@ void PolygonFillPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 	DrawTriangleStrip(drawPoints.data(), drawPoints.size(), {m_Color, 0, 0, 255});
 }
 
+namespace {
+	constexpr std::size_t c_MaxTextBitmapCacheEntries = 256;
+	constexpr std::size_t c_MaxTextBitmapCacheBytes = 8u * 1024u * 1024u;
+
+	struct TextBitmapCacheKey {
+		std::string m_Text;
+		bool m_IsSmall = false;
+		int m_Alignment = 0;
+		unsigned long m_FontColor = 0;
+		const GUIFont* m_Font = nullptr;
+		const GUIFont* m_BitmapFont = nullptr;
+		float m_BitmapScale = 1.0F;
+		int m_FontKerning = 0;
+		int m_BitmapFontKerning = 0;
+
+		bool operator==(const TextBitmapCacheKey& other) const {
+			return m_IsSmall == other.m_IsSmall && m_Alignment == other.m_Alignment && m_FontColor == other.m_FontColor && m_BitmapScale == other.m_BitmapScale &&
+			       m_FontKerning == other.m_FontKerning && m_BitmapFontKerning == other.m_BitmapFontKerning &&
+			       m_Font == other.m_Font && m_BitmapFont == other.m_BitmapFont && m_Text == other.m_Text;
+		}
+	};
+
+	struct TextBitmapCacheKeyHash {
+		std::size_t operator()(const TextBitmapCacheKey& key) const {
+			std::size_t hash = std::hash<std::string>{}(key.m_Text);
+			const auto combine = [&hash](std::size_t value) { hash ^= value + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (hash << 6) + (hash >> 2); };
+			combine(std::hash<bool>{}(key.m_IsSmall));
+			combine(std::hash<int>{}(key.m_Alignment));
+			combine(std::hash<unsigned long>{}(key.m_FontColor));
+			combine(std::hash<const GUIFont*>{}(key.m_Font));
+			combine(std::hash<const GUIFont*>{}(key.m_BitmapFont));
+			combine(std::hash<float>{}(key.m_BitmapScale));
+			combine(std::hash<int>{}(key.m_FontKerning));
+			combine(std::hash<int>{}(key.m_BitmapFontKerning));
+			return hash;
+		}
+	};
+
+	class TextBitmapCache {
+	public:
+		struct Entry {
+			BITMAP* m_Bitmap = nullptr;
+			float m_Scale = 1.0F;
+			Vector m_TargetPosAlignment;
+		};
+
+	private:
+		struct CacheItem {
+			TextBitmapCacheKey m_Key;
+			Entry m_Entry;
+			std::size_t m_Bytes = 0;
+		};
+
+	public:
+		Entry* Find(const TextBitmapCacheKey& key) {
+			const auto lookup = m_Lookup.find(key);
+			if (lookup == m_Lookup.end()) {
+				return nullptr;
+			}
+			m_Items.splice(m_Items.begin(), m_Items, lookup->second);
+			lookup->second = m_Items.begin();
+			return &lookup->second->m_Entry;
+		}
+
+		Entry* Insert(const TextBitmapCacheKey& key, BITMAP* bitmap, float scale, const Vector& targetPosAlignment) {
+			const std::size_t bytes = bitmap ? static_cast<std::size_t>(bitmap->w) * static_cast<std::size_t>(bitmap->h) : 0;
+			m_Items.push_front(CacheItem{key, Entry{bitmap, scale, targetPosAlignment}, bytes});
+			const auto item = m_Items.begin();
+			m_Lookup.emplace(item->m_Key, item);
+			m_TotalBytes += bytes;
+			Trim();
+			return &item->m_Entry;
+		}
+
+		void Clear() {
+			if (!m_Items.empty()) {
+				// Flush any batched vertices that still reference cached textures before deleting them.
+				rlDrawRenderBatchActive();
+			}
+			for (CacheItem& item: m_Items) {
+				DestroyEntry(item.m_Entry);
+			}
+			m_Items.clear();
+			m_Lookup.clear();
+			m_TotalBytes = 0;
+		}
+
+	private:
+		static void DestroyEntry(Entry& entry) {
+			if (entry.m_Bitmap) {
+				g_GLResourceMan.DestroyBitmapInfo(entry.m_Bitmap);
+				destroy_bitmap(entry.m_Bitmap);
+				entry.m_Bitmap = nullptr;
+			}
+		}
+
+		void Trim() {
+			if (m_Items.size() <= c_MaxTextBitmapCacheEntries && (m_TotalBytes <= c_MaxTextBitmapCacheBytes || m_Items.size() <= 1)) {
+				return;
+			}
+			// Flush any batched vertices that still reference cached textures before evicting them.
+			rlDrawRenderBatchActive();
+			while (m_Items.size() > c_MaxTextBitmapCacheEntries || (m_TotalBytes > c_MaxTextBitmapCacheBytes && m_Items.size() > 1)) {
+				auto evicted = std::prev(m_Items.end());
+				m_Lookup.erase(evicted->m_Key);
+				m_TotalBytes -= evicted->m_Bytes;
+				DestroyEntry(evicted->m_Entry);
+				m_Items.pop_back();
+			}
+		}
+
+		std::list<CacheItem> m_Items;
+		std::unordered_map<TextBitmapCacheKey, std::list<CacheItem>::iterator, TextBitmapCacheKeyHash> m_Lookup;
+		std::size_t m_TotalBytes = 0;
+	};
+
+	TextBitmapCache& GetTextBitmapCache() {
+		// Intentionally never destroyed: the cache is cleared explicitly before GL teardown so no static destructor touches GL.
+		static TextBitmapCache* cache = new TextBitmapCache();
+		return *cache;
+	}
+} // namespace
+
+void TextPrimitive::ClearTextCache() { GetTextBitmapCache().Clear(); }
 
 void TextPrimitive::CreateTextBitmap() {
-	if(m_Text.empty()) {
+	m_TextBitmap = nullptr;
+	if (m_Text.empty()) {
 		return;
 	}
 	GUIFont* font = m_IsSmall ? g_FrameMan.GetSmallFont() : g_FrameMan.GetLargeFont();
-	Matrix rotation = Matrix(m_RotAngle);
-	Vector targetPosAdjustment = Vector();
-
-	int textWidth = font->CalculateWidth(m_Text);
-	int textHeight = font->CalculateHeight(m_Text);
-
-	drawing_mode(DRAW_MODE_SOLID, nullptr, 0, 0);
+	if (!font) {
+		return;
+	}
+	const unsigned long fontColor = font->GetColor();
 
 	// Render the text using the render resolution font so it stays sharp when the frame is drawn at that resolution.
 	GUIFont* bitmapFont = font;
-	m_TextBitmapScale = 1.0F;
+	float bitmapScale = 1.0F;
 	if (GUIFont* highResFont = g_FrameMan.GetHighResHudFont(font); highResFont && highResFont != font && highResFont->GetScale() > 1.01F) {
 		bitmapFont = highResFont;
-		m_TextBitmapScale = highResFont->GetScale();
-		bitmapFont->SetColor(font->GetColor());
+		bitmapScale = highResFont->GetScale();
 	}
 
-	const int bitmapWidth = std::max(1, static_cast<int>(std::lround(static_cast<float>(textWidth * 2) * m_TextBitmapScale)));
-	const int bitmapHeight = std::max(1, static_cast<int>(std::lround(static_cast<float>(textHeight) * m_TextBitmapScale)));
+	const bool bitmapFontIgnoresColor = bitmapFont->IsTTF();
+	const unsigned long cacheColor = bitmapFontIgnoresColor ? 0UL : fontColor;
+	TextBitmapCacheKey key{m_Text, m_IsSmall, m_Alignment, cacheColor, font, bitmapFont, bitmapScale, font->GetKerning(), bitmapFont->GetKerning()};
+	TextBitmapCache& cache = GetTextBitmapCache();
+	if (const TextBitmapCache::Entry* cached = cache.Find(key)) {
+		m_TextBitmap = cached->m_Bitmap;
+		m_TargetPosAlignment = cached->m_TargetPosAlignment;
+		m_TextBitmapScale = cached->m_Scale;
+		return;
+	}
 
-	m_TextBitmap = create_bitmap_ex(8, bitmapWidth, bitmapHeight);
-	clear_to_color(m_TextBitmap, ColorKeys::g_MaskColor);
-	AllegroBitmap tempDrawAllegroBitmap(m_TextBitmap, m_TextBitmapScale);
-	bitmapFont->DrawAligned(&tempDrawAllegroBitmap, textWidth, 0, m_Text, m_Alignment);
+	if (bitmapFont != font) {
+		if (!bitmapFontIgnoresColor) {
+			bitmapFont->CacheColor(fontColor);
+		}
+		bitmapFont->SetColor(fontColor);
+	}
 
-	m_TargetPosAlignment = Vector(static_cast<float>(textWidth), 0);
+	const int textWidth = font->CalculateWidth(m_Text);
+	const int textHeight = font->CalculateHeight(m_Text);
+	const int measuredWidth = std::max(textWidth, bitmapFont->CalculateWidth(m_Text));
+	const int measuredHeight = std::max(textHeight, bitmapFont->CalculateHeight(m_Text));
+	constexpr int c_TextBitmapPadding = 4;
+
+	int leftExtent = 0;
+	int rightExtent = measuredWidth;
+	if (m_Alignment == GUIFont::Centre) {
+		leftExtent = measuredWidth / 2;
+		rightExtent = measuredWidth - leftExtent;
+	} else if (m_Alignment == GUIFont::Right) {
+		leftExtent = measuredWidth;
+		rightExtent = 0;
+	}
+	const int leftOverflow = std::max(0, leftExtent - textWidth);
+	const int anchorX = textWidth + leftOverflow;
+	const int canvasLogicalWidth = anchorX + rightExtent + c_TextBitmapPadding;
+	const int canvasLogicalHeight = measuredHeight + c_TextBitmapPadding;
+
+	drawing_mode(DRAW_MODE_SOLID, nullptr, 0, 0);
+	m_TextBitmapScale = bitmapScale;
+
+	const int bitmapWidth = std::max(1, static_cast<int>(std::lround(static_cast<float>(canvasLogicalWidth) * m_TextBitmapScale)));
+	const int bitmapHeight = std::max(1, static_cast<int>(std::lround(static_cast<float>(canvasLogicalHeight) * m_TextBitmapScale)));
+
+	BITMAP* textBitmap = create_bitmap_ex(8, bitmapWidth, bitmapHeight);
+	if (!textBitmap) {
+		return;
+	}
+	clear_to_color(textBitmap, ColorKeys::g_MaskColor);
+	AllegroBitmap tempDrawAllegroBitmap(textBitmap, m_TextBitmapScale);
+	bitmapFont->DrawAligned(&tempDrawAllegroBitmap, anchorX, 0, m_Text, m_Alignment);
+	m_TargetPosAlignment = Vector(static_cast<float>(anchorX), 0);
+
+	const TextBitmapCache::Entry* entry = cache.Insert(key, textBitmap, m_TextBitmapScale, m_TargetPosAlignment);
+	m_TextBitmap = entry->m_Bitmap;
 }
 
 void TextPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
@@ -268,6 +441,9 @@ void TextPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 	if (g_FrameMan.IsMirroringHudText() && g_FrameMan.GetHighResHUDScreen() && m_RotAngle == 0.0F) {
 		GUIFont* font = m_IsSmall ? g_FrameMan.GetSmallFont() : g_FrameMan.GetLargeFont();
 		if (GUIFont* highResFont = g_FrameMan.GetHighResHudFont(font); highResFont && highResFont != font) {
+			if (!highResFont->IsTTF()) {
+				highResFont->CacheColor(font->GetColor());
+			}
 			highResFont->SetColor(font->GetColor());
 			Vector screenPos = g_CameraMan.ApplyZoomToScreenPos(anchorPos, Vector(static_cast<float>(drawScreen->w), static_cast<float>(drawScreen->h)), g_SceneMan.GetLastUpdatedScreen());
 			highResFont->DrawAligned(g_FrameMan.GetHighResHUDScreen()->GetBitmap(),
@@ -278,6 +454,7 @@ void TextPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 		}
 	}
 
+	CreateTextBitmap();
 	if (!m_TextBitmap) {
 		return;
 	}
@@ -285,19 +462,14 @@ void TextPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 	Vector drawStart = anchorPos - m_TargetPosAlignment;
 	Rectangle bitmapRect(0.0f, 0.0f, m_TextBitmap->w, m_TextBitmap->h);
 	Rectangle destRect(
-		drawStart.m_X,
-		drawStart.m_Y,
-		m_TextBitmap->w / m_TextBitmapScale,
-		m_TextBitmap->h / m_TextBitmapScale);
+	    drawStart.m_X,
+	    drawStart.m_Y,
+	    m_TextBitmap->w / m_TextBitmapScale,
+	    m_TextBitmap->h / m_TextBitmapScale);
 	DrawTexturePro(m_TextBitmap, bitmapRect, destRect, {0.0f, 0.0f}, m_RotAngle, {255, 255, 255, 255});
 }
 
-TextPrimitive::~TextPrimitive() {
-	if (m_TextBitmap) {
-		g_GLResourceMan.DestroyBitmapInfo(m_TextBitmap);
-		destroy_bitmap(m_TextBitmap);
-	}
-}
+TextPrimitive::~TextPrimitive() = default;
 
 void BitmapPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 	if (!m_Bitmap) {
@@ -307,11 +479,10 @@ void BitmapPrimitive::Draw(BITMAP* drawScreen, const Vector& targetPos) {
 	Vector drawStart = WrapCoordinates(targetPos, m_StartPos);
 
 	Rectangle flippedRect(
-		drawStart.m_X - m_Bitmap->w / 2,
-		drawStart.m_Y - m_Bitmap->h / 2,
-		(m_VFlipped ? -m_Bitmap->w : m_Bitmap->w) * m_Scale,
-		(m_HFlipped ? -m_Bitmap->h : m_Bitmap->h) * m_Scale
-	);
+	    drawStart.m_X - m_Bitmap->w / 2,
+	    drawStart.m_Y - m_Bitmap->h / 2,
+	    (m_VFlipped ? -m_Bitmap->w : m_Bitmap->w) * m_Scale,
+	    (m_HFlipped ? -m_Bitmap->h : m_Bitmap->h) * m_Scale);
 
 	DrawTexturePro(m_Bitmap, Rectangle(0.0f, 0.0f, m_Bitmap->w, m_Bitmap->h), flippedRect, {0.0f, 0.0f}, m_RotAngle, {255, 255, 255, 255});
 }

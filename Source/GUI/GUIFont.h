@@ -79,6 +79,12 @@ namespace RTE {
 		/// Whether this font is rendered from a vector font file instead of a pixel font image.
 		bool IsTTF() const { return m_IsTTF; }
 
+		/// Whether this vector font uses the large TTF color style.
+		bool IsTTFLargeStyle() const { return m_TTFLargeStyle; }
+
+		/// Overrides the TTF large color style derived from the font name.
+		void SetTTFLargeStyle(bool largeStyle) { m_TTFLargeStyle = largeStyle; }
+
 		/// Pre-Calculates the font using a specific color.
 		/// @param Color Color.
 		void CacheColor(unsigned long Color);

@@ -17,6 +17,7 @@
 #include "Scene.h"
 #include "FrameMan.h"
 #include "SceneMan.h"
+#include "CameraMan.h"
 #include "SettingsMan.h"
 #include "LuaMan.h"
 #include "ThreadMan.h"
@@ -26,6 +27,8 @@
 
 #include "tracy/Tracy.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <execution>
 
 using namespace RTE;
@@ -2012,13 +2015,90 @@ void MovableMan::CompleteQueuedMOIDDrawings() {
 void MovableMan::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
 	ZoneScoped;
 
+	// While drawing the scene-wide MO color layer for the camera view, skip MOs whose bounding circle cannot touch any visible screen.
+	// This is purely visual: the MO color layer is not part of simulation or determinism hashing. Wrapped scenes and WorldDump keep the full draw.
+	bool cullToVisibleView = false;
+	float visibleLeft = 0.0F;
+	float visibleTop = 0.0F;
+	float visibleRight = 0.0F;
+	float visibleBottom = 0.0F;
+	if (pTargetBitmap && g_SceneMan.GetScene() && pTargetBitmap == g_SceneMan.GetMOColorBitmap() && targetPos.IsZero() && !g_SceneMan.SceneWrapsX() && !g_SceneMan.SceneWrapsY() &&
+	    !g_FrameMan.IsDrawingFullMOLayerForWorldDump()) {
+		const float screenShakeBound = g_CameraMan.GetScreenShakeDecay() * g_CameraMan.GetMaxScreenShakeTime() * g_CameraMan.GetScreenShakeStrength() * 0.3F;
+		bool hasBounds = false;
+		float maxFrameDimension = 0.0F;
+		float maxOcclusion = 0.0F;
+		auto includeBounds = [&](float left, float top, float right, float bottom) {
+			if (!hasBounds) {
+				visibleLeft = left;
+				visibleTop = top;
+				visibleRight = right;
+				visibleBottom = bottom;
+				hasBounds = true;
+				return;
+			}
+			visibleLeft = std::min(visibleLeft, left);
+			visibleTop = std::min(visibleTop, top);
+			visibleRight = std::max(visibleRight, right);
+			visibleBottom = std::max(visibleBottom, bottom);
+		};
+		const int screenCount = g_FrameMan.GetScreenCount();
+		for (int screenId = 0; screenId < screenCount; ++screenId) {
+			const float screenWidth = static_cast<float>(g_FrameMan.GetPlayerFrameBufferWidth(screenId));
+			const float screenHeight = static_cast<float>(g_FrameMan.GetPlayerFrameBufferHeight(screenId));
+			if (screenWidth <= 0.0F || screenHeight <= 0.0F) {
+				continue;
+			}
+			const float currentZoom = g_CameraMan.GetZoom(screenId);
+			const float targetZoom = g_CameraMan.GetTargetZoom(screenId);
+			float minZoom = std::min(currentZoom, targetZoom);
+			if (minZoom <= 0.0F) {
+				minZoom = currentZoom > 0.0F ? currentZoom : 1.0F;
+			}
+			const float maxFrameWidth = screenWidth / minZoom;
+			const float maxFrameHeight = screenHeight / minZoom;
+			maxFrameDimension = std::max(maxFrameDimension, std::max(maxFrameWidth, maxFrameHeight));
+
+			const Vector currentOffset = g_CameraMan.GetOffset(screenId);
+			const Vector currentFrameSize = g_CameraMan.GetFrameSize(screenId);
+			includeBounds(currentOffset.GetX(), currentOffset.GetY(), currentOffset.GetX() + currentFrameSize.GetX(), currentOffset.GetY() + currentFrameSize.GetY());
+
+			// Include the target-centered view at the widest frame so camera glides and zoom smoothing stay inside the cull bounds.
+			const Vector scrollTarget = g_CameraMan.GetScrollTarget(screenId);
+			includeBounds(scrollTarget.GetX() - maxFrameWidth * 0.5F, scrollTarget.GetY() - maxFrameHeight * 0.5F,
+			              scrollTarget.GetX() + maxFrameWidth * 0.5F, scrollTarget.GetY() + maxFrameHeight * 0.5F);
+
+			const Vector& screenOcclusion = g_CameraMan.GetScreenOcclusion(screenId);
+			maxOcclusion = std::max(maxOcclusion, std::max(std::fabs(screenOcclusion.GetX()), std::fabs(screenOcclusion.GetY())) / minZoom);
+		}
+		if (hasBounds) {
+			// Generous margin: a full screen-sized frame plus a fixed cushion and screen shake slack. Camera state here is pre-draw smoothing.
+			const float margin = maxFrameDimension + 256.0F + maxOcclusion + screenShakeBound * 4.0F;
+			visibleLeft -= margin;
+			visibleTop -= margin;
+			visibleRight += margin;
+			visibleBottom += margin;
+			cullToVisibleView = true;
+		}
+	}
+	const auto isWithinVisibleView = [&](const MovableObject* movableObject) {
+		if (!cullToVisibleView) {
+			return true;
+		}
+		const Vector pos = movableObject->GetPos();
+		const float radius = movableObject->GetRadius() * std::max(1.0F, std::fabs(movableObject->GetScale())) + 2.0F;
+		return pos.GetX() + radius >= visibleLeft && pos.GetX() - radius <= visibleRight && pos.GetY() + radius >= visibleTop && pos.GetY() - radius <= visibleBottom;
+	};
+
 	// Draw objects to accumulation bitmap, in reverse order so actors appear on top.
 
 	{
 		ZoneScopedN("Particles Draw");
 
 		for (std::deque<MovableObject*>::iterator parIt = m_Particles.begin(); parIt != m_Particles.end(); ++parIt) {
-			(*parIt)->Draw(pTargetBitmap, targetPos);
+			if (isWithinVisibleView(*parIt)) {
+				(*parIt)->Draw(pTargetBitmap, targetPos);
+			}
 		}
 	}
 
@@ -2026,7 +2106,9 @@ void MovableMan::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
 		ZoneScopedN("Items Draw");
 
 		for (std::deque<MovableObject*>::reverse_iterator itmIt = m_Items.rbegin(); itmIt != m_Items.rend(); ++itmIt) {
-			(*itmIt)->Draw(pTargetBitmap, targetPos);
+			if (isWithinVisibleView(*itmIt)) {
+				(*itmIt)->Draw(pTargetBitmap, targetPos);
+			}
 		}
 	}
 
@@ -2034,7 +2116,9 @@ void MovableMan::Draw(BITMAP* pTargetBitmap, const Vector& targetPos) {
 		ZoneScopedN("Actors Draw");
 
 		for (std::deque<Actor*>::reverse_iterator aIt = m_Actors.rbegin(); aIt != m_Actors.rend(); ++aIt) {
-			(*aIt)->Draw(pTargetBitmap, targetPos);
+			if (isWithinVisibleView(*aIt)) {
+				(*aIt)->Draw(pTargetBitmap, targetPos);
+			}
 		}
 	}
 }

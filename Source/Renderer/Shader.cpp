@@ -12,9 +12,42 @@
 #include "raylib/rlgl.h"
 
 #include <cctype>
+#include <cstddef>
 #include <fstream>
 
 using namespace RTE;
+
+namespace {
+	enum class EngineUniformSlot : std::size_t {
+		Color = 0,
+		BlendInvert,
+		DrawMasked,
+		Count
+	};
+
+	struct CachedProgramUniforms {
+		std::array<GLint, static_cast<std::size_t>(EngineUniformSlot::Count)> m_Locations = {-1, -1, -1};
+		std::array<bool, static_cast<std::size_t>(EngineUniformSlot::Count)> m_Cached = {false, false, false};
+	};
+
+	constexpr const char* c_EngineUniformNames[] = {"rteColor", "rteBlendInvert", "drawMasked"};
+
+	// Keyed by GL program ID; a GL context loss that reuses program IDs must invalidate this cache.
+	std::unordered_map<GLuint, CachedProgramUniforms>& CachedProgramUniformMap() {
+		static auto* cache = new std::unordered_map<GLuint, CachedProgramUniforms>();
+		return *cache;
+	}
+
+	GLint GetOrQueryEngineUniformLocation(GLuint programId, EngineUniformSlot slot) {
+		CachedProgramUniforms& programUniforms = CachedProgramUniformMap()[programId];
+		const std::size_t index = static_cast<std::size_t>(slot);
+		if (!programUniforms.m_Cached[index]) {
+			programUniforms.m_Locations[index] = glGetUniformLocation(programId, c_EngineUniformNames[index]);
+			programUniforms.m_Cached[index] = true;
+		}
+		return programUniforms.m_Locations[index];
+	}
+} // namespace
 
 ConcreteClassInfo(Shader, Entity, 0);
 
@@ -67,6 +100,8 @@ int Shader::Create(const Shader& ref) {
 
 bool Shader::Compile(const std::string& vertexPath, const std::string& fragPath) {
 	assert(m_ProgramID != 0);
+	m_UniformLocationCache.clear();
+	InvalidateCachedUniformLocations(m_ProgramID);
 	GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
 	GLuint fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
 	bool result{false};
@@ -118,6 +153,21 @@ GLint Shader::GetUniformLocation(const std::string& name) const {
 	const GLint location = glGetUniformLocation(m_ProgramID, name.c_str());
 	m_UniformLocationCache.emplace(name, location);
 	return location;
+}
+
+GLint Shader::GetCachedColorUniformLocation(GLuint programId) { return GetOrQueryEngineUniformLocation(programId, EngineUniformSlot::Color); }
+
+GLint Shader::GetCachedBlendInvertUniformLocation(GLuint programId) { return GetOrQueryEngineUniformLocation(programId, EngineUniformSlot::BlendInvert); }
+
+GLint Shader::GetCachedDrawMaskedUniformLocation(GLuint programId) { return GetOrQueryEngineUniformLocation(programId, EngineUniformSlot::DrawMasked); }
+
+void Shader::InvalidateCachedUniformLocations(GLuint programId) {
+	std::unordered_map<GLuint, CachedProgramUniforms>& cache = CachedProgramUniformMap();
+	if (programId == 0) {
+		cache.clear();
+	} else {
+		cache.erase(programId);
+	}
 }
 
 void Shader::SetBool(const std::string& name, bool value) const { GL_CHECK(glUniform1i(GetUniformLocation(name), static_cast<int>(value))); }
@@ -172,7 +222,7 @@ std::string Shader::PreprocessSourceForOpenGLES(const std::string& source, bool 
 			++trimmedStart;
 		}
 		const bool isExtensionDirective = lineContentEnd - trimmedStart >= 10 && body.compare(trimmedStart, 10, "#extension") == 0 &&
-			(trimmedStart + 10 == lineContentEnd || std::isspace(static_cast<unsigned char>(body[trimmedStart + 10])));
+		                                  (trimmedStart + 10 == lineContentEnd || std::isspace(static_cast<unsigned char>(body[trimmedStart + 10])));
 		if (!isExtensionDirective) {
 			filteredBody.append(body, lineStart, nextLine - lineStart);
 		}

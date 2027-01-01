@@ -5,6 +5,7 @@
 #include "SettingsMan.h"
 #include "System.h"
 #include "UIFramework.h"
+#include "GraphicalPrimitive.h"
 
 #include "allegro.h"
 
@@ -236,8 +237,8 @@ namespace {
 
 		// Windows-1252 mapping for bytes 0x80-0x9F. Bytes that are unmapped in that code page are rendered as '?'.
 		static const int cp1252[32] = {
-			0x20AC, 0x003F, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x003F, 0x017D, 0x003F,
-			0x003F, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x003F, 0x017E, 0x0178};
+		    0x20AC, 0x003F, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x003F, 0x017D, 0x003F,
+		    0x003F, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x003F, 0x017E, 0x0178};
 		if (character <= 0x9F) {
 			return cp1252[character - 0x80];
 		}
@@ -498,6 +499,7 @@ void GUIFont::ReloadAllFonts() {
 			font->ReloadFromCurrentSettings();
 		}
 	}
+	TextPrimitive::ClearTextCache();
 }
 
 const std::vector<GUIFont::FontEntry>& GUIFont::GetAvailableFonts() {
@@ -1003,6 +1005,9 @@ void GUIFont::DrawAligned(GUIBitmap* Bitmap, int X, int Y, const std::string& Te
 		if (isScreenTarget && rawBitmap != g_FrameMan.GetHighResHUDBitmap()) {
 			GUIFont* highResFont = g_FrameMan.GetHighResHudFont(this);
 			if (highResFont && highResFont != this && g_FrameMan.GetHighResHUDScreen()) {
+				if (!highResFont->IsTTF()) {
+					highResFont->CacheColor(GetColor());
+				}
 				highResFont->SetColor(GetColor());
 				highResFont->DrawAligned(g_FrameMan.GetHighResHUDScreen()->GetBitmap(), X + g_FrameMan.GetHudMirrorOffsetX(), Y + g_FrameMan.GetHudMirrorOffsetY(), Text, HAlign, VAlign, MaxWidth, Shadow);
 				// The text has been drawn at the render resolution, skip the low resolution copy so it doesn't show through as a blurry duplicate.
@@ -1239,11 +1244,15 @@ void GUIFont::CacheColor(unsigned long Color) {
 	unsigned long BackG = FC.m_Bitmap->GetPixel(FC.m_Bitmap->GetWidth() - 1, 0);
 	FC.m_Bitmap->SetColorKey(BackG);
 
+	// Palette-index colors need converting when cached on a true-color bitmap (e.g., a high resolution HUD font).
+	const int bitmapColorDepth = FC.m_Bitmap->GetColorDepth();
+	const unsigned long pixelColor = (bitmapColorDepth > 8 && Color <= 255 && m_Screen) ? m_Screen->ConvertColor(Color, bitmapColorDepth) : Color;
+
 	// Go through the bitmap and change the pixels
 	for (int y = 0; y < FC.m_Bitmap->GetHeight(); y++) {
 		for (int x = 0; x < FC.m_Bitmap->GetWidth(); x++) {
 			if (FC.m_Bitmap->GetPixel(x, y) == m_MainColor) {
-				FC.m_Bitmap->SetPixel(x, y, Color);
+				FC.m_Bitmap->SetPixel(x, y, pixelColor);
 			}
 		}
 	}

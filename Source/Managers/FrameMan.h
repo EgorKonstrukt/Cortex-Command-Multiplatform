@@ -352,6 +352,10 @@ namespace RTE {
 		/// @param nameBase The filename of the file to save to, WITHOUT EXTENSION.
 		/// @return 0 for success, anything below 0 is a sign of failure.
 		int SaveWorldPreviewToPNG(const char* nameBase) { return SaveBitmap(ScenePreviewDump, nameBase); }
+
+		/// Whether the MO color layer is currently being redrawn unculled for a WorldDump.
+		/// @return True while FrameMan requests a full-scene MO color layer draw.
+		bool IsDrawingFullMOLayerForWorldDump() const { return m_FullMOLayerDrawForWorldDump; }
 #pragma endregion
 
 	private:
@@ -423,6 +427,7 @@ namespace RTE {
 		std::unique_ptr<BITMAP, BitmapDeleter> m_OverlayBitmap32; //!< 32bpp bitmap used for overlaying (fading in/out or darkening) the screen.
 		std::unique_ptr<SDL_Surface, SurfaceDeleter> m_ScreenDumpBuffer; //!< Temporary buffer for making quick screencaps. This is used for color conversion between 32bpp and 24bpp so we can save the file.
 		std::unique_ptr<BITMAP, BitmapDeleter> m_WorldDumpBuffer; //!< Temporary buffer for making whole scene screencaps.
+		bool m_FullMOLayerDrawForWorldDump = false; //!< Whether the MO color layer is being redrawn unculled so a WorldDump contains off-screen MOs.
 		std::unique_ptr<BITMAP, BitmapDeleter> m_ScenePreviewDumpGradient; //!< BITMAP for the scene preview sky gradient (easier to load from a pre-made file because it's dithered).
 		std::unique_ptr<Shader> m_BackgroundShader; //!< Cached background shader, cloned from its preset on first use instead of every frame.
 		const void* m_BackgroundShaderSource = nullptr; //!< Preset the cached background shader was cloned from, used to detect hot reloads.

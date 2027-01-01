@@ -1391,7 +1391,7 @@ void MOSRotating::Update() {
 
 	m_EntryWoundBurstSoundPlayedThisFrame = false;
 	m_ExitWoundBurstSoundPlayedThisFrame = false;
-	
+
 	for (auto woundItr = m_Wounds.begin(); woundItr != m_Wounds.end();) {
 		AEmitter* wound = *woundItr;
 		RTEAssert(wound && wound->IsAttachedTo(this), "Broken wound AEmitter in Update");
@@ -1640,6 +1640,19 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 	BITMAP* pFlipBitmap = m_pFlipBitmap;
 	int keyColor = g_MaskColor;
 
+	// Identity transforms can skip the temporary/flip bitmaps and the software pivot blit: at angle 0 and scale 1,
+	// pivot_scaled_sprite maps the sprite axis-aligned to integer destination coordinates, which is a direct draw_sprite.
+	const auto allegroAngleFix = ftofix(m_Rotation.GetAllegroAngle());
+	const auto scaleFix = ftofix(m_Scale);
+	const bool identitySpriteTransform = (allegroAngleFix & 0xffffff) == 0 && scaleFix == 0x10000;
+	BITMAP* colorSprite = m_aSprite[m_Frame];
+	const bool colorFastPath = mode == g_DrawColor && identitySpriteTransform && pTargetBitmap && colorSprite &&
+	                           bitmap_color_depth(pTargetBitmap) == 8 && bitmap_color_depth(colorSprite) == 8 &&
+	                           is_memory_bitmap(pTargetBitmap) && is_linear_bitmap(pTargetBitmap) &&
+	                           is_memory_bitmap(colorSprite) && is_linear_bitmap(colorSprite) &&
+	                           pTargetBitmap->clip && pTargetBitmap->x_ofs == 0 && pTargetBitmap->y_ofs == 0 &&
+	                           colorSprite->x_ofs == 0 && colorSprite->y_ofs == 0;
+
 	Vector spritePos(m_Pos.GetRounded() - targetPos);
 
 	if (m_Recoiled) {
@@ -1700,7 +1713,8 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 
 	if (m_HFlipped && pFlipBitmap) {
 		bool drawIntermediate = mode != g_DrawMOID;
-		if (drawIntermediate) {
+		const bool fastColorFlip = colorFastPath && drawIntermediate && pFlipBitmap->w == colorSprite->w && pFlipBitmap->h == colorSprite->h;
+		if (drawIntermediate && !fastColorFlip) {
 			// Don't size the intermediate bitmaps to the m_Scale, because the scaling happens after they are done
 			clear_to_color(pFlipBitmap, keyColor);
 
@@ -1720,9 +1734,9 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 				int spriteX = aDrawPos[i].GetFloorIntX() - (pTempBitmap->w / 2);
 				int spriteY = aDrawPos[i].GetFloorIntY() - (pTempBitmap->h / 2);
 				DrawTexturePro(m_aSprite[m_Frame],
-					{0.0f, 0.0f, -1.0f * m_aSprite[m_Frame]->w, static_cast<float>(m_aSprite[m_Frame]->h)},
-					{aDrawPos[i].m_X, aDrawPos[i].m_Y, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
-					{m_aSprite[m_Frame]->w + m_SpriteOffset.m_X , -m_SpriteOffset.m_Y}, m_Rotation.GetRadAngle(), {255, 255, 255, g_FrameMan.GetCurrentAlpha()});
+				               {0.0f, 0.0f, -1.0f * m_aSprite[m_Frame]->w, static_cast<float>(m_aSprite[m_Frame]->h)},
+				               {aDrawPos[i].m_X, aDrawPos[i].m_Y, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
+				               {m_aSprite[m_Frame]->w + m_SpriteOffset.m_X, -m_SpriteOffset.m_Y}, m_Rotation.GetRadAngle(), {255, 255, 255, g_FrameMan.GetCurrentAlpha()});
 				g_SceneMan.RegisterDrawing(pTargetBitmap, g_NoMOID, spriteX, spriteY, spriteX + pTempBitmap->w, spriteY + pTempBitmap->h);
 			}
 		} else {
@@ -1735,8 +1749,12 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 					continue;
 				}
 
-				// Take into account the h-flipped pivot point
-				pivot_scaled_sprite(pTargetBitmap, pFlipBitmap, spriteX, spriteY, pFlipBitmap->w + m_SpriteOffset.GetFloorIntX(), -(m_SpriteOffset.GetFloorIntY()), ftofix(m_Rotation.GetAllegroAngle()), ftofix(m_Scale));
+				if (fastColorFlip) {
+					draw_sprite_h_flip(pTargetBitmap, m_aSprite[m_Frame], spriteX - pFlipBitmap->w - m_SpriteOffset.GetFloorIntX(), spriteY + m_SpriteOffset.GetFloorIntY());
+				} else {
+					// Take into account the h-flipped pivot point
+					pivot_scaled_sprite(pTargetBitmap, pFlipBitmap, spriteX, spriteY, pFlipBitmap->w + m_SpriteOffset.GetFloorIntX(), -(m_SpriteOffset.GetFloorIntY()), ftofix(m_Rotation.GetAllegroAngle()), ftofix(m_Scale));
+				}
 			}
 		}
 	} else {
@@ -1745,9 +1763,9 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 			// Do the passes loop in here so the intermediate drawing doesn't get done multiple times
 			for (int i = 0; i < passes; ++i) {
 				DrawTexturePro(m_aSprite[m_Frame],
-					{0.0f, 0.0f, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
-					{aDrawPos[i].m_X, aDrawPos[i].m_Y, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
-					-m_SpriteOffset, m_Rotation.GetRadAngle(), {255, 255, 255, g_FrameMan.GetCurrentAlpha()});
+				               {0.0f, 0.0f, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
+				               {aDrawPos[i].m_X, aDrawPos[i].m_Y, static_cast<float>(m_aSprite[m_Frame]->w), static_cast<float>(m_aSprite[m_Frame]->h)},
+				               -m_SpriteOffset, m_Rotation.GetRadAngle(), {255, 255, 255, g_FrameMan.GetCurrentAlpha()});
 				int spriteX = aDrawPos[i].GetFloorIntX() - (pTempBitmap->w / 2);
 				int spriteY = aDrawPos[i].GetFloorIntY() - (pTempBitmap->h / 2);
 				g_SceneMan.RegisterDrawing(pTargetBitmap, g_NoMOID, spriteX, spriteY, spriteX + pTempBitmap->w, spriteY + pTempBitmap->h);
@@ -1761,7 +1779,11 @@ void MOSRotating::Draw(BITMAP* pTargetBitmap, const Vector& targetPos, DrawMode 
 					continue;
 				}
 
-				pivot_scaled_sprite(pTargetBitmap, mode == g_DrawColor ? m_aSprite[m_Frame] : pTempBitmap, spriteX, spriteY, -m_SpriteOffset.GetFloorIntX(), -m_SpriteOffset.GetFloorIntY(), ftofix(m_Rotation.GetAllegroAngle()), ftofix(m_Scale));
+				if (colorFastPath) {
+					draw_sprite(pTargetBitmap, m_aSprite[m_Frame], spriteX + m_SpriteOffset.GetFloorIntX(), spriteY + m_SpriteOffset.GetFloorIntY());
+				} else {
+					pivot_scaled_sprite(pTargetBitmap, mode == g_DrawColor ? m_aSprite[m_Frame] : pTempBitmap, spriteX, spriteY, -m_SpriteOffset.GetFloorIntX(), -m_SpriteOffset.GetFloorIntY(), ftofix(m_Rotation.GetAllegroAngle()), ftofix(m_Scale));
+				}
 			}
 		}
 	}

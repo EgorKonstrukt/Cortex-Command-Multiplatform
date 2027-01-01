@@ -880,7 +880,7 @@ void SceneLayerImpl<TRACK_DRAWINGS, STATIC_TEXTURE>::DrawTiled(const Box& target
 
 	if (!m_DrawMasked) {
 		rlDrawRenderBatchActive();
-		int maskedUniformLocation = rlGetLocationUniform(rlGetShaderCurrent(), "drawMasked");
+		const GLint maskedUniformLocation = Shader::GetCachedDrawMaskedUniformLocation(rlGetShaderCurrent());
 		rlEnableShader(rlGetShaderCurrent());
 		glUniform1i(maskedUniformLocation, 0);
 	}
@@ -918,7 +918,7 @@ void SceneLayerImpl<TRACK_DRAWINGS, STATIC_TEXTURE>::DrawTiled(const Box& target
 
 	if (!m_DrawMasked) {
 		rlDrawRenderBatchActive();
-		int drawMaskedUniform = rlGetLocationUniform(rlGetShaderCurrent(), "drawMasked");
+		const GLint drawMaskedUniform = Shader::GetCachedDrawMaskedUniformLocation(rlGetShaderCurrent());
 		rlEnableShader(rlGetShaderCurrent());
 		glUniform1i(drawMaskedUniform, 1);
 	}

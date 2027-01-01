@@ -387,24 +387,23 @@ void PostProcessMan::PostProcess() {
 }
 
 void PostProcessMan::DrawDotGlowEffects() {
-	int startX = 0;
-	int startY = 0;
-	int endX = 0;
-	int endY = 0;
-	int testpixel = 0;
-
+	BITMAP* backBuffer = g_FrameMan.GetBackBuffer8();
+	const int backBufferWidth = backBuffer->w;
+	const int backBufferHeight = backBuffer->h;
 	Texture2D yellowGlow = g_GLResourceMan.GetStaticTextureFromBitmap(m_YellowGlow);
+	const int glowWidth = yellowGlow.width;
+	const int glowHeight = yellowGlow.height;
 
 	// Randomly sample the entire backbuffer, looking for pixels to put a glow on.
 	for (const Box& glowBox: m_PostScreenGlowBoxes) {
-		startX = glowBox.m_Corner.GetFloorIntX();
-		startY = glowBox.m_Corner.GetFloorIntY();
-		endX = startX + static_cast<int>(glowBox.m_Width);
-		endY = startY + static_cast<int>(glowBox.m_Height);
+		const int startX = glowBox.m_Corner.GetFloorIntX();
+		const int startY = glowBox.m_Corner.GetFloorIntY();
+		const int endX = startX + static_cast<int>(glowBox.m_Width);
+		const int endY = startY + static_cast<int>(glowBox.m_Height);
 
 		// Sanity check a little at least
-		if (startX < 0 || startX >= g_FrameMan.GetBackBuffer8()->w || startY < 0 || startY >= g_FrameMan.GetBackBuffer8()->h ||
-		    endX < 0 || endX >= g_FrameMan.GetBackBuffer8()->w || endY < 0 || endY >= g_FrameMan.GetBackBuffer8()->h) {
+		if (startX < 0 || startX >= backBufferWidth || startY < 0 || startY >= backBufferHeight ||
+		    endX < 0 || endX >= backBufferWidth || endY < 0 || endY >= backBufferHeight) {
 			continue;
 		}
 
@@ -414,12 +413,13 @@ void PostProcessMan::DrawDotGlowEffects() {
 #endif
 
 		for (int y = startY; y < endY; ++y) {
+			const unsigned char* scanline = backBuffer->line[y];
 			for (int x = startX; x < endX; ++x) {
-				testpixel = _getpixel(g_FrameMan.GetBackBuffer8(), x, y);
+				const int testpixel = scanline[x];
 
 				// YELLOW
 				if ((testpixel == g_YellowGlowColor && g_DrawRandomGenerator.RandomNum() < 0.9F) || testpixel == 98 || (testpixel == 120 && g_DrawRandomGenerator.RandomNum() < 0.7F)) {
-					DrawTexture(yellowGlow, x - yellowGlow.width / 2, y - yellowGlow.height / 2, {255, 255, 255, 255});
+					DrawTexture(yellowGlow, x - glowWidth / 2, y - glowHeight / 2, {255, 255, 255, 255});
 				}
 				// TODO: Enable and add more colors once we actually have something that needs these.
 				// RED

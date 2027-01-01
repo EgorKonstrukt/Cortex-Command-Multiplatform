@@ -59,6 +59,34 @@ namespace {
 		const int intensity = 255 - static_cast<int>(distance) / 2;
 		return static_cast<std::uint8_t>(std::clamp(intensity, 0, 255));
 	}
+
+	/// Conservative grid cell range that can write pixels to the target bitmap at the current view zoom.
+	struct VisibleGridRange {
+		int m_MinX;
+		int m_MinY;
+		int m_MaxX;
+		int m_MaxY;
+	};
+
+	VisibleGridRange ComputeVisibleGridRange(const BITMAP* targetBitmap, float viewZoom, int offsetX, int offsetY) {
+		const float width = static_cast<float>(targetBitmap->w);
+		const float height = static_cast<float>(targetBitmap->h);
+		const float zoom = viewZoom > 0.0F ? viewZoom : 1.0F;
+		// DrawCellPixel expands each cell into a block of ceil(zoom) pixels around the screen center; pad covers that block and rounding.
+		const float pad = static_cast<float>(std::max(1, static_cast<int>(std::ceil(zoom)))) + 2.0F;
+		const float inverseZoom = 1.0F / zoom;
+		const float centerX = width * 0.5F;
+		const float centerY = height * 0.5F;
+		const float minLogicalX = centerX + (0.0F - pad - centerX) * inverseZoom;
+		const float maxLogicalX = centerX + (width + pad - centerX) * inverseZoom;
+		const float minLogicalY = centerY + (0.0F - pad - centerY) * inverseZoom;
+		const float maxLogicalY = centerY + (height + pad - centerY) * inverseZoom;
+		return {
+		    static_cast<int>(std::floor(minLogicalX)) - offsetX - 1,
+		    static_cast<int>(std::floor(minLogicalY)) - offsetY - 1,
+		    static_cast<int>(std::ceil(maxLogicalX)) - offsetX + 1,
+		    static_cast<int>(std::ceil(maxLogicalY)) - offsetY + 1};
+	}
 } // namespace
 
 PyroMan& PyroMan::Instance() {
@@ -220,7 +248,7 @@ void PyroMan::ShiftGrid(int shiftX, int shiftY) {
 	ShiftBuffer(m_Shockwave, m_Width, m_Height, shiftX, shiftY, static_cast<std::uint16_t>(0));
 	std::vector<std::uint32_t> remappedFront;
 	remappedFront.reserve(m_ShockwaveFront.size());
-	for (const std::uint32_t index : m_ShockwaveFront) {
+	for (const std::uint32_t index: m_ShockwaveFront) {
 		const int x = static_cast<int>(index % static_cast<std::uint32_t>(m_Width)) - shiftX;
 		const int y = static_cast<int>(index / static_cast<std::uint32_t>(m_Width)) - shiftY;
 		if (x < 0 || y < 0 || x >= m_Width || y >= m_Height) {
@@ -237,7 +265,7 @@ void PyroMan::ShiftGrid(int shiftX, int shiftY) {
 	++m_ActiveGeneration;
 	std::vector<std::uint32_t> remappedActiveCells;
 	remappedActiveCells.reserve(m_ActiveCells.size());
-	for (const std::uint32_t index : m_ActiveCells) {
+	for (const std::uint32_t index: m_ActiveCells) {
 		const int x = static_cast<int>(index % static_cast<std::uint32_t>(m_Width)) - shiftX;
 		const int y = static_cast<int>(index / static_cast<std::uint32_t>(m_Width)) - shiftY;
 		if (x < 0 || y < 0 || x >= m_Width || y >= m_Height) {
@@ -426,7 +454,7 @@ void PyroMan::UpdateShockwave() {
 
 	for (int step = 0; step < expansionSteps; ++step) {
 		nextFront.clear();
-		for (const std::uint32_t index : m_ShockwaveFront) {
+		for (const std::uint32_t index: m_ShockwaveFront) {
 			const std::uint16_t distance = m_Shockwave[index];
 			if (distance >= maxDistance) {
 				continue;
@@ -494,8 +522,18 @@ void PyroMan::UpdateShockwave() {
 }
 
 void PyroMan::DrawShockwave(BITMAP* targetBitmap, int offsetX, int offsetY) const {
+	const int gridWidth = m_Width;
+	if (gridWidth <= 0) {
+		return;
+	}
+	const VisibleGridRange visibleRange = ComputeVisibleGridRange(targetBitmap, m_ViewZoom, offsetX, offsetY);
 	const auto drawLayer = [&](const std::vector<std::uint32_t>& cells, int fixedColorIndex) {
-		for (const std::uint32_t index : cells) {
+		for (const std::uint32_t index: cells) {
+			const int gridX = static_cast<int>(index % static_cast<std::uint32_t>(gridWidth));
+			const int gridY = static_cast<int>(index / static_cast<std::uint32_t>(gridWidth));
+			if (gridX < visibleRange.m_MinX || gridX > visibleRange.m_MaxX || gridY < visibleRange.m_MinY || gridY > visibleRange.m_MaxY) {
+				continue;
+			}
 			const std::uint8_t intensity = GetShockwaveIntensity(m_Shockwave[index]);
 			if (intensity < 12) {
 				continue;
@@ -504,8 +542,8 @@ void PyroMan::DrawShockwave(BITMAP* targetBitmap, int offsetX, int offsetY) cons
 			if ((index * 2654435761U + intensity) % 100U < 18U) {
 				continue;
 			}
-			const int x = offsetX + static_cast<int>(index % static_cast<std::uint32_t>(m_Width));
-			const int y = offsetY + static_cast<int>(index / static_cast<std::uint32_t>(m_Width));
+			const int x = offsetX + gridX;
+			const int y = offsetY + gridY;
 			int colorIndex = fixedColorIndex;
 			if (colorIndex < 0) {
 				colorIndex = intensity > 180 ? 0 : (intensity > 110 ? 1 : (intensity > 50 ? 2 : 3));
@@ -645,7 +683,7 @@ void PyroMan::Update() {
 	// Bucket the cells by row with a counting sort, then process from the bottom of the grid upwards,
 	// so rising gases move into cells that have not been simulated yet this frame and cannot move twice.
 	m_RowCounts.assign(m_Height + 1, 0);
-	for (const std::uint32_t index : m_ProcessingCells) {
+	for (const std::uint32_t index: m_ProcessingCells) {
 		++m_RowCounts[(index / static_cast<std::uint32_t>(m_Width)) + 1];
 	}
 	for (int row = 0; row < m_Height; ++row) {
@@ -653,7 +691,7 @@ void PyroMan::Update() {
 	}
 	m_RowCursors = m_RowCounts;
 	m_SortedCells.resize(m_ProcessingCells.size());
-	for (const std::uint32_t index : m_ProcessingCells) {
+	for (const std::uint32_t index: m_ProcessingCells) {
 		const int row = static_cast<int>(index / static_cast<std::uint32_t>(m_Width));
 		m_SortedCells[m_RowCursors[row]++] = index;
 	}
@@ -673,7 +711,7 @@ void PyroMan::Update() {
 	int minY = m_Height;
 	int maxX = -1;
 	int maxY = -1;
-	for (const std::uint32_t index : m_ProcessingCells) {
+	for (const std::uint32_t index: m_ProcessingCells) {
 		const Element element = m_Cells[index].m_Element;
 		if (element != Element::Fire && element != Element::Ember) {
 			continue;
@@ -941,16 +979,26 @@ void PyroMan::Draw(BITMAP* targetBitmap, const Vector& targetPos) const {
 
 	const int offsetX = static_cast<int>(std::floor(m_Origin.m_X - targetPos.m_X));
 	const int offsetY = static_cast<int>(std::floor(m_Origin.m_Y - targetPos.m_Y));
+	const int gridWidth = m_Width;
+	if (gridWidth <= 0) {
+		return;
+	}
+	const VisibleGridRange visibleRange = ComputeVisibleGridRange(targetBitmap, m_ViewZoom, offsetX, offsetY);
 
 	DrawShockwave(targetBitmap, offsetX, offsetY);
 
-	for (const std::uint32_t index : m_ProcessingCells) {
+	for (const std::uint32_t index: m_ProcessingCells) {
+		const int gridX = static_cast<int>(index % static_cast<std::uint32_t>(gridWidth));
+		const int gridY = static_cast<int>(index / static_cast<std::uint32_t>(gridWidth));
+		if (gridX < visibleRange.m_MinX || gridX > visibleRange.m_MaxX || gridY < visibleRange.m_MinY || gridY > visibleRange.m_MaxY) {
+			continue;
+		}
 		const Cell& cell = m_Cells[index];
 		if (cell.m_Element == Element::Empty) {
 			continue;
 		}
-		const int x = offsetX + static_cast<int>(index % static_cast<std::uint32_t>(m_Width));
-		const int y = offsetY + static_cast<int>(index / static_cast<std::uint32_t>(m_Width));
+		const int x = offsetX + gridX;
+		const int y = offsetY + gridY;
 		DrawCellPixel(targetBitmap, x, y, GetElementColor(cell));
 	}
 }

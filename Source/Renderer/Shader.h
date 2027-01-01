@@ -10,7 +10,7 @@
 #include <unordered_map>
 
 namespace RTE {
-	class Shader: public Entity {
+	class Shader : public Entity {
 	public:
 		EntityAllocation(Shader);
 		SerializableOverrideMethods;
@@ -64,6 +64,25 @@ namespace RTE {
 		/// @return
 		/// A GLint containing the location of the requested uniform.
 		int32_t GetUniformLocation(const std::string& name) const;
+
+		/// Gets the cached location of the rteColor uniform for a shader program, querying it on first use.
+		/// @param programId OpenGL program ID to look the uniform up in.
+		/// @return The uniform location, or -1 if the program does not use it.
+		static GLint GetCachedColorUniformLocation(GLuint programId);
+
+		/// Gets the cached location of the rteBlendInvert uniform for a shader program, querying it on first use.
+		/// @param programId OpenGL program ID to look the uniform up in.
+		/// @return The uniform location, or -1 if the program does not use it.
+		static GLint GetCachedBlendInvertUniformLocation(GLuint programId);
+
+		/// Gets the cached location of the drawMasked uniform for a shader program, querying it on first use.
+		/// @param programId OpenGL program ID to look the uniform up in.
+		/// @return The uniform location, or -1 if the program does not use it.
+		static GLint GetCachedDrawMaskedUniformLocation(GLuint programId);
+
+		/// Drops cached engine uniform locations for a shader program, or all programs when passed 0.
+		/// @param programId OpenGL program ID to invalidate, or 0 to invalidate every cached program.
+		static void InvalidateCachedUniformLocations(GLuint programId = 0);
 
 		/// Set a boolean uniform value in the active program by name.
 		/// @param name

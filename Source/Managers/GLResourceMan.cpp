@@ -24,11 +24,25 @@ void GLResourceMan::Clear() {
 		GL_CHECK(glDeleteProgram(prog));
 	}
 	for (auto& texture: m_StaticTextures) {
-		glDeleteTextures(1, &texture->m_Texture);
+		if (!texture) {
+			continue;
+		}
+		if (texture->m_Texture != 0) {
+			glDeleteTextures(1, &texture->m_Texture);
+			texture->m_Texture = 0;
+		}
+		if (texture->m_UpdateBuffer != 0) {
+			glDeleteBuffers(1, &texture->m_UpdateBuffer);
+			texture->m_UpdateBuffer = 0;
+		}
 	}
 	for (auto& shaderData: m_ShaderCache) {
 		glDeleteShader(shaderData.second.second);
 	}
+	m_Shaders.clear();
+	m_StaticTextures.clear();
+	m_ShaderCache.clear();
+	m_DynamicBitmapUploadBuffers.clear();
 }
 
 void GLResourceMan::Destroy() { Clear(); }
@@ -92,7 +106,6 @@ Texture2D GLResourceMan::GetStaticTextureFromBitmap(BITMAP* bitmap) {
 	return {0, 0, 0, 0, -1};
 }
 
-
 GLuint GLResourceMan::GetDynamicUploadBuffer(BITMAP* bitmap) {
 	if (!bitmap->extra) {
 		GetStaticTextureFromBitmap(bitmap);
@@ -126,25 +139,24 @@ GLuint GLResourceMan::UpdateDynamicBitmap(BITMAP* bitmap, bool updated, const st
 				std::vector<unsigned char> pixels(updateRegions[i].m_Width * updateRegions[i].m_Height * bytesPerPixel);
 				for (size_t y = 0; y < updateRegions[i].m_Height; y++) {
 					memcpy(
-						pixels.data() + y * static_cast<int>(updateRegions[i].m_Width) * bytesPerPixel,
-						bitmap->line[y + updateRegions[i].m_Corner.GetFloorIntY()] + updateRegions[i].m_Corner.GetFloorIntX(),
-						updateRegions[i].m_Width * bytesPerPixel);
+					    pixels.data() + y * static_cast<int>(updateRegions[i].m_Width) * bytesPerPixel,
+					    bitmap->line[y + updateRegions[i].m_Corner.GetFloorIntY()] + updateRegions[i].m_Corner.GetFloorIntX(),
+					    updateRegions[i].m_Width * bytesPerPixel);
 				}
 				glBufferSubData(GL_PIXEL_UNPACK_BUFFER, offsets[i], updateRegions[i].m_Width * updateRegions[i].m_Height * bytesPerPixel, pixels.data());
 				offsets.emplace_back(updateRegions[i].m_Width * updateRegions[i].m_Height * bytesPerPixel);
 			}
 			for (size_t i = 0; i < updateRegions.size(); ++i) {
 				GL_CHECK(glTexSubImage2D(
-					GL_TEXTURE_2D,
-					0,
-					updateRegions[i].m_Corner.GetFloorIntX(),
-					updateRegions[i].m_Corner.GetFloorIntY(),
-					updateRegions[i].m_Width,
-					updateRegions[i].m_Height,
-					bytesPerPixel == 1 ? GL_RED : GL_RGBA,
-					GL_UNSIGNED_BYTE,
-					(void*)offsets[i]
-				));
+				    GL_TEXTURE_2D,
+				    0,
+				    updateRegions[i].m_Corner.GetFloorIntX(),
+				    updateRegions[i].m_Corner.GetFloorIntY(),
+				    updateRegions[i].m_Width,
+				    updateRegions[i].m_Height,
+				    bytesPerPixel == 1 ? GL_RED : GL_RGBA,
+				    GL_UNSIGNED_BYTE,
+				    (void*)offsets[i]));
 			}
 			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 		}
@@ -153,8 +165,29 @@ GLuint GLResourceMan::UpdateDynamicBitmap(BITMAP* bitmap, bool updated, const st
 }
 
 void GLResourceMan::DestroyBitmapInfo(BITMAP* bitmap) {
+	if (!bitmap) {
+		return;
+	}
 	GLBitmapInfo* info = GetBitmapInfo(bitmap);
-	if (info) {
+	if (!info) {
+		return;
+	}
+	if (info->m_Texture != 0) {
 		rlUnloadTexture(info->m_Texture);
+		info->m_Texture = 0;
+	}
+	if (info->m_UpdateBuffer != 0) {
+		glDeleteBuffers(1, &info->m_UpdateBuffer);
+		info->m_UpdateBuffer = 0;
+	}
+	if (bitmap->extra == reinterpret_cast<void*>(info)) {
+		bitmap->extra = nullptr;
+	}
+	const auto infoEntry = std::find_if(m_StaticTextures.begin(), m_StaticTextures.end(), [info](const std::unique_ptr<GLBitmapInfo>& entry) { return entry.get() == info; });
+	if (infoEntry != m_StaticTextures.end()) {
+		if (infoEntry + 1 != m_StaticTextures.end()) {
+			std::iter_swap(infoEntry, m_StaticTextures.end() - 1);
+		}
+		m_StaticTextures.pop_back();
 	}
 }

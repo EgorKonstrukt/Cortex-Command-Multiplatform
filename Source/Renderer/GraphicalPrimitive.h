@@ -542,11 +542,15 @@ namespace RTE {
 		bool m_IsSmall = false; //!< Use small or large font. True for small font.
 		int m_Alignment = 0; //!< Alignment of text.
 		float m_RotAngle = 0; //!< Angle to rotate text in radians.
-		BITMAP* m_TextBitmap = nullptr;
+		BITMAP* m_TextBitmap = nullptr; //!< Non-owning pointer to the cached rendered text bitmap. Owned by the text cache.
 		Vector m_TargetPosAlignment{};
 		float m_TextBitmapScale = 1.0F; //!< How many bitmap pixels per logical pixel, so high resolution text can be drawn back at logical size.
 
+		/// Creates or updates the cached text bitmap for this primitive's current state.
 		void CreateTextBitmap();
+
+		/// Destroys and clears every cached rendered text bitmap and its GL texture. Must be called before GL teardown.
+		static void ClearTextCache();
 
 		/// Constructor method for TextPrimitive object.
 		/// @param player Player screen to draw this primitive on.
@@ -561,7 +565,6 @@ namespace RTE {
 			m_StartPos = pos;
 			m_Player = player;
 			m_Depth = depth;
-			CreateTextBitmap();
 		}
 
 		~TextPrimitive();
