@@ -163,7 +163,7 @@ void GlobalScript::Update() {
 		Start();
 	}
 
-	int error = g_LuaMan.GetMasterScriptState().RunScriptString("if " + m_LuaClassName + ".UpdateScript then " + m_LuaClassName + ":UpdateScript(); end");
+	int error = g_LuaMan.GetMasterScriptState().RunScriptStringCached("if " + m_LuaClassName + ".UpdateScript then " + m_LuaClassName + ":UpdateScript(); end");
 	if (error) {
 		m_IsActive = false;
 	}

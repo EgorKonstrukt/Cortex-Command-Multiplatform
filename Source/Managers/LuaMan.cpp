@@ -39,6 +39,7 @@ void LuaStateWrapper::Clear() {
 	m_CurrentlyRunningScriptPath = "";
 	m_RunningAI = false;
 	m_HeapSizeAfterGarbageCollectionStep = 0;
+	m_CachedScriptStringRefs.clear();
 }
 
 void LuaStateWrapper::Initialize() {
@@ -292,6 +293,7 @@ void LuaStateWrapper::Initialize() {
 }
 
 void LuaStateWrapper::Destroy() {
+	m_CachedScriptStringRefs.clear();
 	lua_close(m_State);
 	m_BindingStorage.reset();
 }
@@ -496,6 +498,12 @@ void LuaStateWrapper::ClearUserModuleCache() {
 
 void LuaStateWrapper::ClearLuaScriptCache() {
 	m_ScriptCache.clear();
+	if (m_State) {
+		for (const auto& cachedScriptRef: m_CachedScriptStringRefs) {
+			luaL_unref(m_State, LUA_REGISTRYINDEX, cachedScriptRef.second);
+		}
+	}
+	m_CachedScriptStringRefs.clear();
 }
 
 Entity* LuaStateWrapper::GetTempEntity() const {
@@ -608,6 +616,59 @@ int LuaStateWrapper::RunScriptString(const std::string& scriptString, bool conso
 	lua_pushcfunction(m_State, &AddFileAndLineToError);
 	// Load the script string onto the stack and then execute it with pcall. Pcall will call the file and line error handler if there's an error by pointing 2 up the stack to it.
 	if (luaL_loadstring(m_State, scriptString.c_str()) || lua_pcall(m_State, 0, LUA_MULTRET, -2)) {
+		// Retrieve the error message then pop it off the stack to clean it up
+		m_LastError = lua_tostring(m_State, -1);
+		lua_pop(m_State, 1);
+		if (consoleErrors) {
+			g_ConsoleMan.PrintString("ERROR: " + m_LastError);
+			ClearErrors();
+		}
+		error = -1;
+	}
+	// Pop the file and line error handler off the stack to clean it up
+	lua_pop(m_State, 1);
+
+	return error;
+}
+
+int LuaStateWrapper::RunScriptStringCached(const std::string& scriptString, bool consoleErrors) {
+	if (scriptString.empty()) {
+		return -1;
+	}
+	int error = 0;
+
+	std::lock_guard<std::recursive_mutex> lock(m_Mutex);
+	s_currentLuaState = this;
+
+	int functionRef = LUA_NOREF;
+	auto cachedScriptRef = m_CachedScriptStringRefs.find(scriptString);
+	if (cachedScriptRef != m_CachedScriptStringRefs.end()) {
+		functionRef = cachedScriptRef->second;
+	} else {
+		lua_pushcfunction(m_State, &AddFileAndLineToError);
+		// Load the script string onto the stack and cache the compiled chunk in the registry so it isn't recompiled on every call.
+		if (luaL_loadstring(m_State, scriptString.c_str())) {
+			// Retrieve the error message then pop it off the stack to clean it up
+			m_LastError = lua_tostring(m_State, -1);
+			lua_pop(m_State, 1);
+			if (consoleErrors) {
+				g_ConsoleMan.PrintString("ERROR: " + m_LastError);
+				ClearErrors();
+			}
+			// Pop the file and line error handler off the stack to clean it up
+			lua_pop(m_State, 1);
+			return -1;
+		}
+		functionRef = luaL_ref(m_State, LUA_REGISTRYINDEX);
+		m_CachedScriptStringRefs[scriptString] = functionRef;
+		// Pop the file and line error handler off the stack to clean it up
+		lua_pop(m_State, 1);
+	}
+
+	lua_pushcfunction(m_State, &AddFileAndLineToError);
+	lua_rawgeti(m_State, LUA_REGISTRYINDEX, functionRef);
+	// Execute the cached chunk with pcall. Pcall will call the file and line error handler if there's an error by pointing 2 up the stack to it.
+	if (lua_pcall(m_State, 0, LUA_MULTRET, -2)) {
 		// Retrieve the error message then pop it off the stack to clean it up
 		m_LastError = lua_tostring(m_State, -1);
 		lua_pop(m_State, 1);
@@ -887,6 +948,53 @@ bool LuaStateWrapper::RetrieveFunctions(const std::string& funcObjectName, const
 	}
 
 	return true;
+}
+
+void LuaStateWrapper::RefreshFunctions(const std::string& funcObjectName, const std::vector<std::string>& functionNamesToLookFor, std::unordered_map<std::string, std::unique_ptr<LuaObjectWrapper>>& inOutFunctionNamesAndObjects) {
+	std::lock_guard<std::recursive_mutex> lock(m_Mutex);
+	s_currentLuaState = this;
+
+	const int stackTop = lua_gettop(m_State);
+	lua_getglobal(m_State, funcObjectName.c_str());
+	if (lua_isnil(m_State, -1)) {
+		lua_settop(m_State, stackTop);
+		inOutFunctionNamesAndObjects.clear();
+		return;
+	}
+	const int funcHoldingObjectIndex = stackTop + 1;
+
+	for (const std::string& functionName: functionNamesToLookFor) {
+		lua_getfield(m_State, funcHoldingObjectIndex, functionName.c_str());
+		if (lua_isfunction(m_State, -1)) {
+			bool isSameFunction = false;
+			auto existingFunction = inOutFunctionNamesAndObjects.find(functionName);
+			if (existingFunction != inOutFunctionNamesAndObjects.end() && existingFunction->second && existingFunction->second->GetLuaObject()) {
+				existingFunction->second->GetLuaObject()->push(m_State);
+				isSameFunction = lua_rawequal(m_State, -1, -2) != 0;
+				lua_pop(m_State, 1);
+			}
+			if (isSameFunction) {
+				lua_pop(m_State, 1);
+			} else {
+				luabridge::LuaRef* functionObjectCopyForStoring = new luabridge::LuaRef(luabridge::LuaRef::fromStack(m_State));
+				inOutFunctionNamesAndObjects[functionName] = std::make_unique<LuaObjectWrapper>(functionObjectCopyForStoring, funcObjectName);
+			}
+		} else {
+			lua_pop(m_State, 1);
+			inOutFunctionNamesAndObjects.erase(functionName);
+		}
+	}
+
+	// Remove functions that are no longer supported.
+	for (auto itr = inOutFunctionNamesAndObjects.begin(); itr != inOutFunctionNamesAndObjects.end();) {
+		if (std::find(functionNamesToLookFor.begin(), functionNamesToLookFor.end(), itr->first) == functionNamesToLookFor.end()) {
+			itr = inOutFunctionNamesAndObjects.erase(itr);
+		} else {
+			++itr;
+		}
+	}
+
+	lua_settop(m_State, stackTop);
 }
 
 int LuaStateWrapper::RunScriptFileAndRetrieveFunctions(const std::string& filePath, const std::vector<std::string>& functionNamesToLookFor, std::unordered_map<std::string, LuaObjectWrapper*>& outFunctionNamesAndObjects, bool forceReload) {
@@ -1358,16 +1466,25 @@ void LuaMan::Update() {
 	ZoneScoped;
 	PROFILE_SCOPE("LuaMan Update");
 
-	m_MasterScriptState.Update();
-	for (LuaStateWrapper& luaState: m_ScriptStates) {
-		luaState.Update();
+	{
+		PROFILE_SCOPE("LuaMan Update > State Updates");
+		m_MasterScriptState.Update();
+		for (LuaStateWrapper& luaState: m_ScriptStates) {
+			luaState.Update();
+		}
 	}
 
 	// Make sure a GC run isn't happening while we try to apply deletions
-	m_GarbageCollectionTask.wait();
+	{
+		PROFILE_SCOPE("LuaMan Update > GC Wait");
+		m_GarbageCollectionTask.wait();
+	}
 
 	// Apply all deletions queued from lua
-	LuaObjectWrapper::ApplyQueuedDeletions();
+	{
+		PROFILE_SCOPE("LuaMan Update > Apply Queued Deletions");
+		LuaObjectWrapper::ApplyQueuedDeletions();
+	}
 }
 
 void LuaMan::StartAsyncGarbageCollection() {

@@ -169,18 +169,13 @@ int GAScripted::ReloadScripts() {
 }
 
 void GAScripted::RefreshActivityFunctions() {
-	m_ScriptFunctions.clear();
 	if (m_ScriptPath.empty()) {
+		m_ScriptFunctions.clear();
 		return;
 	}
 
 	// We use m_LuaClassName here, because we ran the script file in the global state instead of in an environment
-	std::unordered_map<std::string, LuaObjectWrapper*> scriptFileFunctions;
-	g_LuaMan.GetMasterScriptState().RetrieveFunctions(m_LuaClassName, GetSupportedScriptFunctionNames(), scriptFileFunctions);
-
-	for (const auto& [functionName, functionObject]: scriptFileFunctions) {
-		m_ScriptFunctions[functionName] = std::unique_ptr<LuaObjectWrapper>(functionObject);
-	}
+	g_LuaMan.GetMasterScriptState().RefreshFunctions(m_LuaClassName, GetSupportedScriptFunctionNames(), m_ScriptFunctions);
 }
 
 bool GAScripted::HasSaveFunction() const {

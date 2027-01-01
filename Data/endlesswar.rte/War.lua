@@ -582,10 +582,11 @@ function War:SetupMap()
 				pos.Y = pos.Y + 1
 			end
 
+			local isValidObjective = War:IsValidObjectiveZone(pos)
 			local location = {
 				Pos = pos,
-				IsValidObjective = War:IsValidObjectiveZone(pos),
-				IsValidLanding = War:IsValidLandingZone(pos)
+				IsValidObjective = isValidObjective,
+				IsValidLanding = War:IsValidLandingZone(pos, isValidObjective)
 			}
 			table.insert(self.Map, location)
 		end
@@ -1213,8 +1214,9 @@ function War:UpdateMapZones()
 		end
 
 		local location = self.Map[currentIndex]
-		location.IsValidObjective = War:IsValidObjectiveZone(location.Pos)
-		location.IsValidLanding = War:IsValidLandingZone(location.Pos)
+		local isValidObjective = War:IsValidObjectiveZone(location.Pos)
+		location.IsValidObjective = isValidObjective
+		location.IsValidLanding = War:IsValidLandingZone(location.Pos, isValidObjective)
 
 		self.Map[currentIndex] = location
 
@@ -1309,13 +1311,15 @@ function War:IsValidObjectiveZone(pos)
 	return true
 end
 
-function War:IsValidLandingZone(pos)
+function War:IsValidLandingZone(pos, isValidObjective)
 	-- Return true if the position is a valid landing zone
 	-- Same requirements as objective zone, plus:
 	-- - needs a clear area with LOS to sky
 
 	-- Run objective zone checks first
-	local isValidObjective = War:IsValidObjectiveZone(pos)
+	if isValidObjective == nil then
+		isValidObjective = War:IsValidObjectiveZone(pos)
+	end
 	if not isValidObjective then
 		return false
 	end

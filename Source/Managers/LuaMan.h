@@ -4,6 +4,7 @@
 #include "Entity.h"
 #include "RTETools.h"
 #include "PerformanceMan.h"
+#include "LuaObjectWrapper.h"
 
 #include "BS_thread_pool.hpp"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <unordered_map>
 
 #define g_LuaMan LuaMan::Instance()
 
@@ -130,6 +132,13 @@ namespace RTE {
 		/// @return Returns less than zero if any errors encountered when running this script. To get the actual error string, call GetLastError.
 		int RunScriptString(const std::string& scriptString, bool consoleErrors = true);
 
+		/// Takes a string containing a script snippet and runs it on the state, caching the compiled chunk so it isn't recompiled on every call.
+		/// The cached chunk still looks up globals dynamically on each execution, so redefining them still takes effect.
+		/// @param scriptString The string with the script snippet.
+		/// @param consoleErrors Whether to report any errors to the console immediately.
+		/// @return Returns less than zero if any errors encountered when running this script. To get the actual error string, call GetLastError.
+		int RunScriptStringCached(const std::string& scriptString, bool consoleErrors = true);
+
 		/// Runs the given Lua function object. The first argument to the function will always be the self object.
 		/// If either argument list has entries, they will be passed into the function in order, with entity arguments first.
 		/// @param functionObjectWrapper The LuaObjectWrapper containing the Lua function to be run.
@@ -163,6 +172,12 @@ namespace RTE {
 		/// @param outFunctionNamesAndObjects The map of function names to LuaObjectWrappers to be retrieved from the script that was run.
 		/// @return Returns whether functions were successfully retrieved.
 		bool RetrieveFunctions(const std::string& functionObjectName, const std::vector<std::string>& functionNamesToLookFor, std::unordered_map<std::string, LuaObjectWrapper*>& outFunctionNamesAndObjects);
+
+		/// Refreshes the specified functions in place, keeping existing wrappers whose functions haven't changed and removing functions that no longer exist.
+		/// @param funcObjectName The name of the global Lua table holding the functions.
+		/// @param functionNamesToLookFor The vector of strings defining the function names to be refreshed.
+		/// @param inOutFunctionNamesAndObjects The map of function names to LuaObjectWrappers to be updated in place.
+		void RefreshFunctions(const std::string& funcObjectName, const std::vector<std::string>& functionNamesToLookFor, std::unordered_map<std::string, std::unique_ptr<LuaObjectWrapper>>& inOutFunctionNamesAndObjects);
 
 		/// Opens and loads a file containing a script and runs it on the state, then retrieves all of the specified functions that exist into the output map.
 		/// @param filePath The path to the file to load and run.
@@ -304,6 +319,8 @@ namespace RTE {
 			std::unordered_map<std::string, LuaObjectWrapper*> functionNamesAndObjects;
 		};
 		std::unordered_map<std::string, LuaScriptFunctionObjects> m_ScriptCache;
+
+		std::unordered_map<std::string, int> m_CachedScriptStringRefs; //!< Lua registry references to compiled script string chunks, keyed by the exact script string.
 
 		std::unordered_map<std::string, PerformanceMan::ScriptTiming> m_ScriptTimings; //!< Internal map of script timings.
 
