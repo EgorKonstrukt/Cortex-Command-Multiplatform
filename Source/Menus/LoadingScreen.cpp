@@ -19,7 +19,7 @@
 
 using namespace RTE;
 
-LoadingScreen::LoadingScreen()  { Clear(); }
+LoadingScreen::LoadingScreen() { Clear(); }
 void LoadingScreen::Clear() {
 	m_LoadingLogWriter = nullptr;
 	m_LoadingSplashBitmap = nullptr;
@@ -51,7 +51,7 @@ void LoadingScreen::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, 
 		CreateLoadingSplash();
 	}
 
-	//g_WindowMan.UploadFrame();
+	// g_WindowMan.UploadFrame();
 
 	if (!m_LoadingLogWriter) {
 		m_LoadingLogWriter = std::make_unique<Writer>("LogLoading.txt");
@@ -80,6 +80,7 @@ void LoadingScreen::CreateLoadingSplash(int xOffset) {
 	g_WindowMan.ClearBackbuffer(false);
 	g_WindowMan.GetScreenBuffer()->Begin();
 	m_LoadingBackground->Draw(loadingSplashTargetBox, loadingSplashTargetBox);
+	g_WindowMan.GetScreenBuffer()->End();
 	g_WindowMan.UploadFrame();
 }
 
@@ -148,6 +149,7 @@ void LoadingScreen::LoadingSplashProgressReport(const std::string& reportString,
 		g_WindowMan.ClearBackbuffer(false);
 		g_WindowMan.GetScreenBuffer()->Begin();
 		g_LoadingScreen.m_LoadingBackground->Draw(loadingSplashTargetBox, loadingSplashTargetBox);
+		g_WindowMan.GetScreenBuffer()->End();
 		g_WindowMan.UploadFrame();
 	}
 }

@@ -1124,6 +1124,11 @@ void WindowMan::RenderGlassBlur(unsigned int sourceTextureId, int sourceWidth, i
 
 void WindowMan::UploadFrame() {
 	PROFILE_SCOPE("WindowMan UploadFrame");
+	// The final blits below assume the default framebuffer is bound; flush any pending batch (recorded against the previous
+	// target) and unbind a render target that a caller may have left bound (e.g. the ScreenBuffer) so nothing draws into itself.
+	rlDrawRenderBatchActive();
+	rlDisableFramebuffer();
+
 	BITMAP* highResMenu = (g_MenuMan.GetIsInMenuScreen() && g_MenuMan.IsHighResMenuActive()) ? g_MenuMan.GetHighResMenuBitmap() : nullptr;
 	BITMAP* highResHud = (!g_MenuMan.GetIsInMenuScreen() && g_ActivityMan.IsInActivity()) ? g_FrameMan.GetHighResHUDBitmap() : nullptr;
 
