@@ -210,8 +210,12 @@ void TerrainDebris::DrawToTerrain(SLTerrain* terrain, BITMAP* bitmapToDraw, cons
 			blit(tempFlipAndRotBitmap, tempDrawBitmap, 0, 0, 0, 0, dimensions, dimensions);
 		}
 	}
-	draw_sprite(terrain->GetFGColorBitmap(), tempDrawBitmap, position.GetFloorIntX() - offsetX, position.GetFloorIntY() - offsetY);
-	draw_character_ex(terrain->GetMaterialBitmap(), tempDrawBitmap, position.GetFloorIntX() - offsetX, position.GetFloorIntY() - offsetY, m_Material.GetIndex(), -1);
+	int destX = position.GetFloorIntX() - offsetX;
+	int destY = position.GetFloorIntY() - offsetY;
+	draw_sprite(terrain->GetFGColorBitmap(), tempDrawBitmap, destX, destY);
+	draw_character_ex(terrain->GetMaterialBitmap(), tempDrawBitmap, destX, destY, m_Material.GetIndex(), -1);
+	terrain->MarkFGColorDirty(destX, destY, destX + dimensions - 1, destY + dimensions - 1);
+	terrain->MarkMaterialDirty(destX, destY, destX + dimensions - 1, destY + dimensions - 1);
 
 	if (tempFlipAndRotBitmap) {
 		destroy_bitmap(tempFlipAndRotBitmap);

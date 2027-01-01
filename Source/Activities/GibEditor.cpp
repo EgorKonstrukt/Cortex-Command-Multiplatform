@@ -733,7 +733,14 @@ void GibEditor::UpdateOverwriteDialog() {
 }
 
 void GibEditor::ClearTestArea() const {
-	clear_bitmap(g_SceneMan.GetTerrain()->GetFGColorBitmap());
-	clear_bitmap(g_SceneMan.GetTerrain()->GetBGColorBitmap());
-	clear_bitmap(g_SceneMan.GetTerrain()->GetMaterialBitmap());
+	SLTerrain* terrain = g_SceneMan.GetTerrain();
+	if (!terrain) {
+		return;
+	}
+	clear_bitmap(terrain->GetFGColorBitmap());
+	clear_bitmap(terrain->GetBGColorBitmap());
+	clear_bitmap(terrain->GetMaterialBitmap());
+	terrain->MarkFGColorFullDirty();
+	terrain->MarkBGColorFullDirty();
+	terrain->MarkFullDirty();
 }

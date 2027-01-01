@@ -35,6 +35,8 @@
 
 #include "tracy/Tracy.hpp"
 
+#include <algorithm>
+#include <climits>
 #include <shared_mutex>
 
 using namespace RTE;
@@ -695,6 +697,7 @@ int Scene::LoadData(bool placeObjects, bool initPathfinding, bool placeUnits) {
 								int scaledH = std::ceil(terrainObjectBitmap->h / scale.m_Y);
 								// Fill the box with key color for the owner ownerTeam, revealing the area that this thing is on
 								rectfill(m_apUnseenLayer[ownerTeam]->GetBitmap(), scaledX, scaledY, scaledX + scaledW, scaledY + scaledH, g_MaskColor);
+								m_apUnseenLayer[ownerTeam]->MarkDirty(scaledX, scaledY, scaledX + scaledW, scaledY + scaledH);
 								// Expand the box a little so the whole placed object is going to be hidden
 								scaledX -= 1;
 								scaledY -= 1;
@@ -702,8 +705,10 @@ int Scene::LoadData(bool placeObjects, bool initPathfinding, bool placeUnits) {
 								scaledH += 2;
 								// Fill the box with BLACK for all the other teams so they can't see the new developments here!
 								for (int t = Activity::TeamOne; t < Activity::MaxTeamCount; ++t) {
-									if (t != ownerTeam && m_apUnseenLayer[t] && m_apUnseenLayer[t]->GetBitmap())
+									if (t != ownerTeam && m_apUnseenLayer[t] && m_apUnseenLayer[t]->GetBitmap()) {
 										rectfill(m_apUnseenLayer[t]->GetBitmap(), scaledX, scaledY, scaledX + scaledW, scaledY + scaledH, g_BlackColor);
+										m_apUnseenLayer[t]->MarkDirty(scaledX, scaledY, scaledX + scaledW, scaledY + scaledH);
+									}
 								}
 							}
 						}
@@ -1535,6 +1540,7 @@ void Scene::SetUnseenLayer(SceneLayer* pNewLayer, int team) {
 	// Replace any old unseen layer with the new one that is generated
 	delete m_apUnseenLayer[team];
 	m_apUnseenLayer[team] = pNewLayer;
+	m_apUnseenLayer[team]->MarkFullDirty();
 	if (GetTerrain() && GetTerrain()->GetBitmap() && m_apUnseenLayer[team]->GetBitmap() && m_apUnseenLayer[team]->GetBitmap()->w > 0 && m_apUnseenLayer[team]->GetBitmap()->h > 0) {
 		// Calculate how many times smaller the unseen map is compared to the entire terrain's dimensions, and set it as the scale factor on the Unseen layer
 		m_apUnseenLayer[team]->SetScaleFactor(Vector((float)GetTerrain()->GetBitmap()->w / (float)m_apUnseenLayer[team]->GetBitmap()->w, (float)GetTerrain()->GetBitmap()->h / (float)m_apUnseenLayer[team]->GetBitmap()->h));
@@ -1545,8 +1551,18 @@ void Scene::ClearSeenPixels(int team) {
 	if (team >= Activity::TeamOne && team < Activity::MaxTeamCount) {
 		// Clear all the pixels off the map, set them to key color
 		if (m_apUnseenLayer[team]) {
+			int dirtyMinX = INT_MAX;
+			int dirtyMinY = INT_MAX;
+			int dirtyMaxX = -1;
+			int dirtyMaxY = -1;
 			for (std::list<Vector>::iterator itr = m_SeenPixels[team].begin(); itr != m_SeenPixels[team].end(); ++itr) {
-				putpixel(m_apUnseenLayer[team]->GetBitmap(), (*itr).m_X, (*itr).m_Y, g_MaskColor);
+				int pixelX = static_cast<int>((*itr).m_X);
+				int pixelY = static_cast<int>((*itr).m_Y);
+				putpixel(m_apUnseenLayer[team]->GetBitmap(), pixelX, pixelY, g_MaskColor);
+				dirtyMinX = std::min(dirtyMinX, pixelX);
+				dirtyMaxX = std::max(dirtyMaxX, pixelX);
+				dirtyMinY = std::min(dirtyMinY, pixelY);
+				dirtyMaxY = std::max(dirtyMaxY, pixelY);
 
 				// Clean up around the removed pixels too
 				CleanOrphanPixel((*itr).m_X + 1, (*itr).m_Y, W, team);
@@ -1557,6 +1573,9 @@ void Scene::ClearSeenPixels(int team) {
 				CleanOrphanPixel((*itr).m_X - 1, (*itr).m_Y + 1, NE, team);
 				CleanOrphanPixel((*itr).m_X - 1, (*itr).m_Y - 1, SE, team);
 				CleanOrphanPixel((*itr).m_X + 1, (*itr).m_Y - 1, SW, team);
+			}
+			if (dirtyMaxX >= dirtyMinX) {
+				m_apUnseenLayer[team]->MarkDirty(dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY);
 			}
 		}
 
@@ -1638,6 +1657,7 @@ bool Scene::CleanOrphanPixel(int posX, int posY, NeighborDirection checkingFrom,
 	// Orphaned enough to remove?
 	if (support <= 2.5) {
 		putpixel(m_apUnseenLayer[team]->GetBitmap(), posX, posY, g_MaskColor);
+		m_apUnseenLayer[team]->MarkDirty(posX, posY, posX, posY);
 		m_CleanedPixels[team].push_back(Vector(posX, posY));
 		return true;
 	}
@@ -2488,6 +2508,7 @@ void Scene::Update() {
 			if (m_apUnseenLayer[team]) {
 				for (std::list<Vector>::iterator itr = m_SeenPixels[team].begin(); itr != m_SeenPixels[team].end(); ++itr) {
 					putpixel(m_apUnseenLayer[team]->GetBitmap(), (*itr).m_X, (*itr).m_Y, g_WhiteColor);
+					m_apUnseenLayer[team]->MarkDirty(static_cast<int>((*itr).m_X), static_cast<int>((*itr).m_Y), static_cast<int>((*itr).m_X), static_cast<int>((*itr).m_Y));
 				}
 			}
 		}

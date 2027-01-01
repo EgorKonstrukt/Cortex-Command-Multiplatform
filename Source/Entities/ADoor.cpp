@@ -266,11 +266,13 @@ void ADoor::DrawDoorMaterial(bool disallowErasingMaterialBeforeDrawing, bool upd
 	}
 
 	m_Door->Draw(g_SceneMan.GetTerrain()->GetMaterialBitmap(), Vector(), g_DrawDoor, true);
+	Box doorBox = m_Door->GetBoundingBox();
+	g_SceneMan.GetTerrain()->MarkMaterialDirty(doorBox.m_Corner.GetFloorIntX(), doorBox.m_Corner.GetFloorIntY(), static_cast<int>(doorBox.m_Corner.m_X + doorBox.m_Width), static_cast<int>(doorBox.m_Corner.m_Y + doorBox.m_Height));
 	m_LastDoorMaterialPos = m_Door->GetPos();
 	m_DoorMaterialDrawn = true;
 
 	if (updateMaterialArea) {
-		g_SceneMan.GetTerrain()->AddUpdatedMaterialArea(m_Door->GetBoundingBox());
+		g_SceneMan.GetTerrain()->AddUpdatedMaterialArea(doorBox);
 	}
 }
 
@@ -287,6 +289,8 @@ bool ADoor::EraseDoorMaterial(bool updateMaterialArea) {
 
 	if (g_SceneMan.GetTerrMatter(fillX, fillY) != g_MaterialAir) {
 		floodfill(g_SceneMan.GetTerrain()->GetMaterialBitmap(), fillX, fillY, g_MaterialAir);
+		// A flood fill can cover an arbitrary connected area, so mark the whole material layer dirty.
+		g_SceneMan.GetTerrain()->MarkFullDirty();
 
 		if (m_Door && updateMaterialArea) {
 			g_SceneMan.GetTerrain()->AddUpdatedMaterialArea(m_Door->GetBoundingBox());

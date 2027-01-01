@@ -9,7 +9,9 @@
 #include "DataModule.h"
 #include "PresetMan.h"
 
+#include <algorithm>
 #include <array>
+#include <climits>
 #include <execution>
 
 using namespace RTE;
@@ -264,6 +266,9 @@ void SLTerrain::TexturizeTerrain() {
 			              _putpixel(bgLayerTexture, xPos, yPos, bgPixelColor);
 		              }
 	              });
+	MarkFullDirty();
+	MarkFGColorFullDirty();
+	MarkBGColorFullDirty();
 }
 
 int SLTerrain::LoadData() {
@@ -297,6 +302,9 @@ int SLTerrain::LoadData() {
 		}
 		CleanAir();
 	}
+	MarkFullDirty();
+	MarkFGColorFullDirty();
+	MarkBGColorFullDirty();
 	return 0;
 }
 
@@ -338,27 +346,65 @@ bool SLTerrain::IsBoxBuried(const Box& checkBox) const {
 }
 
 void SLTerrain::CleanAir() {
+	struct RowDirty {
+		int FgMinX = INT_MAX;
+		int FgMaxX = -1;
+		int MatMinX = INT_MAX;
+		int MatMaxX = -1;
+	};
 	std::vector<int> rows(m_MainBitmap->h); // we loop through h first, because we want each thread to have sequential memory that they're touching
 	std::iota(std::begin(rows), std::end(rows), 0);
+	std::vector<RowDirty> rowDirty(m_MainBitmap->h);
 
 	std::for_each(std::execution::par_unseq, std::begin(rows), std::end(rows),
 	              [&](int yPos) {
+		              BITMAP* fgBitmap = m_FGColorLayer->GetBitmap();
+		              int fgMinX = INT_MAX;
+		              int fgMaxX = -1;
+		              int matMinX = INT_MAX;
+		              int matMaxX = -1;
 		              for (int xPos = 0; xPos < m_MainBitmap->w; ++xPos) {
 			              int matPixel = _getpixel(m_MainBitmap, xPos, yPos);
 			              if (matPixel == MaterialColorKeys::g_MaterialCavity) {
 				              _putpixel(m_MainBitmap, xPos, yPos, MaterialColorKeys::g_MaterialAir);
 				              matPixel = MaterialColorKeys::g_MaterialAir;
+				              matMinX = std::min(matMinX, xPos);
+				              matMaxX = std::max(matMaxX, xPos);
 			              }
-			              if (matPixel == MaterialColorKeys::g_MaterialAir) {
-				              _putpixel(m_FGColorLayer->GetBitmap(), xPos, yPos, ColorKeys::g_MaskColor);
+			              if (matPixel == MaterialColorKeys::g_MaterialAir && _getpixel(fgBitmap, xPos, yPos) != ColorKeys::g_MaskColor) {
+				              _putpixel(fgBitmap, xPos, yPos, ColorKeys::g_MaskColor);
+				              fgMinX = std::min(fgMinX, xPos);
+				              fgMaxX = std::max(fgMaxX, xPos);
 			              }
 		              }
+		              rowDirty[yPos].FgMinX = fgMinX;
+		              rowDirty[yPos].FgMaxX = fgMaxX;
+		              rowDirty[yPos].MatMinX = matMinX;
+		              rowDirty[yPos].MatMaxX = matMaxX;
 	              });
+
+	for (int yPos = 0; yPos < m_MainBitmap->h; ++yPos) {
+		if (rowDirty[yPos].FgMaxX >= rowDirty[yPos].FgMinX) {
+			MarkFGColorDirty(rowDirty[yPos].FgMinX, yPos, rowDirty[yPos].FgMaxX, yPos);
+		}
+		if (rowDirty[yPos].MatMaxX >= rowDirty[yPos].MatMinX) {
+			MarkMaterialDirty(rowDirty[yPos].MatMinX, yPos, rowDirty[yPos].MatMaxX, yPos);
+		}
+	}
 }
 
 void SLTerrain::CleanAirBox(const Box& box, bool wrapsX, bool wrapsY) {
 	int width = m_MainBitmap->w;
 	int height = m_MainBitmap->h;
+	BITMAP* fgBitmap = m_FGColorLayer->GetBitmap();
+	int fgMinX = INT_MAX;
+	int fgMinY = INT_MAX;
+	int fgMaxX = -1;
+	int fgMaxY = -1;
+	int matMinX = INT_MAX;
+	int matMinY = INT_MAX;
+	int matMaxX = -1;
+	int matMaxY = -1;
 
 	for (int y = box.m_Corner.GetFloorIntY(); y < static_cast<int>(box.m_Corner.GetY() + box.m_Height); ++y) {
 		for (int x = box.m_Corner.GetFloorIntX(); x < static_cast<int>(box.m_Corner.GetX() + box.m_Width); ++x) {
@@ -386,12 +432,27 @@ void SLTerrain::CleanAirBox(const Box& box, bool wrapsX, bool wrapsY) {
 				if (matPixel == MaterialColorKeys::g_MaterialCavity) {
 					_putpixel(m_MainBitmap, wrappedX, wrappedY, MaterialColorKeys::g_MaterialAir);
 					matPixel = MaterialColorKeys::g_MaterialAir;
+					matMinX = std::min(matMinX, wrappedX);
+					matMaxX = std::max(matMaxX, wrappedX);
+					matMinY = std::min(matMinY, wrappedY);
+					matMaxY = std::max(matMaxY, wrappedY);
 				}
-				if (matPixel == MaterialColorKeys::g_MaterialAir) {
-					_putpixel(m_FGColorLayer->GetBitmap(), wrappedX, wrappedY, ColorKeys::g_MaskColor);
+				if (matPixel == MaterialColorKeys::g_MaterialAir && _getpixel(fgBitmap, wrappedX, wrappedY) != ColorKeys::g_MaskColor) {
+					_putpixel(fgBitmap, wrappedX, wrappedY, ColorKeys::g_MaskColor);
+					fgMinX = std::min(fgMinX, wrappedX);
+					fgMaxX = std::max(fgMaxX, wrappedX);
+					fgMinY = std::min(fgMinY, wrappedY);
+					fgMaxY = std::max(fgMaxY, wrappedY);
 				}
 			}
 		}
+	}
+
+	if (fgMaxX >= fgMinX) {
+		MarkFGColorDirty(fgMinX, fgMinY, fgMaxX, fgMaxY);
+	}
+	if (matMaxX >= matMinX) {
+		MarkMaterialDirty(matMinX, matMinY, matMaxX, matMaxY);
 	}
 }
 
@@ -409,6 +470,15 @@ std::deque<MOPixel*> SLTerrain::EraseSilhouette(BITMAP* sprite, const Vector& po
 	pivot_scaled_sprite(tempBitmap, sprite, tempBitmap->w / 2, tempBitmap->h / 2, pivot.GetFloorIntX(), pivot.GetFloorIntY(), ftofix(rotation.GetAllegroAngle()), ftofix(scale));
 
 	std::deque<MOPixel*> dislodgedMOPixels;
+	BITMAP* fgColorBitmap = m_FGColorLayer->GetBitmap();
+	int matDirtyMinX = INT_MAX;
+	int matDirtyMinY = INT_MAX;
+	int matDirtyMaxX = -1;
+	int matDirtyMaxY = -1;
+	int fgDirtyMinX = INT_MAX;
+	int fgDirtyMinY = INT_MAX;
+	int fgDirtyMaxX = -1;
+	int fgDirtyMaxY = -1;
 
 	// Test intersection between color pixels of the test bitmap and non-air pixels of the terrain, then generate and collect MOPixels that represent the terrain overlap and clear the same pixels out of the terrain.
 	for (int testY = 0; testY < tempBitmap->h; ++testY) {
@@ -449,7 +519,7 @@ std::deque<MOPixel*> SLTerrain::EraseSilhouette(BITMAP* sprite, const Vector& po
 				}
 			}
 			int matPixel = getpixel(m_MainBitmap, terrX, terrY);
-			int colorPixel = getpixel(m_FGColorLayer->GetBitmap(), terrX, terrY);
+			int colorPixel = getpixel(fgColorBitmap, terrX, terrY);
 
 			if (getpixel(tempBitmap, testX, testY) != ColorKeys::g_MaskColor) {
 				// Only add PixelMO if we're not due to skip any.
@@ -470,12 +540,26 @@ std::deque<MOPixel*> SLTerrain::EraseSilhouette(BITMAP* sprite, const Vector& po
 				// Clear the terrain pixels.
 				if (matPixel != MaterialColorKeys::g_MaterialAir) {
 					putpixel(m_MainBitmap, terrX, terrY, MaterialColorKeys::g_MaterialAir);
+					matDirtyMinX = std::min(matDirtyMinX, terrX);
+					matDirtyMaxX = std::max(matDirtyMaxX, terrX);
+					matDirtyMinY = std::min(matDirtyMinY, terrY);
+					matDirtyMaxY = std::max(matDirtyMaxY, terrY);
 				}
 				if (colorPixel != ColorKeys::g_MaskColor) {
-					putpixel(m_FGColorLayer->GetBitmap(), terrX, terrY, ColorKeys::g_MaskColor);
+					putpixel(fgColorBitmap, terrX, terrY, ColorKeys::g_MaskColor);
+					fgDirtyMinX = std::min(fgDirtyMinX, terrX);
+					fgDirtyMaxX = std::max(fgDirtyMaxX, terrX);
+					fgDirtyMinY = std::min(fgDirtyMinY, terrY);
+					fgDirtyMaxY = std::max(fgDirtyMaxY, terrY);
 				}
 			}
 		}
+	}
+	if (matDirtyMaxX >= matDirtyMinX) {
+		MarkMaterialDirty(matDirtyMinX, matDirtyMinY, matDirtyMaxX, matDirtyMaxY);
+	}
+	if (fgDirtyMaxX >= fgDirtyMinX) {
+		MarkFGColorDirty(fgDirtyMinX, fgDirtyMinY, fgDirtyMaxX, fgDirtyMaxY);
 	}
 	// TODO: improve fit/tightness of box here.
 	m_UpdatedMaterialAreas.emplace_back(Box(pos - pivot, static_cast<float>(maxWidth), static_cast<float>(maxHeight)));

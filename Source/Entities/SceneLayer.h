@@ -6,6 +6,8 @@
 
 #include <future>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace RTE {
 
@@ -152,7 +154,20 @@ namespace RTE {
 		/// @param materialID The color index to set the pixel to.
 		void SetPixel(int pixelX, int pixelY, int materialID);
 
-		void SetUpdated() { m_MainBitmapUpdated = true; }
+		/// Marks a rectangular region (inclusive bitmap pixel coordinates) of this SceneLayer's bitmap as needing upload to the GPU texture on next draw.
+		/// Thread-safe so parallel workers (e.g. unseen ray casting) can mark dirty regions.
+		/// @param left The left pixel coordinate of the region.
+		/// @param top The top pixel coordinate of the region.
+		/// @param right The right pixel coordinate of the region (inclusive).
+		/// @param bottom The bottom pixel coordinate of the region (inclusive).
+		void MarkDirty(int left, int top, int right, int bottom);
+
+		/// Marks the entire bitmap of this SceneLayer as needing upload to the GPU texture on next draw.
+		/// Thread-safe.
+		void MarkFullDirty();
+
+		/// Marks the whole bitmap as needing upload. Kept for compatibility with callers that signal a full bitmap update.
+		void SetUpdated() { MarkFullDirty(); }
 
 		/// Returns whether the integer coordinates passed in are within the bounds of this SceneLayer.
 		/// @param pixelX The X coordinates of the pixel.
@@ -221,17 +236,28 @@ namespace RTE {
 		ContentFile m_BitmapFile; //!< ContentFile containing the path to this SceneLayer's sprite file.
 
 		std::unique_ptr<BigTexture> m_MainTexture; //!< The Main texture of this SceneLayer, may be tiled for very large scenes.
-		BITMAP* m_MainBitmap; //!< The main BITMAP of this SceneLayer.
+		BITMAP* m_MainBitmap; //!< The main BITMAP of this SceneLayer. Note: worker threads may write into its pixels concurrently with rendering (pre-existing, e.g. unseen ray casting); only the dirty bookkeeping below is synchronized.
 		BITMAP* m_BackBitmap; //!< The backbuffer BITMAP of this SceneLayer.
 
 		// We use two bitmaps, as a backbuffer. While the main bitmap is being used, the secondary bitmap will be cleared on a separate thread. This is because we tend to want to clear some scene layers every frame and that is costly.
 		std::future<void> m_BitmapClearTask; //!< Task for clearing BITMAP async in background.
-		ColorKeys m_LastClearColor; //!< The last color we cleared this SceneLayer to.
-		std::vector<IntRect> m_Drawings; //!< All the areas drawn within on this SceneLayer since the last clear.
+		ColorKeys m_MainBaseColor{ColorKeys::g_InvalidColor}; //!< Background color known to fill m_MainBitmap, or g_InvalidColor when unknown. Main-thread only.
+		ColorKeys m_BackBaseColor{ColorKeys::g_InvalidColor}; //!< Background color known to fill m_BackBitmap, or g_InvalidColor when unknown. Main-thread only.
+		std::vector<IntRect> m_Drawings; //!< All the areas drawn within on this SceneLayer since the last clear. Main-thread only (RegisterDrawing/ClearBitmap/UploadDirty).
 
+		// m_MainBitmapOwned guards Destroy/ClearBitmap/Draw upload gating. Note that Create(ContentFile) sets it false after delegating to Create(BITMAP*); no internal callers use that path for non-static layers.
 		bool m_MainBitmapOwned; //!< Whether the main bitmap is owned by this.
-		bool m_MainBitmapUpdated; //!< Whether the main bitmap was updated since the last draw.
 		bool m_DrawMasked; //!< Whether pixels marked as transparent (index 0, magenta) are skipped when drawing or not (masked drawing).
+
+		bool m_FullUploadNeeded; //!< Whether the whole bitmap needs uploading to the GPU texture. Guarded by m_DirtyMutex.
+		int m_BitmapWidth{0}; //!< Cached width of m_MainBitmap so MarkDirty can clamp without reading the bitmap pointer off the main thread; updated under m_DirtyMutex. Guarded by m_DirtyMutex.
+		int m_BitmapHeight{0}; //!< Cached height of m_MainBitmap; updated under m_DirtyMutex. Guarded by m_DirtyMutex.
+		std::vector<IntRect> m_DirtyRects; //!< Bitmap-space regions (inclusive pixel coordinates) that need uploading. Guarded by m_DirtyMutex.
+		size_t m_DirtyVersion{0}; //!< Bumped whenever m_DirtyRects changes, so UploadDirty can tell if MarkDirty raced with an in-flight upload. Guarded by m_DirtyMutex.
+		std::vector<IntRect> m_RawWriteRects; //!< Tracked layers only: raw-written regions that bypassed RegisterDrawing. Kept until ClearBitmap clears them from the backbuffer. Guarded by m_DirtyMutex.
+		std::vector<IntRect> m_PreviousDrawnRects; //!< Tracked layers only: cleared-but-still-uploaded regions from a previous bitmap that must be re-uploaded to clear the GPU texture. Guarded by m_DirtyMutex.
+		size_t m_UploadedDrawingCount; //!< Number of entries in m_Drawings already uploaded to the GPU texture. Guarded by m_DirtyMutex.
+		mutable std::mutex m_DirtyMutex; //!< Guards the dirty upload bookkeeping above; MarkDirty can be called from worker threads.
 
 		bool m_WrapX; //!< Whether wrapping is enabled on the X axis.
 		bool m_WrapY; //!< Whether wrapping is enable on the Y axis.
@@ -258,9 +284,8 @@ namespace RTE {
 
 #pragma region Draw Breakdown
 
-		/// @brief Update the target region of the current frontbuffer texture.
-		/// @param targetBox The region to update (will be wrapped if neccessary)
-		void UpdateTargetRegion(const Box& targetBox);
+		/// Uploads all pending dirty regions of this SceneLayer's bitmap to its GPU texture.
+		void UploadDirty();
 
 		/// Performs tiled drawing of this SceneLayer's bitmap to the screen in cases where the target bitmap is larger in some dimension.
 		/// @param targetBitmap The bitmap to draw to.
@@ -270,6 +295,10 @@ namespace RTE {
 #pragma endregion
 
 	private:
+		/// Resets the dirty upload bookkeeping after a bitmap replacement or clear.
+		/// @param fullDirty Whether the whole bitmap must be considered dirty.
+		void ResetDirtyState(bool fullDirty);
+
 		/// Clears any tracked and drawn-to areas.
 		/// @param clearTo Color to clear to.
 		void ClearDrawings(BITMAP* bitmap, const std::vector<IntRect>& drawings, ColorKeys clearTo) const;
@@ -330,7 +359,8 @@ namespace RTE {
 		ClassInfoGetters;
 
 		/// Constructor method used to instantiate a SceneLayer object in system memory. Create() should be called before using the object.
-		StaticSceneLayer(): SceneLayerImpl<false, true>() {}
+		StaticSceneLayer() :
+		    SceneLayerImpl<false, true>() {}
 
 		/// Gets the BITMAP that this StaticSceneLayer uses.
 		/// The bitmap will only be uploaded to GPU once on the first draw. So any modifcations after that will not be drawn.

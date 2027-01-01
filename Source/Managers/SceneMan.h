@@ -296,6 +296,12 @@ namespace RTE {
 		/// @param radius The radius of the drawn area.
 		void RegisterDrawing(const BITMAP* bitmap, int moid, const Vector& center, float radius);
 
+		/// Marks a rectangular region (inclusive bitmap pixel coordinates) of the MO color layer dirty for GPU upload on next draw.
+		void MarkMOColorLayerDirty(int left, int top, int right, int bottom);
+
+		/// Marks the whole MO color layer dirty for GPU upload on next draw.
+		void MarkMOColorLayerFullDirty();
+
 		/// Clears all registered drawn areas of the MOID layer to the g_NoMOID color and clears the registrations too. Should be done each sim update.
 		void ClearAllMOIDDrawings();
 
@@ -712,7 +718,7 @@ namespace RTE {
 			std::vector<MOID> ignoreMOIDs = {ignoreMOID};
 			return CastMORay(start, ray, ignoreMOIDs, ignoreTeam, ignoreMaterial, ignoreAllTerrain, skip);
 		}
-		
+
 		/// Traces along a vector and shows where a specific MOID has been found.
 		/// @param start The starting position.
 		/// @param ray The vector to trace along.
@@ -738,7 +744,7 @@ namespace RTE {
 		/// for optimization reasons. 0 = every pixel is checked.
 		/// @return A vector of pointers to all MovableObjects met along the ray, who aren't ignored.
 		const std::vector<MovableObject*>* CastAllMOsRay(const Vector& start, const Vector& ray, const std::vector<MOID>& ignoreMOIDs = {g_NoMOID}, int ignoreTeam = Activity::NoTeam, unsigned char ignoreMaterial = 0, bool ignoreAllTerrain = false, int skip = 0) const;
-		
+
 		/// Traces along a vector and returns the length of how far the trace went
 		/// without hitting any non-ignored terrain material or MOID at all.
 		/// @param start The starting position.
@@ -783,7 +789,7 @@ namespace RTE {
 			std::vector<MOID> ignoreMOIDs = {ignoreMOID};
 			return CastObstacleRay(start, ray, obstaclePos, freePos, ignoreMOIDs, ignoreTeam, ignoreMaterial, skip);
 		}
-		
+
 		/// Gets the abosulte pos of where the last cast ray hit somehting.
 		/// @return A vector with the absolute pos of where the last ray cast hit somehting.
 		const Vector& GetLastRayHitPos();

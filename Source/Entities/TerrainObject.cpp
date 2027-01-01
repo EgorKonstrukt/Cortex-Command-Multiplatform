@@ -242,61 +242,54 @@ void TerrainObject::DrawToTerrain(SLTerrain* terrain) {
 	BITMAP* terrainFGBitmap = terrain->GetFGColorBitmap();
 
 	Vector posOnScene = m_Pos + m_BitmapOffset;
+	int posX = posOnScene.GetFloorIntX();
+	int posY = posOnScene.GetFloorIntY();
+
+	auto drawMaterial = [&](int x, int y) {
+		if (HasMaterialBitmap()) {
+			draw_sprite(terrainMatBitmap, m_MaterialBitmap, x, y);
+			terrain->MarkMaterialDirty(x, y, x + m_MaterialBitmap->w - 1, y + m_MaterialBitmap->h - 1);
+		}
+	};
+	auto drawBG = [&](int x, int y) {
+		if (HasBGColorBitmap()) {
+			draw_sprite(terrainBGBitmap, m_BGColorBitmap, x, y);
+			terrain->MarkBGColorDirty(x, y, x + m_BGColorBitmap->w - 1, y + m_BGColorBitmap->h - 1);
+		}
+	};
+	auto drawFG = [&](int x, int y) {
+		if (HasFGColorBitmap()) {
+			draw_sprite(terrainFGBitmap, m_FGColorBitmap, x, y);
+			terrain->MarkFGColorDirty(x, y, x + m_FGColorBitmap->w - 1, y + m_FGColorBitmap->h - 1);
+		}
+	};
 
 	if (terrain->WrapsX()) {
-		if (posOnScene.GetFloorIntX() < 0) {
-			if (HasMaterialBitmap()) {
-				draw_sprite(terrainMatBitmap, m_MaterialBitmap, posOnScene.GetFloorIntX() + terrainMatBitmap->w, posOnScene.GetFloorIntY());
-			}
-			if (HasBGColorBitmap()) {
-				draw_sprite(terrainBGBitmap, m_BGColorBitmap, posOnScene.GetFloorIntX() + terrainBGBitmap->w, posOnScene.GetFloorIntY());
-			}
-			if (HasFGColorBitmap()) {
-				draw_sprite(terrainFGBitmap, m_FGColorBitmap, posOnScene.GetFloorIntX() + terrainFGBitmap->w, posOnScene.GetFloorIntY());
-			}
-		} else if (posOnScene.GetFloorIntX() >= terrainMatBitmap->w - GetBitmapWidth()) {
-			if (HasMaterialBitmap()) {
-				draw_sprite(terrainMatBitmap, m_MaterialBitmap, posOnScene.GetFloorIntX() - terrainMatBitmap->w, posOnScene.GetFloorIntY());
-			}
-			if (HasBGColorBitmap()) {
-				draw_sprite(terrainBGBitmap, m_BGColorBitmap, posOnScene.GetFloorIntX() - terrainBGBitmap->w, posOnScene.GetFloorIntY());
-			}
-			if (HasFGColorBitmap()) {
-				draw_sprite(terrainFGBitmap, m_FGColorBitmap, posOnScene.GetFloorIntX() - terrainFGBitmap->w, posOnScene.GetFloorIntY());
-			}
+		if (posX < 0) {
+			drawMaterial(posX + terrainMatBitmap->w, posY);
+			drawBG(posX + terrainBGBitmap->w, posY);
+			drawFG(posX + terrainFGBitmap->w, posY);
+		} else if (posX >= terrainMatBitmap->w - GetBitmapWidth()) {
+			drawMaterial(posX - terrainMatBitmap->w, posY);
+			drawBG(posX - terrainBGBitmap->w, posY);
+			drawFG(posX - terrainFGBitmap->w, posY);
 		}
 	}
 	if (terrain->WrapsY()) {
-		if (posOnScene.GetFloorIntY() < 0) {
-			if (HasMaterialBitmap()) {
-				draw_sprite(terrainMatBitmap, m_MaterialBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() + terrainMatBitmap->h);
-			}
-			if (HasBGColorBitmap()) {
-				draw_sprite(terrainBGBitmap, m_BGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() + terrainBGBitmap->h);
-			}
-			if (HasFGColorBitmap()) {
-				draw_sprite(terrainFGBitmap, m_FGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() + terrainFGBitmap->h);
-			}
-		} else if (posOnScene.GetFloorIntY() >= terrainMatBitmap->h - GetBitmapHeight()) {
-			if (HasMaterialBitmap()) {
-				draw_sprite(terrainMatBitmap, m_MaterialBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() - terrainMatBitmap->h);
-			}
-			if (HasBGColorBitmap()) {
-				draw_sprite(terrainBGBitmap, m_BGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() - terrainBGBitmap->h);
-			}
-			if (HasFGColorBitmap()) {
-				draw_sprite(terrainFGBitmap, m_FGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY() - terrainFGBitmap->h);
-			}
+		if (posY < 0) {
+			drawMaterial(posX, posY + terrainMatBitmap->h);
+			drawBG(posX, posY + terrainBGBitmap->h);
+			drawFG(posX, posY + terrainFGBitmap->h);
+		} else if (posY >= terrainMatBitmap->h - GetBitmapHeight()) {
+			drawMaterial(posX, posY - terrainMatBitmap->h);
+			drawBG(posX, posY - terrainBGBitmap->h);
+			drawFG(posX, posY - terrainFGBitmap->h);
 		}
 	}
 	if (HasMaterialBitmap()) {
-		draw_sprite(terrainMatBitmap, m_MaterialBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY());
+		drawMaterial(posX, posY);
 		terrain->AddUpdatedMaterialArea(Box(posOnScene, static_cast<float>(m_MaterialBitmap->w), static_cast<float>(m_MaterialBitmap->h)));
 	}
-	if (HasBGColorBitmap()) {
-		draw_sprite(terrainBGBitmap, m_BGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY());
-	}
-	if (HasFGColorBitmap()) {
-		draw_sprite(terrainFGBitmap, m_FGColorBitmap, posOnScene.GetFloorIntX(), posOnScene.GetFloorIntY());
-	}
+	drawBG(posX, posY);
+	drawFG(posX, posY);
 }

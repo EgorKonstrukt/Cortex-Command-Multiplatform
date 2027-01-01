@@ -100,15 +100,46 @@ namespace RTE {
 
 		/// Gets the foreground color bitmap of this SLTerrain.
 		/// @return A pointer to the foreground color bitmap.
-		BITMAP* GetFGColorBitmap() { return m_FGColorLayer->GetBitmap(); m_FGColorLayer->SetUpdated(); }
+		BITMAP* GetFGColorBitmap() { return m_FGColorLayer->GetBitmap(); }
 
 		/// Gets the background color bitmap of this SLTerrain.
 		/// @return A pointer to the background color bitmap.
-		BITMAP* GetBGColorBitmap() { return m_BGColorLayer->GetBitmap(); m_BGColorLayer->SetUpdated(); }
+		BITMAP* GetBGColorBitmap() { return m_BGColorLayer->GetBitmap(); }
 
 		/// Gets the material bitmap of this SLTerrain.
 		/// @return A pointer to the material bitmap.
 		BITMAP* GetMaterialBitmap() { return m_MainBitmap; }
+
+		/// Marks a rectangular region (inclusive bitmap pixel coordinates) of the foreground color layer dirty for GPU upload.
+		void MarkFGColorDirty(int left, int top, int right, int bottom) {
+			if (m_FGColorLayer) {
+				m_FGColorLayer->MarkDirty(left, top, right, bottom);
+			}
+		}
+
+		/// Marks a rectangular region (inclusive bitmap pixel coordinates) of the background color layer dirty for GPU upload.
+		void MarkBGColorDirty(int left, int top, int right, int bottom) {
+			if (m_BGColorLayer) {
+				m_BGColorLayer->MarkDirty(left, top, right, bottom);
+			}
+		}
+
+		/// Marks a rectangular region (inclusive bitmap pixel coordinates) of the material layer dirty for GPU upload.
+		void MarkMaterialDirty(int left, int top, int right, int bottom) { MarkDirty(left, top, right, bottom); }
+
+		/// Marks the whole foreground color layer dirty for GPU upload.
+		void MarkFGColorFullDirty() {
+			if (m_FGColorLayer) {
+				m_FGColorLayer->MarkFullDirty();
+			}
+		}
+
+		/// Marks the whole background color layer dirty for GPU upload.
+		void MarkBGColorFullDirty() {
+			if (m_BGColorLayer) {
+				m_BGColorLayer->MarkFullDirty();
+			}
+		}
 
 		/// Gets a specific pixel from the foreground color bitmap of this.
 		/// @param pixelX The X coordinate of the pixel to get.

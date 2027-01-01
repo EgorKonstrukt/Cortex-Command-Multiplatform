@@ -972,6 +972,7 @@ int Atom::Travel(float travelTime, bool autoTravel) {
 #ifdef DEBUG_BUILD
 				if (m_TrailLength) {
 					putpixel(trailBitmap, intPos[X], intPos[Y], 199);
+					g_SceneMan.MarkMOColorLayerDirty(intPos[X], intPos[Y], intPos[X], intPos[Y]);
 				}
 #endif
 				// Try penetration of the terrain.

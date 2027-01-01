@@ -445,8 +445,22 @@ void SceneMan::RegisterDrawing(const BITMAP* bitmap, int moid, int left, int top
 }
 
 void SceneMan::RegisterDrawing(const BITMAP* bitmap, int moid, const Vector& center, float radius) {
-	if (radius != 0.0F) {
-		RegisterDrawing(bitmap, moid, static_cast<int>(std::floor(center.m_X - radius)), static_cast<int>(std::floor(center.m_Y - radius)), static_cast<int>(std::floor(center.m_X + radius)), static_cast<int>(std::floor(center.m_Y + radius)));
+	// A negative radius would produce a reversed (min > max) rect, so skip it like a zero radius; matches SceneLayer::RegisterDrawing.
+	if (radius <= 0.0F) {
+		return;
+	}
+	RegisterDrawing(bitmap, moid, static_cast<int>(std::floor(center.m_X - radius)), static_cast<int>(std::floor(center.m_Y - radius)), static_cast<int>(std::floor(center.m_X + radius)), static_cast<int>(std::floor(center.m_Y + radius)));
+}
+
+void SceneMan::MarkMOColorLayerDirty(int left, int top, int right, int bottom) {
+	if (m_pMOColorLayer) {
+		m_pMOColorLayer->MarkDirty(left, top, right, bottom);
+	}
+}
+
+void SceneMan::MarkMOColorLayerFullDirty() {
+	if (m_pMOColorLayer) {
+		m_pMOColorLayer->MarkFullDirty();
 	}
 }
 
@@ -691,6 +705,8 @@ bool SceneMan::TryPenetrate(int posX,
 						}
 						_putpixel(pFGColor, posX, testY, g_MaskColor);
 						_putpixel(pMaterial, posX, testY, g_MaterialAir);
+						m_pCurrentScene->GetTerrain()->MarkFGColorDirty(posX, testY, posX, testY);
+						m_pCurrentScene->GetTerrain()->MarkMaterialDirty(posX, testY, posX, testY);
 					} else {
 						break;
 					}
@@ -991,6 +1007,7 @@ bool SceneMan::RevealUnseen(const int posX, const int posY, const int team) {
 			m_pCurrentScene->GetSeenPixels(team).push_back(Vector(scaledX, scaledY));
 			// Clear to key color that pixel on the map so it won't be detected as unseen again
 			putpixel(pUnseenLayer->GetBitmap(), scaledX, scaledY, g_MaskColor);
+			pUnseenLayer->MarkDirty(scaledX, scaledY, scaledX, scaledY);
 			// Play the reveal sound, if there's not too many already revealed this frame
 			if (g_SettingsMan.BlipOnRevealUnseen() && m_pUnseenRevealSound && m_pCurrentScene->GetSeenPixels(team).size() < 5)
 				m_pUnseenRevealSound->Play(Vector(posX, posY));
@@ -1019,6 +1036,7 @@ bool SceneMan::RestoreUnseen(const int posX, const int posY, const int team) {
 		if (pixel != g_BlackColor && pixel != -1) {
 			// Restore that pixel on the map so it won't be detected as seen again
 			putpixel(pUnseenLayer->GetBitmap(), scaledX, scaledY, g_BlackColor);
+			pUnseenLayer->MarkDirty(scaledX, scaledY, scaledX, scaledY);
 			// Show that we actually restored a seen pixel
 			return true;
 		}
@@ -1043,6 +1061,7 @@ void SceneMan::RevealUnseenBox(const int posX, const int posY, const int width, 
 
 		// Fill the box
 		rectfill(pUnseenLayer->GetBitmap(), scaledX, scaledY, scaledX + scaledW, scaledY + scaledH, g_MaskColor);
+		pUnseenLayer->MarkDirty(scaledX, scaledY, scaledX + scaledW, scaledY + scaledH);
 	}
 }
 
@@ -1062,6 +1081,7 @@ void SceneMan::RestoreUnseenBox(const int posX, const int posY, const int width,
 
 		// Fill the box
 		rectfill(pUnseenLayer->GetBitmap(), scaledX, scaledY, scaledX + scaledW, scaledY + scaledH, g_BlackColor);
+		pUnseenLayer->MarkDirty(scaledX, scaledY, scaledX + scaledW, scaledY + scaledH);
 	}
 }
 
@@ -1678,7 +1698,7 @@ bool SceneMan::CastStrengthRay(const Vector& start, const Vector& ray, float str
 	const bool wrapY = m_pCurrentScene && m_pCurrentScene->WrapsY();
 	const bool drawRayCastDebug = m_pDebugLayer && m_DrawRayCastVisualizations;
 	const std::array<float, c_PaletteEntriesNumber>& materialIntegrity = GetMaterialIntegrityCache();
-	(void) wrap;
+	(void)wrap;
 
 	/////////////////////////////////////////////////////
 	// Bresenham's line drawing algorithm preparation
@@ -1924,13 +1944,13 @@ MOID SceneMan::CastMORay(const Vector& start, const Vector& ray, const std::vect
 
 			// Loop through ignored MOIDs to see if the one we found is ignored
 			bool ignoredMOIDHit = false;
-			for (auto ignoredMOID : ignoreMOIDs) {
+			for (auto ignoredMOID: ignoreMOIDs) {
 				if (hitMOID == ignoredMOID || g_MovableMan.GetRootMOID(hitMOID) == ignoredMOID) {
 					ignoredMOIDHit = true;
 					break;
 				}
 			}
-			
+
 			if (hitMOID != g_NoMOID && !ignoredMOIDHit) {
 				// Save last ray pos
 				s_LastRayHitPos.SetXY(intPos[X], intPos[Y]);
@@ -2052,7 +2072,7 @@ bool SceneMan::CastFindMORay(const Vector& start, const Vector& ray, MOID target
 	return false;
 }
 
-const std::vector<MovableObject*>*  SceneMan::CastAllMOsRay(const Vector& start, const Vector& ray, const std::vector<MOID>& ignoreMOIDs, int ignoreTeam, unsigned char ignoreMaterial, bool ignoreAllTerrain, int skip) const {
+const std::vector<MovableObject*>* SceneMan::CastAllMOsRay(const Vector& start, const Vector& ray, const std::vector<MOID>& ignoreMOIDs, int ignoreTeam, unsigned char ignoreMaterial, bool ignoreAllTerrain, int skip) const {
 	PROFILE_SCOPE("SceneMan CastAllMOsRay");
 	std::vector<MovableObject*>* vectorForLua = new std::vector<MovableObject*>();
 
@@ -2116,15 +2136,15 @@ const std::vector<MovableObject*>*  SceneMan::CastAllMOsRay(const Vector& start,
 
 			// Scene wrapping, if necessary
 			g_SceneMan.WrapPosition(intPos[X], intPos[Y]);
-				
+
 			// Detect MOs
 			std::vector<MovableObject*> hitMOs;
 			hitMOs = partitionGrid.GetMOsAtPosition(intPos[X], intPos[Y], ignoreTeam, false);
 
 			// Loop through the gotten MOs and check if we're ignoring their IDs - if not, put them onto our return vector
-			for (MovableObject* mo : hitMOs) {
+			for (MovableObject* mo: hitMOs) {
 				MOID moid = mo->GetID();
-				for (auto ignoredMOID : ignoreMOIDs) {
+				for (auto ignoredMOID: ignoreMOIDs) {
 					if (moid != ignoredMOID && g_MovableMan.GetRootMOID(moid) != ignoredMOID) {
 						// Save last ray pos
 						s_LastRayHitPos.SetXY(intPos[X], intPos[Y]);
@@ -2225,7 +2245,7 @@ float SceneMan::CastObstacleRay(const Vector& start, const Vector& ray, Vector& 
 
 			// Loop through ignored MOIDs to see if the one we found is ignored
 			bool ignoredMOIDHit = false;
-			for (auto ignoredMOID : ignoreMOIDs) {
+			for (auto ignoredMOID: ignoreMOIDs) {
 				if (checkMOID == ignoredMOID || g_MovableMan.GetRootMOID(checkMOID) == ignoredMOID) {
 					ignoredMOIDHit = true;
 					break;

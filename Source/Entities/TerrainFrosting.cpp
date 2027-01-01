@@ -1,6 +1,8 @@
 #include "TerrainFrosting.h"
 #include "SLTerrain.h"
 
+#include <algorithm>
+
 using namespace RTE;
 
 const std::string TerrainFrosting::c_ClassName = "TerrainFrosting";
@@ -45,6 +47,10 @@ void TerrainFrosting::FrostTerrain(SLTerrain* terrain) const {
 	bool targetMatFound = false;
 	bool applyingFrosting = false;
 	int appliedThickness = 0;
+	int dirtyMinX = matBitmap->w;
+	int dirtyMaxX = -1;
+	int dirtyMinY = matBitmap->h;
+	int dirtyMaxY = -1;
 
 	for (int xPos = 0; xPos < matBitmap->w; ++xPos) {
 		int thicknessGoal = RandomNum(m_MinThickness, m_MaxThickness);
@@ -62,10 +68,18 @@ void TerrainFrosting::FrostTerrain(SLTerrain* terrain) const {
 			if (applyingFrosting && (materialCheckPixel == MaterialColorKeys::g_MaterialAir || !m_InAirOnly) && appliedThickness <= thicknessGoal) {
 				_putpixel(fgColorBitmap, xPos, yPos, frostingTexture ? _getpixel(frostingTexture, xPos % frostingTexture->w, yPos % frostingTexture->h) : m_FrostingMaterial.GetColor().GetIndex());
 				_putpixel(matBitmap, xPos, yPos, m_FrostingMaterial.GetIndex());
+				dirtyMinX = std::min(dirtyMinX, xPos);
+				dirtyMaxX = std::max(dirtyMaxX, xPos);
+				dirtyMinY = std::min(dirtyMinY, yPos);
+				dirtyMaxY = std::max(dirtyMaxY, yPos);
 				appliedThickness++;
 			} else {
 				applyingFrosting = false;
 			}
 		}
+	}
+	if (dirtyMaxX >= dirtyMinX) {
+		terrain->MarkFGColorDirty(dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY);
+		terrain->MarkMaterialDirty(dirtyMinX, dirtyMinY, dirtyMaxX, dirtyMaxY);
 	}
 }

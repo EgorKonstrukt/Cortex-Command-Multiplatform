@@ -9,6 +9,8 @@
 
 #include "tracy/Tracy.hpp"
 
+#include <algorithm>
+
 using namespace RTE;
 
 ConcreteClassInfo(AtomGroup, Entity, 500);
@@ -500,7 +502,12 @@ float AtomGroup::Travel(Vector& position, Vector& velocity, Matrix& rotation, fl
 					// TODO: Remove this once AtomGroup drawing in Material layer draw mode is implemented.
 					Vector tPos = atom->GetCurrentPos();
 					Vector tNorm = m_OwnerMOSR->RotateOffset(atom->GetNormal()) * 7;
-					line(g_SceneMan.GetMOColorBitmap(), tPos.GetFloorIntX(), tPos.GetFloorIntY(), tPos.GetFloorIntX() + tNorm.GetFloorIntX(), tPos.GetFloorIntY() + tNorm.GetFloorIntY(), 244);
+					int lineStartX = tPos.GetFloorIntX();
+					int lineStartY = tPos.GetFloorIntY();
+					int lineEndX = lineStartX + tNorm.GetFloorIntX();
+					int lineEndY = lineStartY + tNorm.GetFloorIntY();
+					line(g_SceneMan.GetMOColorBitmap(), lineStartX, lineStartY, lineEndX, lineEndY, 244);
+					g_SceneMan.MarkMOColorLayerDirty(std::min(lineStartX, lineEndX), std::min(lineStartY, lineEndY), std::max(lineStartX, lineEndX), std::max(lineStartY, lineEndY));
 					// Draw the positions of the hit points on screen for easy debugging.
 					// putpixel(g_SceneMan.GetMOColorBitmap(), tPos.GetFloorIntX(), tPos.GetFloorIntY(), 5);
 #endif
@@ -1323,8 +1330,8 @@ bool AtomGroup::PushAsLimb(const Vector& jointPos, const float limbRadius, const
 	// Todo, right now this doesn't really work well. Need to investigate
 	/*Vector limbRange = m_LimbPos - adjustedJointPos;
 	if (limbRange.MagnitudeIsGreaterThan(limbRadius)) {
-		limbRange.SetMagnitude(limbRadius);
-		m_LimbPos = jointPos + limbRange;
+	    limbRange.SetMagnitude(limbRadius);
+	    m_LimbPos = jointPos + limbRange;
 	}*/
 
 	if (pushImpulse.GetLargest() > 10000.0F) {
@@ -1333,7 +1340,7 @@ bool AtomGroup::PushAsLimb(const Vector& jointPos, const float limbRadius, const
 
 	if (Actor* owner = dynamic_cast<Actor*>(m_OwnerMOSR)) {
 		bool againstTravelDirection = !owner->GetController()->IsState(BODY_JUMP) && /*owner->EstimateJumpHeight() > 0.0F && // little inefficient for now*/
-		                              ((owner->GetController()->IsState(MOVE_LEFT)  && pushImpulse.m_X > 0.0F) ||
+		                              ((owner->GetController()->IsState(MOVE_LEFT) && pushImpulse.m_X > 0.0F) ||
 		                               (owner->GetController()->IsState(MOVE_RIGHT) && pushImpulse.m_X < 0.0F));
 		if (againstTravelDirection) {
 			// Filter some of our impulse out. We're pushing against an obstacle, but we don't want to kick backwards!
@@ -1342,7 +1349,7 @@ bool AtomGroup::PushAsLimb(const Vector& jointPos, const float limbRadius, const
 			if (!owner->GetController()->IsState(BODY_PRONE) && !owner->GetController()->IsState(MOVE_DOWN)) {
 				// Translate it into to upwards motion to step over what we're walking into instead ;)
 				// Disabled just now.. causes us to jump up at high speeds
-				//pushImpulse.m_Y -= std::abs(pushImpulse.m_X * (1.0F - againstIntendedDirectionMultiplier));
+				// pushImpulse.m_Y -= std::abs(pushImpulse.m_X * (1.0F - againstIntendedDirectionMultiplier));
 			}
 
 			pushImpulse.m_X *= againstIntendedDirectionMultiplier;

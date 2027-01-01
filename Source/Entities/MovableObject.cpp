@@ -1143,24 +1143,59 @@ bool MovableObject::DrawToTerrain(SLTerrain* terrain) {
 		BITMAP* tempBitmap = g_SceneMan.GetIntermediateBitmapForSettlingIntoTerrain(static_cast<int>(GetDiameter()));
 		Vector tempBitmapPos = m_Pos.GetFloored() - Vector(static_cast<float>(tempBitmap->w) / 2, static_cast<float>(tempBitmap->w) / 2);
 
+		auto markWrappedDestination = [&](bool markForeground) {
+			const int bitmapWidth = tempBitmap->w;
+			const int bitmapHeight = tempBitmap->h;
+			const int sceneWidth = g_SceneMan.GetSceneWidth();
+			const int sceneHeight = g_SceneMan.GetSceneHeight();
+			const int posX = tempBitmapPos.GetFloorIntX();
+			const int posY = tempBitmapPos.GetFloorIntY();
+			auto mark = [&](int x, int y) {
+				if (markForeground) {
+					terrain->MarkFGColorDirty(x, y, x + bitmapWidth - 1, y + bitmapHeight - 1);
+				} else {
+					terrain->MarkMaterialDirty(x, y, x + bitmapWidth - 1, y + bitmapHeight - 1);
+				}
+			};
+			mark(posX, posY);
+			if (g_SceneMan.SceneWrapsX()) {
+				if (posX < 0) {
+					mark(posX + sceneWidth, posY);
+				} else if (posX + bitmapWidth > sceneWidth) {
+					mark(posX - sceneWidth, posY);
+				}
+			}
+			if (g_SceneMan.SceneWrapsY()) {
+				if (posY < 0) {
+					mark(posX, posY + sceneHeight);
+				} else if (posY + bitmapHeight > sceneHeight) {
+					mark(posX, posY - sceneHeight);
+				}
+			}
+		};
+
 		clear_bitmap(tempBitmap);
 		// Draw the object to the temp bitmap, then draw the foreground layer on top of it, then draw it to the foreground layer.
 		Draw(tempBitmap, tempBitmapPos, DrawMode::g_DrawColor, true);
 		wrappedMaskedBlit(terrain->GetFGColorBitmap(), tempBitmap, tempBitmapPos, false);
 		wrappedMaskedBlit(terrain->GetFGColorBitmap(), tempBitmap, tempBitmapPos, true);
+		markWrappedDestination(true);
 
 		clear_bitmap(tempBitmap);
 		// Draw the object to the temp bitmap, then draw the material layer on top of it, then draw it to the material layer.
 		Draw(tempBitmap, tempBitmapPos, DrawMode::g_DrawMaterial, true);
 		wrappedMaskedBlit(terrain->GetMaterialBitmap(), tempBitmap, tempBitmapPos, false);
 		wrappedMaskedBlit(terrain->GetMaterialBitmap(), tempBitmap, tempBitmapPos, true);
+		markWrappedDestination(false);
 
 		terrain->AddUpdatedMaterialArea(Box(tempBitmapPos, static_cast<float>(tempBitmap->w), static_cast<float>(tempBitmap->h)));
 	} else {
 		Draw(terrain->GetFGColorBitmap(), Vector(), DrawMode::g_DrawColor, true);
+		terrain->MarkFGColorDirty(m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY(), m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY());
 		Material const* terrMat = g_SceneMan.GetMaterialFromID(g_SceneMan.GetTerrain()->GetMaterialPixel(m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY()));
 		if (GetMaterial()->GetPriority() > terrMat->GetPriority()) {
 			Draw(terrain->GetMaterialBitmap(), Vector(), DrawMode::g_DrawMaterial, true);
+			terrain->MarkMaterialDirty(m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY(), m_Pos.GetFloorIntX(), m_Pos.GetFloorIntY());
 		}
 	}
 	return true;
