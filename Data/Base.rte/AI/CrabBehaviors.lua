@@ -277,6 +277,10 @@ function CrabBehaviors.ShootTarget(AI, Owner, Abort)
 	local AimPoint = Vector(AI.Target.Pos.X, AI.Target.Pos.Y);
 	local f1, f2 = 0.5, 0.5; -- aim noise filter
 	local openFire = 0;
+	local friendlyBlocked = false;
+	local FriendlyCheckTimer = Timer();
+	FriendlyCheckTimer:SetSimTimeLimitMS(100);
+	FriendlyCheckTimer.ElapsedSimTimeMS = 101; -- prime so the first shot is checked immediately; Reset starts the normal 100ms cadence
 
 	-- spin up asap
 	if Owner.FirearmActivationDelay > 0 then
@@ -364,7 +368,23 @@ function CrabBehaviors.ShootTarget(AI, Owner, Abort)
 		end
 
 		if openFire > 0 then
-			AI.fire = true;
+			-- hold fire if a teammate is in the line of fire or inside the blast radius
+			if FriendlyCheckTimer:IsPastSimTimeLimit() then
+				FriendlyCheckTimer:Reset();
+				local Firearm = Owner.EquippedItem and IsHDFirearm(Owner.EquippedItem) and ToHDFirearm(Owner.EquippedItem);
+				if Firearm then
+					local PrjDat = SharedBehaviors.GetProjectileData(Owner);
+					friendlyBlocked = not SharedBehaviors.IsLineOfFireClear(Owner, Firearm.MuzzlePos, AimPoint) or (PrjDat and PrjDat.blast > 0 and not SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, PrjDat.blast));
+				else
+					friendlyBlocked = false;
+				end
+			end
+			if friendlyBlocked then
+				openFire = 0;
+				AI.fire = false;
+			else
+				AI.fire = true;
+			end
 		else
 			AI.fire = false;
 		end
@@ -397,6 +417,8 @@ function CrabBehaviors.ShootTarget(AI, Owner, Abort)
 								AI.Target = ClosestEnemy;
 								AI.TargetOffset = Vector();
 								AimPoint = AimPoint * 0.3 + AI.Target.Pos * 0.7;
+								friendlyBlocked = false; -- check the new target fresh
+								FriendlyCheckTimer.ElapsedSimTimeMS = 101; -- re-check friendlies on the new target right away
 							end
 						end
 					end

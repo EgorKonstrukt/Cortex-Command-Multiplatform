@@ -247,6 +247,46 @@ Notes:
   errors. Known gaps: the `NativeTurretAI` fixes were verified statically only (no runtime
   exercise), and the pre-existing BOMB-mode delivery gap remains.
 
+### Follow-up: safer peacetime engineering and crab/turret fire discipline
+
+- **Peacetime Engineer trigger (`NativeHumanAI.lua`)**: peacetime fortification now also requires
+  no active or pending GoTo (`not self.GoToBehavior`, `not self.NextGoTo`), no enemy within
+  300 px (`MovableMan:GetClosestEnemyActor(Owner.Team, Owner.Pos, 300, Vector())`), and no recent
+  target memory (`not self.LastTargetPos or self.LastTargetPosTimer:IsPastSimTimeLimit()`, 8 s).
+  The cheap memory check runs before the enemy scan. When the build trigger fires it aborts any
+  active GoTo (unchanged) and clears `NextGoTo`, `NextGoToName`, and `NextGoToCleanup`; a pending
+  unstarted GoTo coroutine is simply unreferenced, so Engineer and GoTo cannot start together.
+  Damage-gated building is unchanged for any role/mode, including Brains, and the explanatory
+  comment in the trigger was clarified.
+- **Crab/turret friendly-fire parity (`CrabBehaviors.ShootTarget`)**: uses the same persistent
+  friendly-fire hold as human AI: a 100 ms `FriendlyCheckTimer` is primed
+  (`ElapsedSimTimeMS = 101`) so the first firing frame is checked immediately, the result persists
+  in `friendlyBlocked`, and checks call `SharedBehaviors.IsLineOfFireClear(Owner, Firearm.MuzzlePos, AimPoint)`
+  and, when `SharedBehaviors.GetProjectileData` reports a blast radius,
+  `SharedBehaviors.IsBlastAreaClear(Owner, AimPoint, PrjDat.blast)`. While blocked, `openFire` and
+  `AI.fire` are zeroed every frame; the weapon is guarded with
+  `Owner.EquippedItem and IsHDFirearm(Owner.EquippedItem) and ToHDFirearm(Owner.EquippedItem)`.
+  Reacquiring a new target resets `friendlyBlocked` and re-primes the timer; the existing
+  `openFire = openFire - 1` behavior is retained. `ShootArea` remains unguarded (follow-up).
+- **Empty-magazine guard (`SharedBehaviors.GetProjectileData`)**: sets `PrjDat.MagazineName`
+  whenever a magazine is attached, reads `Round = Weapon.Magazine.NextRound`, and only reads
+  `Projectile = Round.NextParticle` when `Round` exists. An empty magazine (`NextRound` nil) or nil
+  round falls through to the existing default values instead of indexing nil.
+- **Verification**: code-reviewer APPROVE after fixes (pending `NextGoTo` race, clarified comment,
+  `IsHDFirearm` guard, `NextRound` nil guard). Gates: `-headless -selftest` 45, default determinism
+  2/2, scripted/windowed determinism 2/2, network selftest 464/464, zero Lua errors. AI Battle A/B
+  seeds 1-10 (`--timeout 420`): 20/20 runs clean with zero errors or timeouts; 9/10 seeds identical
+  baseline vs new (seed 9 differed: baseline 15,537 vs new 4,111 updates due to pre-existing AI
+  Battle nondeterminism; the baseline seed-9 long outlier inflated its mean to 8,600). Final new
+  mean 7,457 / median 3,220.5 updates, deaths 19.1, spawns 16, lower than the pre-fix new build on
+  all measures with no new inflation. Endless War (1 + 3000 updates, clean host, load 9.50 s): wall
+  22.93 s, 3.0761 ms/update (host-dependent); operation counts identical to pre-fix: `Actor
+  Update` 46,629, `MOPixel` 1,344,483, `raycast_total` 3,399,828, `CastTerrainPenetrationRay`
+  238,951, Lua pcall 139,174; zero errors. BunkerBreach 12k smoke exited 0 with zero errors. Known
+  gaps: `NativeTurretAI` runtime behavior is still verified statically only (it shares the guarded
+  `ShootTarget` path); pre-existing AI Battle nondeterminism and the negative-deaths quirk remain
+  unchanged.
+
 ## Tuning knobs
 
 - `SharedBehaviors.CalculateThreatLevel`: the `0.75` range weight, `0.35` firing weight and the

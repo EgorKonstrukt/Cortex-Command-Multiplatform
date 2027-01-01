@@ -1394,9 +1394,11 @@ function SharedBehaviors.GetProjectileData(Owner)
 	if Owner.EquippedItem and IsHDFirearm(Owner.EquippedItem) then
 		Weapon = ToHDFirearm(Owner.EquippedItem);
 		if Weapon.Magazine then
-			Round = Weapon.Magazine.NextRound;
-			Projectile = Round.NextParticle;
 			PrjDat.MagazineName = Weapon.Magazine.PresetName;
+			Round = Weapon.Magazine.NextRound;
+			if Round then
+				Projectile = Round.NextParticle;
+			end
 		end
 	end
 	if Round == nil or Round.IsEmpty then	-- set default values if there is no particle

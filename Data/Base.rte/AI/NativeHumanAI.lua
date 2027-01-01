@@ -625,17 +625,20 @@ function NativeHumanAI:Update(Owner)
 		elseif not (self.Target or self.UnseenTarget) then
 			-- Fortify our position with a Constructor while no target is visible. The enclosing branch
 			-- already guarantees no visible/unseen threat. Two separate triggers share this body:
-			--   * damage build: a damaged actor of any role (including Brains) may build once its
-			--     DefenseTimer elapses, matching baseline fortification behavior.
-			--   * peacetime build: an undamaged defending actor (Sentry/Patrol, never Brains) may build
-			--     once its slower PeacetimeTimer elapses, so defenses still appear more often than the
-			--     damage-only baseline. Generic idle actors and BRAINHUNT/GOLDDIG modes never build here
-			--     (Constructor.lua already auto-builds while mining in GoldDig mode).
+			--   * damage build: applies to any role/mode (including Brains) when damaged below
+			--     ENGINEER_BUILD_DAMAGE_RATIO and the DefenseTimer elapses.
+			--   * peacetime build: restricted to undamaged non-Brain Sentry/Patrol actors, with no
+			--     active or pending GoTo, no enemy within 300 px, and no recent target memory
+			--     (8 s LastTargetPosTimer elapsed or LastTargetPos nil); paced by PeacetimeTimer.
+			-- Generic idle actors and BRAINHUNT/GOLDDIG modes never peacetime build here
+			-- (Constructor.lua already auto-builds while mining in GoldDig mode).
 			if not self.NextBehavior and not self.flying and Owner:HasObjectInGroup("Tools - Constructors") then
 				local damaged = Owner.Health < Owner.MaxHealth * ENGINEER_BUILD_DAMAGE_RATIO;
 				local peacetimeDefender = not Owner:HasObjectInGroup("Brains") and (Owner.AIMode == Actor.AIMODE_SENTRY or Owner.AIMode == Actor.AIMODE_PATROL);
 				local damageBuild = damaged and self.DefenseTimer:IsPastSimTimeLimit();
-				local peacetimeBuild = not damaged and peacetimeDefender and self.PeacetimeTimer:IsPastSimTimeLimit();
+				local peacetimeBuild = not damaged and peacetimeDefender and not self.GoToBehavior and not self.NextGoTo and self.PeacetimeTimer:IsPastSimTimeLimit() and
+					(not self.LastTargetPos or self.LastTargetPosTimer:IsPastSimTimeLimit()) and
+					not MovableMan:GetClosestEnemyActor(Owner.Team, Owner.Pos, 300, Vector());
 				if damageBuild or peacetimeBuild then
 					-- Abort any GoTo behavior so it does not fight the Engineer behavior over movement state.
 					if self.GoToBehavior then
@@ -646,6 +649,12 @@ function NativeHumanAI:Update(Owner)
 							self.GoToCleanup(self);
 							self.GoToCleanup = nil;
 						end
+					end
+					-- Drop any pending queued GoTo so it cannot start after the build begins.
+					if self.NextGoTo then
+						self.NextGoTo = nil;
+						self.NextGoToName = nil;
+						self.NextGoToCleanup = nil;
 					end
 					if damageBuild then
 						self.DefenseTimer:SetSimTimeLimitMS(math.random(ENGINEER_DAMAGE_COOLDOWN_MIN_MS, ENGINEER_DAMAGE_COOLDOWN_MAX_MS));
