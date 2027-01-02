@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Fixed the Lua async GC worker finalizer race: Lua-owned C++ objects are now deleted on the main thread after the GC wait instead of running engine-touching destructors on worker threads; `GetAndLockFreeScriptState` blocks instead of asserting if a GC step briefly holds a state.
 - Fixed Scenario Activity team-tech selection cascading to Browncoats (`Endless War`, AI Battle): the config box now keeps a separate selected index, breaks on the first matching module, and falls back to the first item when no match exists.
+- Fixed the windowed multiplayer start crash when the game loop drew before an Activity/Scene loaded: `RunGameLoop`, `FrameMan::Draw`, and `CameraMan::Update` now skip drawing until an activity and scene terrain exist.
+- Fixed real-client lockstep input capture to read live hardware mouse/keyboard/gamepad state during forced capture (RAII-restored flag, mouse buttons honored in injected mode) instead of capturing the last applied input bundle.
 
 ## [7.1.0] - 2026-12-31
 

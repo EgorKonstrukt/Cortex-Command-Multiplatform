@@ -1318,9 +1318,13 @@ void RunGameLoop() {
 
 		if (!System::IsInHeadlessMode()) {
 			PROFILE_SCOPE("Draw Frame");
-			g_FrameMan.Draw();
-			g_WindowMan.DrawPostProcessBuffer();
-			g_WindowMan.UploadFrame();
+			// A windowed network start can loop here before the start barrier launches an Activity/Scene;
+			// skip drawing into an unloaded scene while net polling keeps running on the cleared window.
+			if (g_ActivityMan.IsInActivity() && g_SceneMan.GetScene() != nullptr) {
+				g_FrameMan.Draw();
+				g_WindowMan.DrawPostProcessBuffer();
+				g_WindowMan.UploadFrame();
+			}
 		}
 
 		drawTotalTime = g_TimerMan.GetAbsoluteTime() - drawStartTime;

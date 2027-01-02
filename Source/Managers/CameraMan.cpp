@@ -294,7 +294,11 @@ void CameraMan::AddScreenShake(float magnitude, const Vector& position) {
 
 void CameraMan::Update(int screenId) {
 	Screen& screen = m_Screens[screenId];
-	const SLTerrain* terrain = g_SceneMan.GetScene()->GetTerrain();
+	Scene* currentScene = g_SceneMan.GetScene();
+	if (!currentScene || !currentScene->GetTerrain() || !g_ActivityMan.GetActivity()) {
+		return;
+	}
+	const SLTerrain* terrain = currentScene->GetTerrain();
 
 	if (g_TimerMan.DrawnSimUpdate()) {
 		// Adjust for wrapping if the scroll target jumped a seam this frame, as reported by whatever screen set it (the scroll target) this frame. This is to avoid big, scene-wide jumps in scrolling when traversing the seam.

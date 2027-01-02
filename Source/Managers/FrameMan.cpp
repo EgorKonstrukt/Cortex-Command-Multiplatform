@@ -1051,6 +1051,12 @@ void FrameMan::Draw() {
 	TracyGpuZone("FrameMan::Draw");
 	PROFILE_SCOPE("FrameMan Draw");
 
+	// Drawing requires a loaded Scene and an active Activity (CameraMan, SceneMan, and DrawScreenText assume both).
+	Scene* currentScene = g_SceneMan.GetScene();
+	if (!currentScene || !currentScene->GetTerrain() || !g_ActivityMan.GetActivity()) {
+		return;
+	}
+
 	// rlSetShader(rlGetShaderIdDefault(), rlGetShaderLocsDefault());
 	const Entity* backgroundShaderPreset = g_PresetMan.GetEntityPreset("Shader", "Background");
 	if (!m_BackgroundShader || m_BackgroundShaderSource != backgroundShaderPreset) {

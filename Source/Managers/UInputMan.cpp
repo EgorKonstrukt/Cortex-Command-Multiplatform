@@ -412,14 +412,21 @@ void UInputMan::CaptureLocalInputFrameForSlot(int player, PlayerInputFrame& outF
 	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
 		return;
 	}
-	const bool previousForce = m_ForceHardwareCapture;
 	const PlayerInputFrame previousCaptured = m_CapturedLocalInputFrames[Players::PlayerOne];
-	m_ForceHardwareCapture = true;
+	// Forces IsInputFrameSourceInjected() false for the duration of the capture so every simulation input getter
+	// (GetInputElementState and the keyboard/mouse/gamepad helpers it calls) reads hardware instead of injected frames.
+	struct ForceHardwareCaptureGuard {
+		bool& flag;
+		const bool previous;
+		explicit ForceHardwareCaptureGuard(bool& flagRef) :
+		    flag(flagRef), previous(flagRef) { flagRef = true; }
+		~ForceHardwareCaptureGuard() { flag = previous; }
+	};
+	const ForceHardwareCaptureGuard forceHardwareCaptureGuard(m_ForceHardwareCapture);
 	// Local hardware uses the stable PlayerOne control scheme regardless of the assigned logical slot.
 	CaptureLocalInputFrameInternal(Players::PlayerOne);
 	outFrame = m_CapturedLocalInputFrames[Players::PlayerOne];
 	m_CapturedLocalInputFrames[Players::PlayerOne] = previousCaptured;
-	m_ForceHardwareCapture = previousForce;
 }
 
 bool UInputMan::ApplyLockstepOrderedBundle(uint32_t tick, const std::array<PlayerInputFrame, Players::MaxPlayerCount>& frames, uint16_t slotMask) {
@@ -1248,7 +1255,8 @@ bool UInputMan::GetInputElementState(int whichPlayer, int whichElement, InputSta
 				trapMouse = mouse->second.relativeMode;
 			}
 		}
-		if (trapMouse) {
+		// Forced local hardware capture reads mouse buttons even though entering injected mode cleared m_TrapMousePos.
+		if (trapMouse || m_ForceHardwareCapture) {
 			elementState = GetMouseButtonState(whichPlayer, element->GetMouseButton(), whichState);
 		}
 	}
