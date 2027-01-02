@@ -283,6 +283,20 @@ static bool s_NetActivityStartFailed = false;
 static bool s_NetCancelRequested = false;
 
 /// <summary>
+/// Which input opened the local network match pause menu overlay and must be released before the overlay processes input.
+/// </summary>
+enum class NetPauseMenuOpeningInput : uint8_t {
+	None = 0,
+	Escape = 1,
+	GamepadButton = 2
+};
+static bool s_NetPauseMenuOpen = false;
+static NetPauseMenuOpeningInput s_NetPauseMenuOpeningInput = NetPauseMenuOpeningInput::None;
+static SDL_JoystickID s_NetPauseMenuOpeningGamepadID = 0;
+static int s_NetPauseMenuOpeningGamepadButton = -1;
+static uint64_t s_NetPauseMenuBackInputSuppressUntilMs = 0;
+
+/// <summary>
 /// Parses a bounded unsigned integer command-line value.
 /// </summary>
 static bool ParseUnsignedArgument(const std::string& text, uint32_t minValue, uint32_t maxValue, uint32_t& outValue) {
@@ -895,6 +909,65 @@ static void PollNetConfirmationTimeout() {
 }
 
 /// <summary>
+/// Closes the local network pause menu overlay and clears its opening-input guard state.
+/// </summary>
+static void CloseNetPauseMenuOverlay() {
+	if (s_NetPauseMenuOpen || g_MenuMan.IsNetPauseOverlayOpen()) {
+		g_MenuMan.CloseNetPauseOverlay();
+	}
+	s_NetPauseMenuOpen = false;
+	s_NetPauseMenuOpeningInput = NetPauseMenuOpeningInput::None;
+	s_NetPauseMenuOpeningGamepadButton = -1;
+	s_NetPauseMenuBackInputSuppressUntilMs = 0;
+}
+
+/// <summary>
+/// Whether the local network match pause overlay can be opened (net match running or paused, not a replay, not in menus, in an activity).
+/// </summary>
+static bool CanOpenNetPauseMenuOverlay() {
+	return g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsReplayActive() && !g_MenuMan.GetIsInMenuScreen() && g_ActivityMan.IsInActivity() && (g_MultiplayerMan.IsMatchRunning() || g_MultiplayerMan.IsMatchPaused());
+}
+
+/// <summary>
+/// Opens the local network pause overlay and remembers the input that opened it so it can be released before the menu consumes input.
+/// </summary>
+static void OpenNetPauseMenuOverlay(NetPauseMenuOpeningInput openingInput, SDL_JoystickID gamepadID, int gamepadButton) {
+	ClearNetConfirmation();
+	s_NetPauseMenuOpeningInput = openingInput;
+	s_NetPauseMenuOpeningGamepadID = gamepadID;
+	s_NetPauseMenuOpeningGamepadButton = gamepadButton;
+	g_MenuMan.OpenNetPauseOverlay();
+	s_NetPauseMenuOpen = g_MenuMan.IsNetPauseOverlayOpen();
+	if (!s_NetPauseMenuOpen) {
+		s_NetPauseMenuOpeningInput = NetPauseMenuOpeningInput::None;
+		s_NetPauseMenuOpeningGamepadButton = -1;
+		s_NetPauseMenuBackInputSuppressUntilMs = 0;
+	} else {
+		// Fallback release for the ESC/back suppression in case the opening key state never clears (keyboard unplug, focus loss).
+		s_NetPauseMenuBackInputSuppressUntilMs = RTE::NetLog::GetMonotonicMs() + 1000ULL;
+	}
+}
+
+/// <summary>
+/// Whether the input that opened the network pause overlay is still held so ESC/back close handling stays suppressed
+/// until it is released (or the fallback timeout/mouse press releases it).
+/// Must be called while UInputMan hardware forcing is enabled.
+/// </summary>
+static bool IsNetPauseMenuOpeningInputHeld() {
+	switch (s_NetPauseMenuOpeningInput) {
+		case NetPauseMenuOpeningInput::Escape:
+			return g_UInputMan.KeyHeld(SDLK_ESCAPE);
+		case NetPauseMenuOpeningInput::GamepadButton:
+			if (SDL_Gamepad* gamepad = SDL_GetGamepadFromID(s_NetPauseMenuOpeningGamepadID)) {
+				return SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(s_NetPauseMenuOpeningGamepadButton));
+			}
+			return false;
+		default:
+			return false;
+	}
+}
+
+/// <summary>
 /// Polls the SDL event queue and passes events to be handled by the relevant managers.
 /// </summary>
 void PollSDLEvents() {
@@ -910,13 +983,8 @@ void PollSDLEvents() {
 			case SDL_EVENT_KEY_DOWN:
 				if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
-				} else if (sdlEvent.key.key == SDLK_ESCAPE && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive()) {
-					ClearNetConfirmation();
-					if (g_MultiplayerMan.IsMatchPaused()) {
-						g_MultiplayerMan.RequestHostResume();
-					} else {
-						g_MultiplayerMan.RequestHostPause();
-					}
+				} else if (!sdlEvent.key.repeat && sdlEvent.key.key == SDLK_ESCAPE && !s_NetPauseMenuOpen && CanOpenNetPauseMenuOverlay()) {
+					OpenNetPauseMenuOverlay(NetPauseMenuOpeningInput::Escape, 0, -1);
 				} else if (!sdlEvent.key.repeat && sdlEvent.key.key == SDLK_F8 && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive() && !g_MenuMan.GetIsInMenuScreen()) {
 					HandleNetConfirmAction(NetConfirmAction::Surrender);
 				} else if (!sdlEvent.key.repeat && sdlEvent.key.key == SDLK_F9 && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive() && !g_MenuMan.GetIsInMenuScreen()) {
@@ -927,12 +995,8 @@ void PollSDLEvents() {
 			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 				if (sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && g_MultiplayerMan.IsNetRequested() && !g_MultiplayerMan.IsMatchRunning() && !g_MenuMan.GetIsInMenuScreen()) {
 					s_NetCancelRequested = true;
-				} else if ((sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_START) && g_MultiplayerMan.IsNetRequested() && g_MultiplayerMan.IsMatchRunning() && !g_MultiplayerMan.IsReplayActive()) {
-					if (g_MultiplayerMan.IsMatchPaused()) {
-						g_MultiplayerMan.RequestHostResume();
-					} else {
-						g_MultiplayerMan.RequestHostPause();
-					}
+				} else if ((sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || sdlEvent.gbutton.button == SDL_GAMEPAD_BUTTON_START) && !s_NetPauseMenuOpen && CanOpenNetPauseMenuOverlay()) {
+					OpenNetPauseMenuOverlay(NetPauseMenuOpeningInput::GamepadButton, sdlEvent.gbutton.which, static_cast<int>(sdlEvent.gbutton.button));
 				}
 				g_UInputMan.HandleInputEvent(sdlEvent);
 				break;
@@ -1195,6 +1259,45 @@ void RunGameLoop() {
 			break;
 		}
 
+		if (s_NetPauseMenuOpen) {
+			// The lockstep simulation reads injected frames, so the local overlay temporarily forces hardware input reads for
+			// the GUI update only and restores the previous flag before any simulation tick runs (RAII covers early exits).
+			struct ForceHardwareCaptureGuard {
+				UInputMan& inputMan;
+				const bool previous;
+				explicit ForceHardwareCaptureGuard(UInputMan& inputManRef) :
+				    inputMan(inputManRef), previous(inputManRef.IsForceHardwareCapture()) { inputMan.SetForceHardwareCapture(true); }
+				~ForceHardwareCaptureGuard() { inputMan.SetForceHardwareCapture(previous); }
+			};
+			const ForceHardwareCaptureGuard forceHardwareCaptureGuard(g_UInputMan);
+
+			if (g_MenuMan.IsNetPauseOverlayOpen()) {
+				const uint64_t nowMs = RTE::NetLog::GetMonotonicMs();
+				const bool openingInputHeld = IsNetPauseMenuOpeningInputHeld();
+				const bool suppressExpired = nowMs >= s_NetPauseMenuBackInputSuppressUntilMs;
+				const bool mouseButtonPressed = g_UInputMan.AnyMouseButtonPress();
+				if (!openingInputHeld || suppressExpired || mouseButtonPressed) {
+					g_MenuMan.SetNetPauseOverlayBackInputSuppressed(false);
+					s_NetPauseMenuOpeningInput = NetPauseMenuOpeningInput::None;
+					s_NetPauseMenuOpeningGamepadButton = -1;
+				}
+#ifdef __ANDROID__
+				// Keep the touch pointer layer updated even when the host-paused match runs no simulation tick.
+				g_UInputMan.UpdateMenuTouchControls();
+#endif
+				g_MenuMan.UpdateNetPauseOverlay();
+			}
+			// GUI input ran first; consume hardware edge flags for this overlay frame even when no simulation tick runs
+			// (host-paused or merge of frames), so ESC/wheel/text/mouse edges do not accumulate or cascade.
+			g_UInputMan.EndFrame();
+			if (!g_MenuMan.IsNetPauseOverlayOpen()) {
+				s_NetPauseMenuOpen = false;
+				s_NetPauseMenuOpeningInput = NetPauseMenuOpeningInput::None;
+				s_NetPauseMenuOpeningGamepadButton = -1;
+				s_NetPauseMenuBackInputSuppressUntilMs = 0;
+			}
+		}
+
 		// Simulation update, as many times as the fixed update step allows in the span since last frame draw.
 		while (g_TimerMan.TimeForSimUpdate()) {
 			if (netMode) {
@@ -1290,6 +1393,9 @@ void RunGameLoop() {
 			}
 
 			if (!g_ActivityMan.IsInActivity()) {
+				if (s_NetPauseMenuOpen) {
+					CloseNetPauseMenuOverlay();
+				}
 				g_TimerMan.PauseSim(true);
 
 				if (!g_ActivityMan.ActivitySetToRestart()) {
@@ -1323,6 +1429,9 @@ void RunGameLoop() {
 			if (g_ActivityMan.IsInActivity() && g_SceneMan.GetScene() != nullptr) {
 				g_FrameMan.Draw();
 				g_WindowMan.DrawPostProcessBuffer();
+				if (s_NetPauseMenuOpen) {
+					g_MenuMan.DrawNetPauseOverlay();
+				}
 				g_WindowMan.UploadFrame();
 			}
 		}

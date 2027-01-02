@@ -1128,12 +1128,16 @@ window; does not log payloads/player names) and exits 0 on pass, non-zero with d
   keeps servicing NACK/resend/cached-bundle traffic for a bounded post-End grace (`3 s`, last 32 cached
   bundles rebroadcast every 50 ms) until clients reach the End tick and close, then closes. Host loss
   without End still reports HostLost.
-- Host `RequestMatchAction` issues orders directly; clients send `MatchControlRequest`; `Esc`/Pause in
-  a network match in `Main` requests host pause/resume instead of local-only pause when no replay is
-  active. Surrender/End have a two-press keyboard confirmation in `Main`: `F8` then `F8` within 3 s
-  requests Surrender; `F9` then `F9` requests End; the overlay shows the armed confirmation prompt.
-  Touch/mouse confirmation buttons remain a documented DR-UI-2 follow-up (keyboard path implemented;
-  API + overlay states implemented).
+- Host `RequestMatchAction` issues orders directly; clients send `MatchControlRequest`. In a network match
+  `Esc`/gamepad START/BACK (and Android Back) opens a local pause overlay in `Main` instead of a local
+  Activity pause: the lockstep simulation and networking keep running, the local slot contributes a zeroed
+  `PlayerInputFrame` to its bundles while the overlay is open, and the overlay consumes hardware input
+  edges each frame (so held/wheel/text/mouse edges do not accumulate when no tick runs). The overlay has
+  Resume, Settings, and Pause Match/Resume Match; the latter sends a host pause/resume request through
+  the same `MatchControlRequest`/`MatchControlOrder` path. Surrender/End have a two-press keyboard
+  confirmation in `Main`: `F8` then `F8` within 3 s requests Surrender; `F9` then `F9` requests End; the
+  overlay shows the armed confirmation prompt. Touch/mouse confirmation buttons remain a documented
+  DR-UI-2 follow-up (keyboard path implemented; API + overlay states implemented).
 
 ### 13.6 Input log format and replay (`-net-record-input <path>`, `-net-replay <path>`)
 

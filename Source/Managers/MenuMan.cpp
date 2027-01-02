@@ -28,6 +28,7 @@ using namespace RTE;
 
 void MenuMan::Initialize(bool firstTimeInit) {
 	m_ActiveMenu = ActiveMenu::MenusDisabled;
+	m_NetPauseOverlayOpen = false;
 
 	m_GUIScreen.reset();
 	delete m_LowResGUIScreen;
@@ -276,6 +277,54 @@ void MenuMan::UpdatePauseMenu() const {
 			break;
 		default:
 			break;
+	}
+}
+
+void MenuMan::OpenNetPauseOverlay() {
+	if (m_NetPauseOverlayOpen || !m_PauseMenu || !m_GUIInput) {
+		return;
+	}
+	m_PauseMenu->ConfigureNetOverlay(true);
+	m_ActiveMenu = ActiveMenu::PauseMenuActive;
+	m_IsInMenuScreen = true;
+	m_NetPauseOverlayOpen = true;
+	m_GUIInput->SetKeyJoyMouseCursor(true);
+	m_PauseMenu->EnableOrDisablePauseMenuFeatures();
+}
+
+void MenuMan::UpdateNetPauseOverlay() {
+	if (!m_NetPauseOverlayOpen || !m_PauseMenu) {
+		return;
+	}
+	const PauseMenuGUI::PauseMenuUpdateResult result = m_PauseMenu->Update();
+	if (result == PauseMenuGUI::PauseMenuUpdateResult::ActivityResumed || result == PauseMenuGUI::PauseMenuUpdateResult::BackToMain) {
+		CloseNetPauseOverlay();
+	}
+}
+
+void MenuMan::DrawNetPauseOverlay() {
+	if (!m_NetPauseOverlayOpen || !m_PauseMenu) {
+		return;
+	}
+	ClearHighResMenuFrame();
+	m_PauseMenu->Draw();
+}
+
+void MenuMan::SetNetPauseOverlayBackInputSuppressed(bool suppressed) {
+	if (m_NetPauseOverlayOpen && m_PauseMenu) {
+		m_PauseMenu->SetSuppressBackInput(suppressed);
+	}
+}
+
+void MenuMan::CloseNetPauseOverlay() {
+	if (!m_NetPauseOverlayOpen) {
+		return;
+	}
+	m_NetPauseOverlayOpen = false;
+	m_ActiveMenu = ActiveMenu::MenusDisabled;
+	m_IsInMenuScreen = false;
+	if (m_PauseMenu) {
+		m_PauseMenu->ConfigureNetOverlay(false);
 	}
 }
 

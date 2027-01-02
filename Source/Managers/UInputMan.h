@@ -83,6 +83,9 @@ namespace RTE {
 		/// Draws the Android touch overlay (no-op on other platforms after ImGui frame starts).
 		void DrawTouchControls();
 
+		/// Updates the Android on-screen touch/pointer control layer from a local menu overlay block when no simulation tick runs.
+		void UpdateMenuTouchControls();
+
 		/// Whether touch input is currently acting as a mouse pointer for menus/GUIs.
 		bool IsTouchPointerInputActive() const;
 
@@ -147,6 +150,16 @@ namespace RTE {
 		/// provider can capture real devices once per tick. Simulation getters still read injected frames only.
 		/// @param enabled Whether to process hardware events for local capture.
 		void SetLockstepHardwareCapture(bool enabled) { m_LockstepHardwareCapture = enabled; }
+
+		/// Whether hardware input reads are currently forced while simulation input frames are injected.
+		/// @return Whether hardware input reads are forced for UI.
+		bool IsForceHardwareCapture() const { return m_ForceHardwareCapture; }
+
+		/// Forces hardware keyboard/mouse/gamepad reads while simulation input frames are injected.
+		/// Only for local UI/menu input (e.g., the network pause overlay); callers must save and restore the
+		/// previous value before any simulation tick runs, because simulation must always read injected frames.
+		/// @param force Whether to force hardware input reads.
+		void SetForceHardwareCapture(bool force) { m_ForceHardwareCapture = force; }
 
 		/// Gets whether lockstep ordered bundle application is active.
 		/// @return Whether lockstep bundle state is active.
@@ -667,7 +680,7 @@ namespace RTE {
 		bool m_OverrideInput; //!< If true then this instance operates in multiplayer mode and the input is overridden by network input.
 
 		InputFrameSource m_InputFrameSource = InputFrameSource::Hardware; //!< Whether simulation input getters read hardware or injected frames.
-		bool m_ForceHardwareCapture = false; //!< Temporarily forces hardware reads while capturing the local lockstep frame.
+		bool m_ForceHardwareCapture = false; //!< Temporarily forces hardware reads while capturing the local lockstep frame or driving local UI during injected mode.
 		bool m_LockstepHardwareCapture = false; //!< Whether hardware events are maintained for local lockstep capture while injected.
 		bool m_LockstepInputActive = false; //!< Whether ordered lockstep bundle validation is active.
 		uint32_t m_LockstepNextTick = 0; //!< Next simulation tick expected from ApplyLockstepOrderedBundle.

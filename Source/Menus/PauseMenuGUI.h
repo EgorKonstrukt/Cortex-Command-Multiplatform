@@ -51,11 +51,22 @@ namespace RTE {
 		/// Sets the "Back to Main Menu" button text to the menu we will be going back to.
 		/// @param menuName The target menu name, e.g. "Conquest" will result in "Back to Conquest Menu".
 		void SetBackButtonTargetName(const std::string& menuName);
+
+		/// Suppresses the ESC/back close handling so the input that opened the overlay can be released before ESC closes it.
+		/// Mouse/keyboard/gamepad menu interactions stay enabled while suppressed.
+		/// @param suppress Whether ESC/back handling is suppressed.
+		void SetSuppressBackInput(bool suppress) { m_SuppressBackInput = suppress; }
 #pragma endregion
 
 #pragma region Concrete Methods
 		/// Enables or disables buttons depending on the current Activity.
 		void EnableOrDisablePauseMenuFeatures();
+
+		/// Configures the pause menu for use as a local overlay during a network match.
+		/// When enabled, Save/Load and Mod Manager are hidden and disabled, the Back to Main button becomes a
+		/// Pause Match/Resume Match control for the host pause state, and the menu resets to its main screen.
+		/// @param enabled Whether the pause menu is being used as a network match overlay.
+		void ConfigureNetOverlay(bool enabled);
 
 		/// Updates the PauseMenuGUI state.
 		/// @return The result of the PauseMenuGUI input and event update. See PauseMenuUpdateResult enumeration.
@@ -103,11 +114,15 @@ namespace RTE {
 		// Right now the way this works is the font graphic has different character visuals for uppercase and lowercase and the visual change happens by applying the appropriate case string when hovering/unhovering.
 		std::array<std::string, PauseMenuButton::ButtonCount> m_ButtonHoveredText; //!< Array containing uppercase strings of the pause menu buttons text that are used to display the larger font when a button is hovered over.
 		std::array<std::string, PauseMenuButton::ButtonCount> m_ButtonUnhoveredText; //!< Array containing lowercase strings of the pause menu buttons text that are used to display the smaller font when a button is not hovered over.
+		std::string m_NormalBackButtonHoveredText; //!< Hovered text of the Back to Main button outside the network pause overlay.
+		std::string m_NormalBackButtonUnhoveredText; //!< Unhovered text of the Back to Main button outside the network pause overlay.
 		GUIButton* m_HoveredButton; //!< The currently hovered pause menu button.
 		int m_PrevHoveredButtonIndex; //!< The index of the previously hovered pause menu button in the main menu button array.
 
 		bool m_SavingButtonsDisabled; //!< Whether the save and load buttons are disabled and hidden.
 		bool m_ModManagerButtonDisabled; //!< Whether the mod manager button is disabled and hidden.
+		bool m_NetOverlayMode; //!< Whether the pause menu is running as a local overlay during a network match.
+		bool m_SuppressBackInput; //!< Whether ESC/back close handling is suppressed (the opening input of the overlay is being released).
 
 		/// GUI elements that compose the pause menu screen.
 		GUICollectionBox* m_PauseMenuBox;
@@ -141,8 +156,11 @@ namespace RTE {
 		void HandleBackNavigation(bool backButtonPressed);
 
 		/// Handles the player interaction with the PauseMenuGUI GUI elements.
-		/// @return Whether the player requested to return to the main menu.
+		/// @return Whether the player requested to return to the main menu or resume the Activity.
 		bool HandleInputEvents();
+
+		/// Updates the Back to Main button label to Pause Match/Resume Match while in network overlay mode.
+		void RefreshNetPauseButtonText();
 
 		/// Updates the currently hovered button text to give the hovered visual and updates the previously hovered button to remove the hovered visual.
 		/// @param hoveredButton Pointer to the currently hovered button, if any. Acquired by GUIControlManager::GetControlUnderPoint.

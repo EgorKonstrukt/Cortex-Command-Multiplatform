@@ -44,6 +44,22 @@ namespace RTE {
 
 		/// Draws the MenuMan to the screen.
 		void Draw() const;
+
+		/// Opens the local network pause menu overlay over the running match without pausing the lockstep simulation.
+		void OpenNetPauseOverlay();
+
+		/// Updates the local network pause menu overlay and closes it when the player resumes.
+		void UpdateNetPauseOverlay();
+
+		/// Draws the local network pause menu overlay to the high resolution menu frame buffer.
+		void DrawNetPauseOverlay();
+
+		/// Suppresses or releases the overlay's ESC/back close handling while the opening input is being released.
+		/// @param suppressed Whether ESC/back close handling is suppressed.
+		void SetNetPauseOverlayBackInputSuppressed(bool suppressed);
+
+		/// Closes the local network pause menu overlay and restores the normal game view.
+		void CloseNetPauseOverlay();
 #pragma endregion
 
 #pragma region Getters/Setters
@@ -54,6 +70,10 @@ namespace RTE {
 		/// Sets if we're currently in a menu screen.
 		/// @param isInMenuScreen Whether we're in any menu screen.
 		void SetIsInMenuScreen(bool isInMenuScreen) { m_IsInMenuScreen = isInMenuScreen; }
+
+		/// Whether the local network pause menu overlay is currently open.
+		/// @return True if the network pause overlay is open.
+		bool IsNetPauseOverlayOpen() const { return m_NetPauseOverlayOpen; }
 
 		/// Gets the high resolution menu frame buffer. Null when the menus are rendered at the normal game resolution.
 		/// @return Pointer to the high resolution menu bitmap, or nullptr.
@@ -80,6 +100,7 @@ namespace RTE {
 
 		bool m_IsInMenuScreen; //!< Whether we're currently in a menu screen.
 		ActiveMenu m_ActiveMenu; //!< The currently active menu screen that is being updated and drawn. See ActiveMenu enumeration.
+		bool m_NetPauseOverlayOpen = false; //!< Whether the local network pause menu overlay is open over a running match.
 
 		std::unique_ptr<GUIInputWrapper> m_GUIInput; //!< The GUIInput interface of this MenuMan.
 		std::unique_ptr<AllegroScreen> m_GUIScreen; //!< The GUIScreen interface of this MenuMan.

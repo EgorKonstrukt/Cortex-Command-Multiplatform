@@ -6,6 +6,7 @@
 #include "ActivityMan.h"
 #include "UInputMan.h"
 #include "SettingsMan.h"
+#include "MultiplayerMan.h"
 
 #include "SaveLoadMenuGUI.h"
 #include "SettingsGUI.h"
@@ -38,11 +39,15 @@ void PauseMenuGUI::Clear() {
 
 	m_ButtonHoveredText.fill(std::string());
 	m_ButtonUnhoveredText.fill(std::string());
+	m_NormalBackButtonHoveredText.clear();
+	m_NormalBackButtonUnhoveredText.clear();
 	m_HoveredButton = nullptr;
 	m_PrevHoveredButtonIndex = 0;
 
 	m_SavingButtonsDisabled = false;
 	m_ModManagerButtonDisabled = false;
+	m_NetOverlayMode = false;
+	m_SuppressBackInput = false;
 
 	m_PauseMenuBox = nullptr;
 	m_PauseMenuButtons.fill(nullptr);
@@ -72,6 +77,8 @@ void PauseMenuGUI::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput) {
 		m_ButtonUnhoveredText[pauseMenuButton] = buttonText;
 		m_PauseMenuButtons[pauseMenuButton]->SetText(m_ButtonUnhoveredText[pauseMenuButton]);
 	}
+	m_NormalBackButtonHoveredText = m_ButtonHoveredText[PauseMenuButton::BackToMainButton];
+	m_NormalBackButtonUnhoveredText = m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton];
 
 	if (m_BackdropBitmap) {
 		destroy_bitmap(m_BackdropBitmap);
@@ -128,9 +135,13 @@ void PauseMenuGUI::LayoutTouchPauseMenu() {
 
 void PauseMenuGUI::SetBackButtonTargetName(const std::string& menuName) {
 	const std::string newButtonText = "Back to " + menuName + " Menu";
-	m_ButtonHoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
-	m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
-	m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->SetText(newButtonText);
+	m_NormalBackButtonHoveredText = newButtonText;
+	m_NormalBackButtonUnhoveredText = newButtonText;
+	if (!m_NetOverlayMode) {
+		m_ButtonHoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
+		m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] = newButtonText;
+		m_PauseMenuButtons[PauseMenuButton::BackToMainButton]->SetText(newButtonText);
+	}
 	LayoutTouchPauseMenu();
 }
 
@@ -159,10 +170,24 @@ void PauseMenuGUI::BeginExitTransition(PauseMenuUpdateResult result) {
 
 void PauseMenuGUI::EnableOrDisablePauseMenuFeatures() {
 	PlayPauseEntrance();
+
+	const bool disableSavingButtons = m_NetOverlayMode;
+	if (m_SavingButtonsDisabled != disableSavingButtons) {
+		if (GUIButton* saveOrLoadButton = m_PauseMenuButtons[PauseMenuButton::SaveOrLoadGameButton]) {
+			saveOrLoadButton->SetEnabled(!disableSavingButtons);
+			saveOrLoadButton->SetVisible(!disableSavingButtons);
+			LayoutTouchPauseMenu();
+		}
+		m_SavingButtonsDisabled = disableSavingButtons;
+	}
+
 	bool disableModManager = true;
 
 	if (const Activity* activity = g_ActivityMan.GetActivity(); activity) {
 		disableModManager = activity->GetClassName() != "GAScripted";
+	}
+	if (m_NetOverlayMode) {
+		disableModManager = true;
 	}
 
 	if (m_ModManagerButtonDisabled != disableModManager) {
@@ -174,6 +199,83 @@ void PauseMenuGUI::EnableOrDisablePauseMenuFeatures() {
 		LayoutTouchPauseMenu();
 
 		m_ModManagerButtonDisabled = disableModManager;
+	}
+}
+
+void PauseMenuGUI::ConfigureNetOverlay(bool enabled) {
+	const bool wasNetOverlay = m_NetOverlayMode;
+	m_NetOverlayMode = enabled;
+	m_SuppressBackInput = enabled;
+
+	if (enabled) {
+		m_ActiveMenuScreen = PauseMenuScreen::MainScreen;
+		m_ActiveDialogBox = nullptr;
+		m_UpdateResult = PauseMenuUpdateResult::NoEvent;
+		m_HasPendingResult = false;
+		m_PendingResult = PauseMenuUpdateResult::NoEvent;
+		m_GroupTransition.SnapToBase();
+		m_GroupTransition.Clear();
+		if (!wasNetOverlay) {
+			m_NormalBackButtonHoveredText = m_ButtonHoveredText[PauseMenuButton::BackToMainButton];
+			m_NormalBackButtonUnhoveredText = m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton];
+		}
+		RefreshNetPauseButtonText();
+	} else {
+		m_ActiveMenuScreen = PauseMenuScreen::MainScreen;
+		m_ActiveDialogBox = nullptr;
+		m_ButtonHoveredText[PauseMenuButton::BackToMainButton] = m_NormalBackButtonHoveredText;
+		m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] = m_NormalBackButtonUnhoveredText;
+	}
+	m_HoveredButton = nullptr;
+	m_PrevHoveredButtonIndex = 0;
+
+	bool disableModManager = true;
+	const bool disableSavingButtons = enabled;
+	if (!enabled) {
+		if (const Activity* activity = g_ActivityMan.GetActivity(); activity) {
+			disableModManager = activity->GetClassName() != "GAScripted";
+		}
+	}
+
+	bool layoutChanged = false;
+	auto setButtonEnabledAndVisible = [&layoutChanged](GUIButton* button, bool enabledAndVisible) {
+		if (button && (button->GetEnabled() != enabledAndVisible || button->GetVisible() != enabledAndVisible)) {
+			button->SetEnabled(enabledAndVisible);
+			button->SetVisible(enabledAndVisible);
+			layoutChanged = true;
+		}
+	};
+
+	setButtonEnabledAndVisible(m_PauseMenuButtons[PauseMenuButton::SaveOrLoadGameButton], !disableSavingButtons);
+	setButtonEnabledAndVisible(m_PauseMenuButtons[PauseMenuButton::BackToMainButton], true);
+	setButtonEnabledAndVisible(m_PauseMenuButtons[PauseMenuButton::ModManagerButton], !disableModManager);
+
+	m_SavingButtonsDisabled = disableSavingButtons;
+	m_ModManagerButtonDisabled = disableModManager;
+
+	for (size_t pauseMenuButton = 0; pauseMenuButton < m_PauseMenuButtons.size(); ++pauseMenuButton) {
+		if (m_PauseMenuButtons[pauseMenuButton]) {
+			m_PauseMenuButtons[pauseMenuButton]->SetText(m_ButtonUnhoveredText[pauseMenuButton]);
+		}
+	}
+
+	if (layoutChanged) {
+		LayoutTouchPauseMenu();
+	}
+}
+
+void PauseMenuGUI::RefreshNetPauseButtonText() {
+	if (!m_NetOverlayMode) {
+		return;
+	}
+	const std::string label = g_MultiplayerMan.IsMatchPaused() ? "Resume Match" : "Pause Match";
+	if (m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] == label && m_ButtonHoveredText[PauseMenuButton::BackToMainButton] == label) {
+		return;
+	}
+	m_ButtonUnhoveredText[PauseMenuButton::BackToMainButton] = label;
+	m_ButtonHoveredText[PauseMenuButton::BackToMainButton] = label;
+	if (GUIButton* pauseButton = m_PauseMenuButtons[PauseMenuButton::BackToMainButton]) {
+		pauseButton->SetText(label);
 	}
 }
 
@@ -194,6 +296,10 @@ PauseMenuGUI::PauseMenuUpdateResult PauseMenuGUI::Update() {
 
 	if (g_ConsoleMan.IsEnabled() && !g_ConsoleMan.IsReadOnly()) {
 		return m_UpdateResult;
+	}
+
+	if (m_NetOverlayMode) {
+		RefreshNetPauseButtonText();
 	}
 
 	const float deltaTime = RTE::UIAnimation::FrameDelta(m_AnimLastTime);
@@ -243,7 +349,8 @@ PauseMenuGUI::PauseMenuUpdateResult PauseMenuGUI::Update() {
 }
 
 void PauseMenuGUI::HandleBackNavigation(bool backButtonPressed) {
-	if (!m_ActiveDialogBox && (backButtonPressed || g_UInputMan.KeyPressed(SDLK_ESCAPE))) {
+	const bool escapePressed = !m_SuppressBackInput && g_UInputMan.KeyPressed(SDLK_ESCAPE);
+	if (!m_ActiveDialogBox && (backButtonPressed || escapePressed)) {
 		if (m_ActiveMenuScreen != PauseMenuScreen::MainScreen) {
 			if (m_ActiveMenuScreen == PauseMenuScreen::SettingsScreen || m_ActiveMenuScreen == PauseMenuScreen::ModManagerScreen) {
 				if (m_ActiveMenuScreen == PauseMenuScreen::SettingsScreen) {
@@ -257,12 +364,15 @@ void PauseMenuGUI::HandleBackNavigation(bool backButtonPressed) {
 			m_UpdateResult = PauseMenuUpdateResult::ActivityResumed;
 		}
 		g_GUISound.BackButtonPressSound()->Play();
-	} else if (m_ActiveMenuScreen == PauseMenuScreen::SettingsScreen && m_ActiveDialogBox && g_UInputMan.KeyPressed(SDLK_ESCAPE)) {
+	} else if (m_ActiveMenuScreen == PauseMenuScreen::SettingsScreen && m_ActiveDialogBox && escapePressed) {
 		m_SettingsMenu->CloseActiveDialogBox();
 	}
 }
 
 bool PauseMenuGUI::HandleInputEvents() {
+	if (m_NetOverlayMode) {
+		RefreshNetPauseButtonText();
+	}
 	if (m_ActiveMenuScreen == PauseMenuScreen::MainScreen) {
 		int mousePosX;
 		int mousePosY;
@@ -283,8 +393,18 @@ bool PauseMenuGUI::HandleInputEvents() {
 			} else if (guiEvent.GetControl() == m_PauseMenuButtons[PauseMenuButton::ModManagerButton]) {
 				SetActiveMenuScreen(PauseMenuScreen::ModManagerScreen);
 			} else if (guiEvent.GetControl() == m_PauseMenuButtons[PauseMenuButton::BackToMainButton]) {
-				g_GUISound.BackButtonPressSound()->Play();
-				m_UpdateResult = PauseMenuUpdateResult::BackToMain;
+				if (m_NetOverlayMode) {
+					if (g_MultiplayerMan.IsMatchPaused()) {
+						g_MultiplayerMan.RequestHostResume();
+					} else {
+						g_MultiplayerMan.RequestHostPause();
+					}
+					g_GUISound.ButtonPressSound()->Play();
+					RefreshNetPauseButtonText();
+				} else {
+					g_GUISound.BackButtonPressSound()->Play();
+					m_UpdateResult = PauseMenuUpdateResult::BackToMain;
+				}
 			}
 		}
 		if (guiEvent.GetType() == GUIEvent::Notification && (guiEvent.GetMsg() == GUIButton::Focused && dynamic_cast<GUIButton*>(guiEvent.GetControl()))) {

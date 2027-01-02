@@ -219,6 +219,12 @@ void UInputMan::DrawTouchControls() {
 	}
 }
 
+void UInputMan::UpdateMenuTouchControls() {
+	if (m_TouchControls) {
+		m_TouchControls->Update();
+	}
+}
+
 bool UInputMan::IsTouchPointerInputActive() const {
 	return m_TouchControls && m_TouchControls->IsPointerMode();
 }
@@ -410,6 +416,11 @@ void UInputMan::CaptureLocalInputFrames() {
 void UInputMan::CaptureLocalInputFrameForSlot(int player, PlayerInputFrame& outFrame) {
 	outFrame.Reset();
 	if (player < Players::PlayerOne || player >= Players::MaxPlayerCount) {
+		return;
+	}
+	// While the local network pause overlay is open the local player is idle for lockstep: leave the frame zeroed so
+	// overlay clicks/mouse/keys cannot control or fire the live actor. The caller still includes this zeroed frame in the bundle.
+	if (g_MenuMan.IsNetPauseOverlayOpen()) {
 		return;
 	}
 	const PlayerInputFrame previousCaptured = m_CapturedLocalInputFrames[Players::PlayerOne];
@@ -1746,7 +1757,9 @@ int UInputMan::Update() {
 		return 0;
 	}
 #ifdef __ANDROID__
-	if (m_TouchControls) {
+	// The network pause overlay updates the touch pointer layer from the game loop overlay block (it must keep working
+	// while the host-paused match runs no simulation tick), so do not update it a second time inside the simulation tick.
+	if (m_TouchControls && !g_MenuMan.IsNetPauseOverlayOpen()) {
 		m_TouchControls->Update();
 	}
 #endif
