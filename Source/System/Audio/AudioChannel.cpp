@@ -55,7 +55,15 @@ AudioChannel::~AudioChannel() {
 bool AudioChannel::Initialize(void* engine, void* group, AudioClip* clip, AudioBus bus, int priority, int loopCount, int index, bool real, bool startPaused, bool createNativeSound) {
 	Uninitialize();
 
-	if (!clip || !clip->IsLoaded() || clip->GetFrameCount() == 0 || clip->GetData() == nullptr) {
+	if (!clip || !clip->IsLoaded()) {
+		return false;
+	}
+	// Clips may be metadata-only until playback; ensure PCM is decoded before creating native
+	// buffers or software-timed voices so no undecoded clip is ever played.
+	if (!clip->IsDecoded() && !clip->EnsureDecoded()) {
+		return false;
+	}
+	if (clip->GetFrameCount() == 0 || clip->GetData() == nullptr) {
 		return false;
 	}
 

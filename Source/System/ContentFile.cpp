@@ -22,6 +22,7 @@ const std::string ContentFile::c_ClassName = "ContentFile";
 std::array<std::unordered_map<std::string, BITMAP*>, ContentFile::BitDepths::BitDepthCount> ContentFile::s_LoadedBitmaps;
 std::unordered_map<std::string, SDL_Surface*> ContentFile::s_MemoryPNGs;
 std::unordered_map<std::string, AudioClip*> ContentFile::s_LoadedSamples;
+std::mutex ContentFile::s_LoadedSamplesMutex;
 std::unordered_map<size_t, std::string> ContentFile::s_PathHashes;
 
 void ContentFile::Clear() {
@@ -61,6 +62,7 @@ void ContentFile::FreeAllLoaded() {
 }
 
 void ContentFile::FreeAllLoadedSounds() {
+	std::lock_guard<std::mutex> lock(s_LoadedSamplesMutex);
 	for (const auto& [soundPath, sound]: s_LoadedSamples) {
 		if (sound) {
 			delete sound;
@@ -402,9 +404,27 @@ AudioClip* ContentFile::GetAsSound(bool abortGameForInvalidSound, bool asyncLoad
 		return nullptr;
 	}
 
-	std::unordered_map<std::string, AudioClip*>::iterator foundSound = s_LoadedSamples.find(m_DataPath);
-	if (foundSound != s_LoadedSamples.end()) {
-		return (*foundSound).second;
+	AudioClip* cachedSound = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(s_LoadedSamplesMutex);
+		std::unordered_map<std::string, AudioClip*>::iterator foundSound = s_LoadedSamples.find(m_DataPath);
+		if (foundSound != s_LoadedSamples.end()) {
+			cachedSound = (*foundSound).second;
+		}
+	}
+	if (cachedSound) {
+		if (!asyncLoading && !cachedSound->IsDecoded()) {
+			// Upgrade a metadata-only cached clip in place so eager callers still get a fully
+			// decoded shared instance (identity preserved). Decode without holding the cache lock.
+			std::string decodeError;
+			if (!cachedSound->EnsureDecoded(&decodeError)) {
+				const std::string errorMessage = "Failed to create sound because of audio decode error:\n" + decodeError + "\nThe path and name were: ";
+				RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + DataPathAndReaderPosition());
+				g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
+				return nullptr;
+			}
+		}
+		return cachedSound;
 	}
 
 	// LoadAndReleaseSound may resolve an alternate extension and normalize m_DataPath, so the
@@ -414,19 +434,36 @@ AudioClip* ContentFile::GetAsSound(bool abortGameForInvalidSound, bool asyncLoad
 		return nullptr;
 	}
 
-	std::unordered_map<std::string, AudioClip*>::iterator normalizedFoundSound = s_LoadedSamples.find(m_DataPath);
-	if (normalizedFoundSound != s_LoadedSamples.end()) {
-		delete loadedSample; // Another entry already cached the same normalized path; avoid a duplicate decode/leak.
-		return (*normalizedFoundSound).second;
+	AudioClip* existingSound = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(s_LoadedSamplesMutex);
+		std::unordered_map<std::string, AudioClip*>::iterator normalizedFoundSound = s_LoadedSamples.find(m_DataPath);
+		if (normalizedFoundSound != s_LoadedSamples.end()) {
+			existingSound = (*normalizedFoundSound).second;
+		} else {
+			// Insert the clip into the map, PASSING OVER OWNERSHIP OF THE LOADED FILE
+			s_LoadedSamples.try_emplace(m_DataPath, loadedSample);
+		}
+	}
+	if (!existingSound) {
+		return loadedSample;
 	}
 
-	// Insert the clip into the map, PASSING OVER OWNERSHIP OF THE LOADED FILE
-	s_LoadedSamples.try_emplace(m_DataPath, loadedSample);
-	return loadedSample;
+	// Another entry already cached the same normalized path; avoid a duplicate decode/leak.
+	delete loadedSample;
+	if (!asyncLoading && !existingSound->IsDecoded()) {
+		std::string decodeError;
+		if (!existingSound->EnsureDecoded(&decodeError)) {
+			const std::string errorMessage = "Failed to create sound because of audio decode error:\n" + decodeError + "\nThe path and name were: ";
+			RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + DataPathAndReaderPosition());
+			g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
+			return nullptr;
+		}
+	}
+	return existingSound;
 }
 
 AudioClip* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool asyncLoading) {
-	(void)asyncLoading; // First-pass backend decodes clips synchronously; the flag is kept for API compatibility.
 	if (m_DataPath.empty() || !g_AudioMan.IsAudioEnabled()) {
 		return nullptr;
 	}
@@ -457,7 +494,8 @@ AudioClip* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool 
 
 	AudioClip* returnSample = new AudioClip();
 	std::string decodeError;
-	if (!returnSample->LoadFromFile(m_DataPath, &decodeError)) {
+	const bool loaded = asyncLoading ? returnSample->LoadMetadataFromFile(m_DataPath, &decodeError) : returnSample->LoadFromFile(m_DataPath, &decodeError);
+	if (!loaded) {
 		delete returnSample;
 		const std::string errorMessage = "Failed to create sound because of audio decode error:\n" + decodeError + "\nThe path and name were: ";
 		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + DataPathAndReaderPosition());

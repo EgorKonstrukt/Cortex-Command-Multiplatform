@@ -3,6 +3,7 @@
 #include "Serializable.h"
 
 #include <array>
+#include <mutex>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -153,7 +154,7 @@ namespace RTE {
 
 		/// Gets the data represented by this ContentFile object as an AudioClip, loading it into the static maps if it's not already loaded. Ownership of the AudioClip is NOT transferred!
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Accepted for API compatibility; the first-pass backend decodes synchronously. Should be disabled for loading audio files with Lua AddSound.
+		/// @param asyncLoading When true (default, used by preset loading), only metadata is probed and PCM decoding is deferred until first playback (AudioClip::EnsureDecoded). When false, the shared clip is eagerly fully decoded. Should be false for loading audio files with Lua AddSound.
 		/// @return Pointer to the AudioClip loaded from disk.
 		AudioClip* GetAsSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 #pragma endregion
@@ -184,6 +185,7 @@ namespace RTE {
 		static std::array<std::unordered_map<std::string, BITMAP*>, BitDepths::BitDepthCount> s_LoadedBitmaps; //!< Static map containing all the already loaded BITMAPs and their paths for each bit depth.
 		static std::unordered_map<std::string, SDL_Surface*> s_MemoryPNGs; //!< Static map containing in-memory PNG files for save/load
 		static std::unordered_map<std::string, AudioClip*> s_LoadedSamples; //!< Static map containing all the already loaded AudioClips and their paths.
+		static std::mutex s_LoadedSamplesMutex; //!< Protects s_LoadedSamples; never held while decoding a clip.
 
 		std::string m_DataPath; //!< The path to this ContentFile's data file. In the case of an animation, this filename/name will be appended with 000, 001, 002 etc.
 		std::string m_DataPathExtension; //!< The extension of the data file of this ContentFile's path.
@@ -235,9 +237,9 @@ namespace RTE {
 		/// @return Pointer to the BITMAP loaded from disk.
 		BITMAP* LoadAndReleaseBitmap(int conversionMode = 0, const std::string& dataPathToSpecificFrame = "");
 
-		/// Loads the data represented by this ContentFile object as an AudioClip. Ownership of the AudioClip is NOT transferred!
+		/// Loads the data represented by this ContentFile object as an AudioClip. Ownership of the AudioClip IS transferred to the caller.
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Accepted for API compatibility; the first-pass backend decodes synchronously. Should be disabled for loading audio files with Lua AddSound.
+		/// @param asyncLoading When true (default), probes metadata only and defers PCM decode; when false, decodes PCM eagerly.
 		/// @return Pointer to the AudioClip loaded from disk.
 		AudioClip* LoadAndReleaseSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 

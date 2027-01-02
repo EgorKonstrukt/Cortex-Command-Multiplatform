@@ -416,6 +416,13 @@ bool AudioMan::PlaySoundContainer(SoundContainer* soundContainer, int player) {
 			rollbackStartedChannels();
 			return false;
 		}
+		// Preset-loaded clips are metadata-only until first playback; decode on demand here.
+		std::string decodeError;
+		if (!soundData->SoundObject->EnsureDecoded(&decodeError)) {
+			g_ConsoleMan.PrintString("ERROR: Could not play sounds from SoundContainer " + soundContainer->GetPresetName() + ": " + (decodeError.empty() ? "sound clip could not be decoded." : decodeError));
+			rollbackStartedChannels();
+			return false;
+		}
 
 		AudioChannel* channel = m_AudioEngine->AllocateChannel(
 		    soundData->SoundObject,
