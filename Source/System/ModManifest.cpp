@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <utility>
 
 namespace RTE {
@@ -474,13 +475,14 @@ namespace RTE {
 		}
 
 		bool IsOfficialModuleName(std::string_view name) {
-			const std::string lowered = ToLowerCopy(name);
-			for (const std::string_view official: OfficialModuleNames()) {
-				if (lowered == ToLowerCopy(official)) {
-					return true;
+			static const std::unordered_set<std::string> c_OfficialLowerNames = [] {
+				std::unordered_set<std::string> officialLowerNames;
+				for (const std::string_view official: OfficialModuleNames()) {
+					officialLowerNames.insert(ToLowerCopy(official));
 				}
-			}
-			return false;
+				return officialLowerNames;
+			}();
+			return c_OfficialLowerNames.contains(ToLowerCopy(name));
 		}
 
 		Sha256::Digest ComputeModuleDigest(const ModuleRecord& module) {

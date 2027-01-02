@@ -508,6 +508,9 @@ namespace RTE {
 
 		/// Asynchronously enforces a GC run to occur.
 		void StartAsyncGarbageCollection();
+
+		/// Waits for the asynchronous GC run started by StartAsyncGarbageCollection to finish. No-op if none is running.
+		void WaitForAsyncGarbageCollection();
 #pragma endregion
 
 		/// Clears Script Timings.

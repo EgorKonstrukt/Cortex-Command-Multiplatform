@@ -72,6 +72,10 @@ namespace RTE {
 		/// @return A string with the line number that will be read from next.
 		std::string GetCurrentFileLine() const { return std::to_string(m_CurrentLine); }
 
+		/// Gets the line of the current file line this reader is reading from.
+		/// @return The line number that will be read from next.
+		int GetCurrentFileLineNumber() const { return m_CurrentLine; }
+
 		/// Shows whether objects read from this will be overwriting any existing ones with the same names.
 		/// @return Whether this overwrites or not.
 		bool GetPresetOverwriting() const { return m_OverwriteExisting; }

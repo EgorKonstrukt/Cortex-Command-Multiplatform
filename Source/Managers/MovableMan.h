@@ -493,15 +493,17 @@ namespace RTE {
 		/// @param id Unique Id to look for.
 		/// @return Object found or 0 if not found any.
 		MovableObject* FindObjectByUniqueID(int64_t id) {
-			if (m_KnownObjects.count(id) > 0)
-				return m_KnownObjects[id];
-			else
-				return 0;
+			std::lock_guard<std::mutex> guard(m_ObjectRegisteredMutex);
+			auto itr = m_KnownObjects.find(id);
+			return itr != m_KnownObjects.end() ? itr->second : nullptr;
 		}
 
 		/// Returns the size of the object registry collection
 		/// @return Size of the objects registry.
-		unsigned int GetKnownObjectsCount() { return m_KnownObjects.size(); }
+		unsigned int GetKnownObjectsCount() const {
+			std::lock_guard<std::mutex> guard(m_ObjectRegisteredMutex);
+			return static_cast<unsigned int>(m_KnownObjects.size());
+		}
 
 		/// Returns the current sim update frame number
 		/// @return Current sim update frame number.
@@ -594,8 +596,8 @@ namespace RTE {
 		std::mutex m_AddedItemsMutex;
 		std::mutex m_AddedParticlesMutex;
 
-		// Mutex to ensure objects aren't registered/deregistered from separate threads at the same time
-		std::mutex m_ObjectRegisteredMutex;
+		// Mutex to ensure objects aren't registered/deregistered or looked up from separate threads at the same time
+		mutable std::mutex m_ObjectRegisteredMutex;
 
 		// Mutex to ensure actors don't change team roster from seperate threads at the same time
 		std::mutex m_ActorRosterMutex;

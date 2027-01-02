@@ -95,11 +95,11 @@ namespace RTE {
 #pragma region Logging
 		/// Gets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
 		/// @return A string containing the currently read file path and the line being read.
-		const std::string& GetFormattedReaderPosition() const { return m_FormattedReaderPosition; }
+		std::string GetFormattedReaderPosition() const;
 
 		/// Sets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
-		/// @param newPosition A string containing the currently read file path and the line being read.
-		void SetFormattedReaderPosition(const std::string& newPosition) override;
+		/// @param reader A Reader containing the currently read file path and the line being read.
+		void SetFormattedReaderPosition(const Reader& reader) override;
 #pragma endregion
 
 #pragma region Image Info Getters
@@ -192,11 +192,15 @@ namespace RTE {
 		bool m_DataPathIsImageFile; //!< Whether the data file at this ContentFile's path is a supported image format.
 		std::array<int, ImageFileInfoType::ImageInfoTypeCount> m_ImageFileInfo; //!< Array that holds image file information read directly from the data file on disk.
 
-		std::string m_FormattedReaderPosition; //!< A string containing the currently read file path and the line being read. Formatted to be used for logging.
-		std::string m_DataPathAndReaderPosition; //!< The path to this ContentFile's data file combined with the ini file and line it is being read from. This is used for logging.
+		std::string m_FormattedReaderFilePath; //!< The file path of the currently read file. Used to lazily format the reader position for logging.
+		int m_FormattedReaderLine = 0; //!< The line being read. Used to lazily format the reader position for logging.
 
 		int m_DataModuleID; //!< Data Module ID of where this was loaded from.
 		bool m_IsMemoryPNG; //!< If true, we will not attempt to read this file on disk, and instead will let external code set us up.
+
+		/// The path to this ContentFile's data file combined with the ini file and line it is being read from. This is used for logging.
+		/// @return A string with the data path and the formatted reader position.
+		std::string DataPathAndReaderPosition() const;
 
 #pragma region Image Info Getters
 		/// Gets the specified image info from this ContentFile's data file on disk.

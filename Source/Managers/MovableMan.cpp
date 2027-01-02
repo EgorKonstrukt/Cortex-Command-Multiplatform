@@ -1336,6 +1336,9 @@ void MovableMan::Update() {
 	}
 	m_AddedAlarmEvents.clear();
 
+	// Start the async Lua GC before Travel so it overlaps with mostly C++ physics; Lua collision callbacks acquire their states' locks and GC-worker finalizers defer Lua-owned object destruction until after the wait.
+	g_LuaMan.StartAsyncGarbageCollection();
+
 	// Travel MOs
 	Travel();
 
@@ -1346,6 +1349,9 @@ void MovableMan::Update() {
 
 	// Finish our Seeing rays from last frame
 	m_ActorsSeeFuture.wait();
+
+	// The async GC run started before Travel must finish before any script-bearing phase.
+	g_LuaMan.WaitForAsyncGarbageCollection();
 
 	DeterminismCheckSimState("MOs travelled");
 
@@ -1739,9 +1745,6 @@ void MovableMan::Update() {
 			                                                                         m_Actors[i]->CastSeeRays();
 		                                                                         }
 	                                                                         });
-
-	// We've finished stuff that can interact with lua script, so it's the ideal time to start a gc run
-	g_LuaMan.StartAsyncGarbageCollection();
 
 	// Draw the MO matter and IDs to their layers for next frame
 	m_DrawMOIDsTask = g_ThreadMan.GetPriorityThreadPool().submit([this]() {

@@ -29,8 +29,8 @@ void ContentFile::Clear() {
 	m_DataPathExtension.clear();
 	m_DataPathWithoutExtension.clear();
 	m_DataPathIsImageFile = false;
-	m_FormattedReaderPosition.clear();
-	m_DataPathAndReaderPosition.clear();
+	m_FormattedReaderFilePath.clear();
+	m_FormattedReaderLine = 0;
 	m_DataModuleID = 0;
 	m_IsMemoryPNG = false;
 
@@ -111,9 +111,23 @@ size_t ContentFile::GetHash() const {
 	return Hash(m_DataPath);
 }
 
-void ContentFile::SetFormattedReaderPosition(const std::string& newPosition) {
-	m_FormattedReaderPosition = newPosition;
-	m_DataPathAndReaderPosition = m_DataPath + "\n" + newPosition;
+void ContentFile::SetFormattedReaderPosition(const Reader& reader) {
+	const std::string& currentFilePath = reader.GetCurrentFilePath();
+	if (m_FormattedReaderFilePath != currentFilePath) {
+		m_FormattedReaderFilePath = currentFilePath;
+	}
+	m_FormattedReaderLine = reader.GetCurrentFileLineNumber();
+}
+
+std::string ContentFile::GetFormattedReaderPosition() const {
+	if (m_FormattedReaderFilePath.empty() && m_FormattedReaderLine == 0) {
+		return "";
+	}
+	return "in file " + m_FormattedReaderFilePath + " on line " + std::to_string(m_FormattedReaderLine);
+}
+
+std::string ContentFile::DataPathAndReaderPosition() const {
+	return m_DataPath + "\n" + GetFormattedReaderPosition();
 }
 
 int ContentFile::GetImageFileInfo(ImageFileInfoType infoTypeToGet) {
@@ -266,11 +280,11 @@ BITMAP* ContentFile::GetAsBitmap(int conversionMode, bool storeBitmap, const std
 			const std::string altFileExtension = (m_DataPathExtension == ".png") ? ".bmp" : ".png";
 
 			if (System::PathExistsCaseSensitive(dataPathWithoutExtension + altFileExtension)) {
-				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, m_FormattedReaderPosition, altFileExtension);
+				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, GetFormattedReaderPosition(), altFileExtension);
 				SetDataPath(m_DataPathWithoutExtension + altFileExtension);
 				dataPathToLoad = dataPathWithoutExtension + altFileExtension;
 			} else {
-				RTEAbort("Failed to find image file with following path and name:\n\n" + dataPathToLoad + " or " + altFileExtension + "\n" + m_FormattedReaderPosition);
+				RTEAbort("Failed to find image file with following path and name:\n\n" + dataPathToLoad + " or " + altFileExtension + "\n" + GetFormattedReaderPosition());
 			}
 		}
 		returnBitmap = LoadAndReleaseBitmap(conversionMode, dataPathToLoad); // NOTE: This takes ownership of the bitmap file
@@ -298,7 +312,7 @@ void ContentFile::GetAsAnimation(std::vector<BITMAP*>& vectorToFill, int frameCo
 			if (System::PathExistsCaseSensitive(m_DataPathWithoutExtension + "000" + m_DataPathExtension)) {
 				SetDataPath(m_DataPathWithoutExtension + "000" + m_DataPathExtension);
 			} else if (System::PathExistsCaseSensitive(m_DataPathWithoutExtension + "000" + altFileExtension)) {
-				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, m_FormattedReaderPosition, altFileExtension);
+				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, GetFormattedReaderPosition(), altFileExtension);
 				SetDataPath(m_DataPathWithoutExtension + "000" + altFileExtension);
 			}
 		}
@@ -378,7 +392,7 @@ BITMAP* ContentFile::LoadAndReleaseBitmap(int conversionMode, const std::string&
 	}
 	SDL_DestroySurface(image);
 
-	RTEAssert(returnBitmap, "Failed to load image file with following path and name:\n\n" + m_DataPathAndReaderPosition + "\nThe file may be corrupt, incorrectly converted or saved with unsupported parameters.");
+	RTEAssert(returnBitmap, "Failed to load image file with following path and name:\n\n" + DataPathAndReaderPosition() + "\nThe file may be corrupt, incorrectly converted or saved with unsupported parameters.");
 
 	return returnBitmap;
 }
@@ -421,7 +435,7 @@ AudioClip* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool 
 		for (const char* altFileExtension: c_SupportedAudioFormats) {
 			const std::string altDataPathToLoad = m_DataPathWithoutExtension + altFileExtension;
 			if (System::PathExistsCaseSensitive(altDataPathToLoad)) {
-				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, m_FormattedReaderPosition, altFileExtension);
+				g_ConsoleMan.AddLoadWarningLogExtensionMismatchEntry(m_DataPath, GetFormattedReaderPosition(), altFileExtension);
 				SetDataPath(altDataPathToLoad);
 				foundAltExtension = true;
 				break;
@@ -429,14 +443,14 @@ AudioClip* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool 
 		}
 		if (!foundAltExtension) {
 			std::string errorMessage = "Failed to find audio file with following path and name:\n\n" + m_DataPath + " or any alternative supported file type";
-			RTEAssert(!abortGameForInvalidSound, errorMessage + "\n" + m_FormattedReaderPosition);
+			RTEAssert(!abortGameForInvalidSound, errorMessage + "\n" + GetFormattedReaderPosition());
 			g_ConsoleMan.PrintString(errorMessage + ". The file was not loaded!");
 			return nullptr;
 		}
 	}
 	if (std::filesystem::file_size(m_DataPath) == 0) {
 		const std::string errorMessage = "Failed to create sound because the file was empty. The path and name were: ";
-		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + m_DataPathAndReaderPosition);
+		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + DataPathAndReaderPosition());
 		g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
 		return nullptr;
 	}
@@ -446,7 +460,7 @@ AudioClip* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool 
 	if (!returnSample->LoadFromFile(m_DataPath, &decodeError)) {
 		delete returnSample;
 		const std::string errorMessage = "Failed to create sound because of audio decode error:\n" + decodeError + "\nThe path and name were: ";
-		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + m_DataPathAndReaderPosition);
+		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + DataPathAndReaderPosition());
 		g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
 		return nullptr;
 	}

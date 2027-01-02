@@ -166,6 +166,13 @@ namespace RTE::LuaBinding {
 #pragma endregion
 
 #pragma region Owned Objects
+	/// Whether the current thread is running an async Lua garbage collection step and must defer deleting Lua-owned C++ objects.
+	extern thread_local bool t_IsGarbageCollectionWorker;
+	/// Queues a Lua-owned object for deletion on the main thread after the GC wait (thread-safe).
+	void QueueDeferredOwnedObjectDeletion(void* object, void (*deleter)(void*));
+	/// Deletes all objects queued by QueueDeferredOwnedObjectDeletion. Call on main thread with no GC in flight.
+	void ApplyQueuedOwnedObjectDeletions();
+
 	/// Userdata for objects that Lua owns, and deletes when they're garbage collected, unless C++ takes the ownership over first.
 	/// These are what luabind called adopted objects. Unlike LuaBridge's own value userdata, the object lives on the heap, so C++ can take it over and keep using the same object.
 	class OwnedUserdataBase : public luabridge::detail::Userdata {
@@ -188,7 +195,12 @@ namespace RTE::LuaBinding {
 	public:
 		~OwnedUserdata() override {
 			if (m_Owned && m_p) {
-				delete static_cast<T*>(m_p);
+				if (t_IsGarbageCollectionWorker) {
+					// GC workers must not run C++ destructors that can touch engine/Lua managers; delete after the GC wait on the main thread.
+					QueueDeferredOwnedObjectDeletion(m_p, [](void* object) { delete static_cast<T*>(object); });
+				} else {
+					delete static_cast<T*>(m_p);
+				}
 			}
 		}
 
@@ -962,9 +974,11 @@ namespace RTE::LuaBinding {
 		template <class M>
 		ClassBuilder&& addReadWriteMember(const char* name, M T::*member) && {
 			if constexpr (luabridge::detail::IsUserdata<std::remove_cv_t<M>>::value) {
-				AddAccessors(name, [member](const T* self) -> M& { return const_cast<T*>(self)->*member; }, MakeMemberSetter(member));
+				AddAccessors(
+				    name, [member](const T* self) -> M& { return const_cast<T*>(self)->*member; }, MakeMemberSetter(member));
 			} else {
-				AddAccessors(name, [member](const T* self) -> M { return self->*member; }, MakeMemberSetter(member));
+				AddAccessors(
+				    name, [member](const T* self) -> M { return self->*member; }, MakeMemberSetter(member));
 			}
 			return std::move(*this);
 		}

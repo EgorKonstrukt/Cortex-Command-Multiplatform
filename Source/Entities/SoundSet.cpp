@@ -105,7 +105,7 @@ SoundData SoundSet::ReadAndGetSoundData(Reader& reader) {
 		ContentFile soundFile(soundPath.c_str());
 
 		/// As Serializable::Create(&reader) isn't being used here, we need to set our formatted reader position manually.
-		soundFile.SetFormattedReaderPosition("in file " + reader.GetCurrentFilePath() + " on line " + reader.GetCurrentFileLine());
+		soundFile.SetFormattedReaderPosition(reader);
 
 		AudioClip* soundObject = soundFile.GetAsSound();
 		if (g_AudioMan.IsAudioEnabled() && !soundObject) {

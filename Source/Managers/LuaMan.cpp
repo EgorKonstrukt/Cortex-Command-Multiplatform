@@ -1,6 +1,7 @@
 #include "LuaMan.h"
 
 #include "LuaObjectWrapper.h"
+#include "LuaBridgeDefinitions.h"
 #include "LuaBindingRegisterDefinitions.h"
 #include "SimConfig.h"
 #include "ThreadMan.h"
@@ -435,13 +436,17 @@ LuaStateWrapper* LuaMan::GetAndLockFreeScriptState() {
 	m_LastAssignedLuaState = (m_LastAssignedLuaState + 1) % m_ScriptStates.size();
 
 	bool success = m_ScriptStates[ourState].GetMutex().try_lock();
-	RTEAssert(success, "Script mutex was already locked while in a non-multithreaded environment!");
+	if (!success) {
+		// An async GC step on a worker thread may briefly hold this state; block until it finishes.
+		m_ScriptStates[ourState].GetMutex().lock();
+	}
 
 	return &m_ScriptStates[ourState];
 }
 
 void LuaMan::ClearUserModuleCache() {
 	m_GarbageCollectionTask.wait();
+	LuaBinding::ApplyQueuedOwnedObjectDeletions();
 
 	m_MasterScriptState.ClearLuaScriptCache();
 	for (LuaStateWrapper& luaState: m_ScriptStates) {
@@ -486,6 +491,8 @@ const std::unordered_map<std::string, PerformanceMan::ScriptTiming> LuaMan::GetS
 }
 
 void LuaMan::Destroy() {
+	LuaBinding::ApplyQueuedOwnedObjectDeletions();
+
 	for (int i = 0; i < c_MaxOpenFiles; ++i) {
 		FileClose(i);
 	}
@@ -1038,6 +1045,7 @@ void LuaStateWrapper::Update() {
 
 void LuaStateWrapper::StepGarbageCollection() {
 	std::lock_guard<std::recursive_mutex> lock(m_Mutex);
+	PROFILE_SCOPE("Lua Garbage Collection");
 
 	size_t heapSize = GetHeapSize();
 	if (m_HeapSizeAfterGarbageCollectionStep != 0) {
@@ -1479,6 +1487,8 @@ void LuaMan::Update() {
 		PROFILE_SCOPE("LuaMan Update > GC Wait");
 		m_GarbageCollectionTask.wait();
 	}
+	// Delete Lua-owned objects the GC workers deferred, now that no GC run is in flight.
+	LuaBinding::ApplyQueuedOwnedObjectDeletions();
 
 	// Apply all deletions queued from lua
 	{
@@ -1503,9 +1513,19 @@ void LuaMan::StartAsyncGarbageCollection() {
 		m_GarbageCollectionTask.push_back(
 		    g_ThreadMan.GetPriorityThreadPool().submit([luaState]() {
 			    ZoneScopedN("Lua Garbage Collection");
+			    const bool previousGarbageCollectionWorker = LuaBinding::t_IsGarbageCollectionWorker;
+			    LuaBinding::t_IsGarbageCollectionWorker = true;
 			    luaState->StepGarbageCollection();
+			    LuaBinding::t_IsGarbageCollectionWorker = previousGarbageCollectionWorker;
 		    }));
 	}
+}
+
+void LuaMan::WaitForAsyncGarbageCollection() {
+	PROFILE_SCOPE("LuaMan Wait > GC Wait");
+	m_GarbageCollectionTask.wait();
+	// Delete Lua-owned objects the GC workers deferred, now that no GC run is in flight.
+	LuaBinding::ApplyQueuedOwnedObjectDeletions();
 }
 
 void LuaMan::ClearScriptTimings() {

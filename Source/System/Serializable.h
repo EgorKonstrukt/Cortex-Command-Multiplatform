@@ -4,6 +4,8 @@
 #include "Writer.h"
 
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <filesystem>
 
 namespace RTE {
@@ -24,11 +26,11 @@ namespace RTE {
 	const std::string& GetClassName() const override { return c_ClassName; }
 
 #define StartPropertyList(failureCase) \
-	static std::unordered_map<std::string, int> sm_Properties; \
+	static std::unordered_map<std::string_view, int> sm_Properties; \
 	static bool sm_Initialized = false; \
 	int jmpAddress = sm_Initialized ? -1 : -2; \
 	if (sm_Initialized) { \
-		auto itr = sm_Properties.find(std::string(propName)); \
+		auto itr = sm_Properties.find(propName); \
 		if (itr == sm_Properties.end()) { \
 			failureCase; \
 		} else { \
@@ -126,8 +128,8 @@ namespace RTE {
 		/// Sets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
 		/// Because we're often used as a parent for basic types (i.e, Vector, Matrix, Color), where we don't want to spend any time doing string construction we don't actually store this data here.
 		/// This just acts as an abstract base for child classes to implement.
-		/// @param newPosition A string containing the currently read file path and the line being read.
-		virtual void SetFormattedReaderPosition(const std::string& newPosition) {}
+		/// @param reader A Reader containing the currently read file path and the line being read.
+		virtual void SetFormattedReaderPosition(const Reader& reader) {}
 #pragma endregion
 
 #pragma region Operator Overloads

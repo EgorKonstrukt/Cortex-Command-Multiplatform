@@ -3,7 +3,16 @@
 #include "PresetMan.h"
 #include "DataModule.h"
 
+#include <unordered_map>
+
 namespace RTE {
+
+	namespace {
+		std::unordered_map<std::string, const Entity::ClassInfo*>& GetClassNameMap() {
+			static std::unordered_map<std::string, const Entity::ClassInfo*> s_ClassNameMap;
+			return s_ClassNameMap;
+		}
+	} // namespace
 
 	Entity::ClassInfo Entity::m_sClass("Entity");
 	Entity::ClassInfo* Entity::ClassInfo::s_ClassHead = 0;
@@ -21,6 +30,8 @@ namespace RTE {
 		m_IsOriginalPreset = false;
 		m_DefinedInModule = -1;
 		m_PresetDescription.clear();
+		m_FormattedReaderFilePath.clear();
+		m_FormattedReaderLine = 0;
 		m_Groups.clear();
 		m_RandomWeight = 100;
 	}
@@ -163,6 +174,21 @@ namespace RTE {
 		return "";
 	}
 
+	std::string Entity::GetFormattedReaderPosition() const {
+		if (m_FormattedReaderFilePath.empty() && m_FormattedReaderLine == 0) {
+			return "";
+		}
+		return "in file " + m_FormattedReaderFilePath + " on line " + std::to_string(m_FormattedReaderLine);
+	}
+
+	void Entity::SetFormattedReaderPosition(const Reader& reader) {
+		const std::string& currentFilePath = reader.GetCurrentFilePath();
+		if (m_FormattedReaderFilePath != currentFilePath) {
+			m_FormattedReaderFilePath = currentFilePath;
+		}
+		m_FormattedReaderLine = reader.GetCurrentFileLineNumber();
+	}
+
 	bool Entity::MigrateToModule(int whichModule) {
 		if (m_DefinedInModule == whichModule) {
 			return false;
@@ -203,6 +229,7 @@ namespace RTE {
 	    m_NewInstance(newFunc),
 	    m_NextClass(s_ClassHead) {
 		s_ClassHead = this;
+		GetClassNameMap()[m_Name] = this;
 
 		m_AllocatedPool.clear();
 		m_PoolAllocBlockCount = (allocBlockCount > 0) ? allocBlockCount : 10;
@@ -220,12 +247,9 @@ namespace RTE {
 		if (name.empty() || name == "None") {
 			return 0;
 		}
-		for (const ClassInfo* itr = s_ClassHead; itr != 0; itr = itr->m_NextClass) {
-			if (itr->GetName() == name) {
-				return itr;
-			}
-		}
-		return 0;
+		const std::unordered_map<std::string, const ClassInfo*>& classNameMap = GetClassNameMap();
+		std::unordered_map<std::string, const ClassInfo*>::const_iterator itr = classNameMap.find(name);
+		return (itr != classNameMap.end()) ? itr->second : nullptr;
 	}
 
 	void Entity::ClassInfo::FillAllPools(int fillAmount) {

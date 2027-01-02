@@ -30,21 +30,22 @@ void LoadingScreen::Clear() {
 }
 
 void LoadingScreen::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool progressReportDisabled) {
-	GUIControlManager loadingScreenManager;
-	RTEAssert(loadingScreenManager.Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "LoadingScreenSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/LoadingScreenSkin.ini");
-	loadingScreenManager.Load("Base.rte/GUIs/LoadingGUI.ini");
-
-	g_WindowMan.ClearBackbuffer();
+	const bool useProgressReport = !progressReportDisabled && !System::IsInHeadlessMode();
 
 	int loadingSplashOffset = 0;
-	if (!progressReportDisabled) {
+	if (useProgressReport) {
+		GUIControlManager loadingScreenManager;
+		RTEAssert(loadingScreenManager.Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "LoadingScreenSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/LoadingScreenSkin.ini");
+		loadingScreenManager.Load("Base.rte/GUIs/LoadingGUI.ini");
 		CreateProgressReportListbox(&loadingScreenManager);
 		loadingSplashOffset = m_ProgressListboxPosX / 4;
 	}
+
+	g_WindowMan.ClearBackbuffer();
 	CreateLoadingSplash(loadingSplashOffset);
 	DrawLoadingSplash();
 
-	if (!progressReportDisabled) {
+	if (useProgressReport) {
 		draw_sprite(g_FrameMan.GetBackBuffer32(), m_ProgressListboxBitmap, m_ProgressListboxPosX, m_ProgressListboxPosY);
 
 		// Now recreate the loading splash without the offset. This one will be reused in Activity restarting.

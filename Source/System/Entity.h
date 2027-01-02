@@ -10,9 +10,9 @@
 // Concoction based on:
 // https://stackoverflow.com/questions/34813412/how-to-detect-if-building-with-address-sanitizer-when-building-with-gcc-4-8#78444624
 #if defined(__has_feature) // MSVC doesn't have this
-#   if __has_feature(address_sanitizer) // for Clang
-#       define __SANITIZE_ADDRESS__ // GCC and MSVC already set this
-#   endif
+#if __has_feature(address_sanitizer) // for Clang
+#define __SANITIZE_ADDRESS__ // GCC and MSVC already set this
+#endif
 #endif
 
 namespace RTE {
@@ -294,11 +294,11 @@ namespace RTE {
 #pragma region Logging
 		/// Gets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
 		/// @return A string containing the currently read file path and the line being read.
-		const std::string& GetFormattedReaderPosition() const { return m_FormattedReaderPosition; }
+		std::string GetFormattedReaderPosition() const;
 
 		/// Sets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
-		/// @param newPosition A string containing the currently read file path and the line being read.
-		void SetFormattedReaderPosition(const std::string& newPosition) override { m_FormattedReaderPosition = newPosition; }
+		/// @param reader A Reader containing the currently read file path and the line being read.
+		void SetFormattedReaderPosition(const Reader& reader) override;
 #pragma endregion
 
 #pragma region Virtual Override Methods
@@ -376,7 +376,8 @@ namespace RTE {
 
 		std::string m_PresetName; //!< The name of the Preset data this was cloned from, if any.
 		std::string m_PresetDescription; //!< The description of the preset in user friendly plain text that will show up in menus etc.
-		std::string m_FormattedReaderPosition; //!< A string containing the file path and the line we were read from. Formatted to be used for logging.
+		std::string m_FormattedReaderFilePath; //!< The file path we were last read from. Used to lazily format the reader position for logging.
+		int m_FormattedReaderLine = 0; //!< The line we were last read from. Used to lazily format the reader position for logging.
 
 		bool m_IsOriginalPreset; //!< Whether this is to be added to the PresetMan as an original preset instance.
 		int m_DefinedInModule; //!< The DataModule ID that this was successfully added to at some point. -1 if not added to anything yet.

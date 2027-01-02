@@ -3,8 +3,43 @@
 #include "LuaBridgeDefinitions.h"
 
 #include <mutex>
+#include <vector>
 
 using namespace RTE;
+
+namespace RTE::LuaBinding {
+
+	thread_local bool t_IsGarbageCollectionWorker = false;
+
+	namespace {
+
+		struct DeferredOwnedObjectDeletion {
+			void* Object;
+			void (*Deleter)(void*);
+		};
+
+		std::vector<DeferredOwnedObjectDeletion> s_QueuedOwnedObjectDeletions;
+		std::mutex s_QueuedOwnedObjectDeletionsMutex;
+
+	} // namespace
+
+	void QueueDeferredOwnedObjectDeletion(void* object, void (*deleter)(void*)) {
+		std::lock_guard<std::mutex> guard(s_QueuedOwnedObjectDeletionsMutex);
+		s_QueuedOwnedObjectDeletions.push_back({object, deleter});
+	}
+
+	void ApplyQueuedOwnedObjectDeletions() {
+		std::vector<DeferredOwnedObjectDeletion> queuedDeletions;
+		{
+			std::lock_guard<std::mutex> guard(s_QueuedOwnedObjectDeletionsMutex);
+			queuedDeletions.swap(s_QueuedOwnedObjectDeletions);
+		}
+		for (const DeferredOwnedObjectDeletion& deletion: queuedDeletions) {
+			deletion.Deleter(deletion.Object);
+		}
+	}
+
+} // namespace RTE::LuaBinding
 
 // With multithreaded Lua, objects can be destructed from multiple threads at once.
 // Releasing a Lua reference pokes at the Lua state it belongs to, and the object being deleted by one thread might belong to a Lua state that another thread is running.
