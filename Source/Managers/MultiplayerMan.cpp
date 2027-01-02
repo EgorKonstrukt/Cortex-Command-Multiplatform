@@ -4,6 +4,7 @@
 #include "ConsoleMan.h"
 #include "DeterminismChecker.h"
 #include "GameVersion.h"
+#include "LuaMan.h"
 #include "ModManifest.h"
 #include "ModSync.h"
 #include "NetConnection.h"
@@ -2787,6 +2788,20 @@ namespace RTE {
 			return true;
 		}
 
+		/// Returns an empty string when the local LuaMan threaded Lua state count matches what a network match requires,
+		/// otherwise a visible error detail explaining how to reset the local settings instead of aborting at activity start.
+		std::string LocalLuaStateCountError(int requiredLuaStates) const {
+			if (!g_LuaMan.IsInitialized()) {
+				return std::string();
+			}
+			const int expectedLuaStates = LuaMan::GetClampedLuaStateCount(requiredLuaStates >= 0 ? requiredLuaStates : SimConfig::c_DeterministicLuaStateCount);
+			const int localLuaStates = static_cast<int>(g_LuaMan.GetThreadedScriptStates().size());
+			if (localLuaStates == expectedLuaStates) {
+				return std::string();
+			}
+			return "network matches require " + std::to_string(expectedLuaStates) + " threaded Lua states but LuaMan initialized " + std::to_string(localLuaStates) + "; reset NumberOfLuaStatesOverride to -1 and disable Lua debugging";
+		}
+
 		void FailLobbyStart(const std::string& detail) {
 			if (!Config.LobbyMode) {
 				SetFatal(detail);
@@ -4357,6 +4372,11 @@ namespace RTE {
 					return false;
 				}
 			}
+			const std::string luaStateError = LocalLuaStateCountError(SimConfig::c_DeterministicLuaStateCount);
+			if (!luaStateError.empty()) {
+				FailLobbyStart(luaStateError);
+				return false;
+			}
 			TotalSlots = totalSlots;
 			DesiredHumans = humans;
 			StartConfig = NetProtocol::StartConfigMessage();
@@ -4378,13 +4398,15 @@ namespace RTE {
 			}
 			StartConfig.ModManifestDigest = LocalManifest.Digest;
 			SimConfig config = SimConfig::IsAnyFrozen() ? SimConfig::GetActive() : SimConfig::CaptureFromCurrentSettings();
+			// Network matches always run the deterministic threaded Lua state layout regardless of host-local settings.
+			config.NumberOfLuaStatesOverride = SimConfig::c_DeterministicLuaStateCount;
 			config.Normalize();
-			if (config.NumberOfLuaStatesOverride < 0) {
-				config.NumberOfLuaStatesOverride = SimConfig::c_DeterministicLuaStateCount;
-				config.Normalize();
-			}
 			if (!config.Validate()) {
 				SetFatal("invalid host simulation config");
+				return false;
+			}
+			if (g_LuaMan.IsInitialized() && g_LuaMan.GetInitializedSeedOffset() != config.SeedOffset) {
+				FailLobbyStart("host seed " + std::to_string(config.SeedOffset) + " != local launch seed " + std::to_string(g_LuaMan.GetInitializedSeedOffset()) + "; launch all peers with the same -seed");
 				return false;
 			}
 			StartConfig.MatchSimConfig = config;
@@ -5400,8 +5422,18 @@ namespace RTE {
 						SetFatal("local slot missing from host roster");
 						return;
 					}
+					const std::string luaStateError = LocalLuaStateCountError(config.MatchSimConfig.NumberOfLuaStatesOverride);
+					if (!luaStateError.empty()) {
+						SetFatal(luaStateError);
+						return;
+					}
 					if (SimConfig::IsLaunchPrepared() && SimConfig::GetActive().SeedOffset != config.Seed) {
 						const uint32_t localSeed = SimConfig::GetActive().SeedOffset;
+						SetFatal("host seed " + std::to_string(config.Seed) + " != local launch seed " + std::to_string(localSeed) + "; launch all peers with the same -seed");
+						return;
+					}
+					if (g_LuaMan.IsInitialized() && g_LuaMan.GetInitializedSeedOffset() != config.Seed) {
+						const uint32_t localSeed = g_LuaMan.GetInitializedSeedOffset();
 						SetFatal("host seed " + std::to_string(config.Seed) + " != local launch seed " + std::to_string(localSeed) + "; launch all peers with the same -seed");
 						return;
 					}
@@ -7169,6 +7201,15 @@ bool MultiplayerMan::StartJoiningLobby(const LobbyJoinConfig& config) {
 	if (config.Password.size() > NetCrypto::c_MaxPasswordBytes) {
 		impl.LobbyFailure = LobbyFailureReason::ProtocolError;
 		impl.LobbyErrorDetail = "password must be at most " + std::to_string(NetCrypto::c_MaxPasswordBytes) + " bytes";
+		impl.ErrorDetail = impl.LobbyErrorDetail;
+		impl.LobbyUiState = LobbyState::Error;
+		impl.ZeroPassword();
+		return false;
+	}
+	const std::string luaStateError = impl.LocalLuaStateCountError(SimConfig::c_DeterministicLuaStateCount);
+	if (!luaStateError.empty()) {
+		impl.LobbyFailure = LobbyFailureReason::Refused;
+		impl.LobbyErrorDetail = luaStateError;
 		impl.ErrorDetail = impl.LobbyErrorDetail;
 		impl.LobbyUiState = LobbyState::Error;
 		impl.ZeroPassword();

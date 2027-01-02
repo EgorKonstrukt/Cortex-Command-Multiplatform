@@ -359,7 +359,10 @@ int LuaMan::GetClampedLuaStateCount(int luaStateCount) {
 void LuaMan::Initialize() {
 	m_MasterScriptState.Initialize();
 
-	int luaStateCount = std::thread::hardware_concurrency();
+	// Default to the deterministic threaded Lua state count instead of hardware concurrency: UI-launched network lobby
+	// matches thaw SimConfig from the host after managers initialize and require exactly this count (4), and deterministic
+	// benchmarks already use it, so default launches stay net-lobby compatible without reading hardware concurrency.
+	int luaStateCount = SimConfig::c_DeterministicLuaStateCount;
 	if (SimConfig::IsAnyFrozen()) {
 		if (g_SettingsMan.EnableLuaDebugging()) {
 			RTEAbort("Frozen deterministic SimConfig cannot run with EnableLuaDebugging enabled because debugging disables threaded Lua states!");
