@@ -16,6 +16,7 @@
 #include <cstring>
 #include <execution>
 #include <limits>
+#include <unordered_set>
 
 using namespace RTE;
 
@@ -128,7 +129,7 @@ namespace {
 		}
 		return result;
 	}
-}
+} // namespace
 
 RTE::PathNode::PathNode(const Vector& pos) :
     Pos(pos) {
@@ -138,6 +139,11 @@ RTE::PathNode::PathNode(const Vector& pos) :
 		AdjacentNodes[i] = nullptr;
 		AdjacentNodeBlockingMaterials[i] = outOfBounds; // Costs are infinite unless recalculated as otherwise.
 	}
+}
+
+std::mutex& PathFinder::GetTerrainMaterialAccessMutex() {
+	static std::mutex mutex;
+	return mutex;
 }
 
 PathFinder::PathFinder(int nodeDimension) {
@@ -155,6 +161,7 @@ void PathFinder::Clear() {
 	m_Offset = Vector();
 	m_CurrentPathingRequests.store(0);
 	m_CostRevision.store(0);
+	m_PendingNodeUpdates.clear();
 	{
 		std::lock_guard<std::mutex> lock(m_PathCacheMutex);
 		m_PathCache.clear();
@@ -250,7 +257,9 @@ int PathFinder::CalculatePath(Vector start, Vector end, std::list<Vector>& pathR
 		s_JumpHeightVertical = INT_MAX;
 		s_JumpHeightDiagonal = INT_MAX;
 	} else {
-		// Assume at least 1 so automovers work a bit better
+		// Always allow at least a one-cell upward step so non-jumping actors can traverse single-tile steps and ramps.
+		// Climbing beyond one cell is still limited by the actual jump reach. The pre-existing jumpHeight unit conversion
+		// assumptions are intentionally left unchanged here rather than refactored.
 		s_JumpHeightVertical = std::max(1, static_cast<int>(jumpHeight / (m_NodeDimension * c_MPP)));
 		s_JumpHeightDiagonal = std::max(1, static_cast<int>((jumpHeight * 0.7F) / (m_NodeDimension * c_MPP)));
 	}
@@ -417,11 +426,27 @@ int PathFinder::SolvePath(int startNodeId, int endNodeId, float& totalCostResult
 		if (!material) {
 			return false;
 		}
+		if (!blockUndiggableMaterials) {
+			// Flying path requests treat all materials as passable.
+			return true;
+		}
 		const int index = material->GetIndex();
-		return !blockUndiggableMaterials || index == MaterialColorKeys::g_MaterialAir || index == MaterialColorKeys::g_MaterialDoor || material->GetIntegrity() <= digStrength;
+		if (index == MaterialColorKeys::g_MaterialAir) {
+			return true;
+		}
+		if (index == MaterialColorKeys::g_MaterialDoor) {
+			// The requesting team's own doors are temporarily erased from the material layer while its pathfinder graph is
+			// built/updated (Scene::ResetPathFinding and Scene::UpdatePathFinding). Any door material left in this graph
+			// belongs to another team (or is neutral) and must not be assumed open, so block it rather than routing paths
+			// through locked doors.
+			return false;
+		}
+		return material->GetIntegrity() <= digStrength;
 	};
 	auto materialCost = [digStrength](const Material* material) {
 		float strength = material->GetIntegrity();
+		// Doors remaining in the graph are blocked by isEdgePassable; flying requests still pass over them, so keep
+		// their original cheap transition cost instead of multiplying them like impassable terrain.
 		if (strength > digStrength && material->GetIndex() != MaterialColorKeys::g_MaterialDoor) {
 			strength *= 1000.0F;
 		}
@@ -465,7 +490,7 @@ int PathFinder::SolvePath(int startNodeId, int endNodeId, float& totalCostResult
 	HeapPush(workspace.Heap, {heuristic(nodes[startNodeId].Pos), 0.0F, startNodeId});
 
 	const float diagonalCost = 1.4F;
-	const float extraUpCost = 3.0F;
+	const float extraUpCost = 1.0F;
 
 	while (!workspace.Heap.empty()) {
 		const PathWorkspace::HeapEntry current = HeapPop(workspace.Heap);
@@ -537,59 +562,59 @@ int PathFinder::SolvePath(int startNodeId, int endNodeId, float& totalCostResult
 			}
 
 			if (s_JumpHeight < FLT_MAX) {
-				// Jumping vertically
+				// Jumping vertically. Digging is gated by isEdgePassable so the request's real s_DigStrength is honored.
 				const PathNode* jumpNode = &node;
 				float totalCost = 0.0F;
 				for (int i = 0; i < s_JumpHeightVertical; ++i) {
-					if (jumpNode->Up == nullptr || !jumpNode->Up->m_Navigable || jumpNode->UpMaterial == nullptr || jumpNode->UpMaterial->GetIntegrity() > c_PathFindingDefaultDigStrength || !isEdgePassable(jumpNode->UpMaterial)) {
+					if (jumpNode->Up == nullptr || !jumpNode->Up->m_Navigable || !isEdgePassable(jumpNode->UpMaterial)) {
 						break;
 					}
 					const float f = i + 2;
-					const float extraJumpCost = f * f * 0.5F;
+					const float extraJumpCost = f * 0.5F;
 					totalCost += 1.0F + extraUpCost + extraJumpCost + (materialCost(jumpNode->UpMaterial) * 3.0F);
 					relax(jumpNode->Up, totalCost);
 					jumpNode = jumpNode->Up;
 				}
 
-				// Jumping diagonally
-				if (node.UpRight != nullptr && node.UpRight->m_Navigable && node.UpRightMaterial != nullptr && isEdgePassable(node.UpRightMaterial) && node.UpRightMaterial->GetIntegrity() <= c_PathFindingDefaultDigStrength && !isInNoGrav && canTakeDiagonal(node.RightMaterial, node.UpMaterial)) {
-					const PathNode* jumpNodeDiag = node.UpRight;
-					float totalDiagonalCost = diagonalCost + (extraUpCost * diagonalCost) + (materialCost(node.UpRightMaterial) * diagonalCost * 3.0F);
+				// Jumping diagonally, limited to the same jump reach as vertical jumps (at least one cell), so arbitrary climbing is not allowed.
+				if (allowDiagonal) {
+					const PathNode* jumpNodeDiag = &node;
+					float totalDiagonalCost = 0.0F;
 					for (int i = 0; i < s_JumpHeightDiagonal; ++i) {
-						if (jumpNodeDiag->UpRight == nullptr || !jumpNodeDiag->UpRight->m_Navigable || jumpNodeDiag->UpRightMaterial == nullptr || jumpNodeDiag->UpRightMaterial->GetIntegrity() > c_PathFindingDefaultDigStrength || !isEdgePassable(jumpNodeDiag->UpRightMaterial) || !canTakeDiagonal(jumpNodeDiag->RightMaterial, jumpNodeDiag->UpMaterial)) {
+						if (jumpNodeDiag->UpRight == nullptr || !jumpNodeDiag->UpRight->m_Navigable || !isEdgePassable(jumpNodeDiag->UpRightMaterial) || !canTakeDiagonal(jumpNodeDiag->RightMaterial, jumpNodeDiag->UpMaterial)) {
 							break;
 						}
 						const float f = i + 2;
-						const float extraJumpCost = f * f * 0.5F;
+						const float extraJumpCost = f * 0.5F;
 						totalDiagonalCost += diagonalCost + (extraUpCost * diagonalCost) + (extraJumpCost * diagonalCost) + (materialCost(jumpNodeDiag->UpRightMaterial) * diagonalCost * 3.0F);
 						relax(jumpNodeDiag->UpRight, totalDiagonalCost);
 						jumpNodeDiag = jumpNodeDiag->UpRight;
 					}
-				}
-				if (node.LeftUp != nullptr && node.LeftUp->m_Navigable && node.LeftUpMaterial != nullptr && isEdgePassable(node.LeftUpMaterial) && node.LeftUpMaterial->GetIntegrity() <= c_PathFindingDefaultDigStrength && !isInNoGrav && canTakeDiagonal(node.LeftMaterial, node.UpMaterial)) {
-					const PathNode* jumpNodeDiag = node.LeftUp;
-					float totalDiagonalCost = diagonalCost + (extraUpCost * diagonalCost) + (materialCost(node.LeftUpMaterial) * diagonalCost * 3.0F);
+
+					jumpNodeDiag = &node;
+					totalDiagonalCost = 0.0F;
 					for (int i = 0; i < s_JumpHeightDiagonal; ++i) {
-						if (jumpNodeDiag->LeftUp == nullptr || !jumpNodeDiag->LeftUp->m_Navigable || jumpNodeDiag->LeftUpMaterial == nullptr || jumpNodeDiag->LeftUpMaterial->GetIntegrity() > c_PathFindingDefaultDigStrength || !isEdgePassable(jumpNodeDiag->LeftUpMaterial) || !canTakeDiagonal(jumpNodeDiag->LeftMaterial, jumpNodeDiag->UpMaterial)) {
+						if (jumpNodeDiag->LeftUp == nullptr || !jumpNodeDiag->LeftUp->m_Navigable || !isEdgePassable(jumpNodeDiag->LeftUpMaterial) || !canTakeDiagonal(jumpNodeDiag->LeftMaterial, jumpNodeDiag->UpMaterial)) {
 							break;
 						}
 						const float f = i + 2;
-						const float extraJumpCost = f * f * 0.5F;
+						const float extraJumpCost = f * 0.5F;
 						totalDiagonalCost += diagonalCost + (extraUpCost * diagonalCost) + (extraJumpCost * diagonalCost) + (materialCost(jumpNodeDiag->LeftUpMaterial) * diagonalCost * 3.0F);
 						relax(jumpNodeDiag->LeftUp, totalDiagonalCost);
 						jumpNodeDiag = jumpNodeDiag->LeftUp;
 					}
 				}
-			} else if (canMoveTo(node.Up, node.UpMaterial)) {
-				relax(node.Up, 1.0F + extraUpCost + (materialCost(node.UpMaterial) * 3.0F));
-			}
-
-			// Add cost for digging at 45 degrees and for digging upwards.
-			if (allowDiagonal && canMoveTo(node.UpRight, node.UpRightMaterial) && canTakeDiagonal(node.RightMaterial, node.UpMaterial)) {
-				relax(node.UpRight, diagonalCost * (1.0F + extraUpCost) + (materialCost(node.UpRightMaterial) * diagonalCost * 3.0F));
-			}
-			if (allowDiagonal && canMoveTo(node.LeftUp, node.LeftUpMaterial) && canTakeDiagonal(node.LeftMaterial, node.UpMaterial)) {
-				relax(node.LeftUp, diagonalCost * (1.0F + extraUpCost) + (materialCost(node.LeftUpMaterial) * diagonalCost * 3.0F));
+			} else {
+				// Flying actors can move upward freely, including diagonally.
+				if (canMoveTo(node.Up, node.UpMaterial)) {
+					relax(node.Up, 1.0F + extraUpCost + (materialCost(node.UpMaterial) * 3.0F));
+				}
+				if (allowDiagonal && canMoveTo(node.UpRight, node.UpRightMaterial) && canTakeDiagonal(node.RightMaterial, node.UpMaterial)) {
+					relax(node.UpRight, diagonalCost * (1.0F + extraUpCost) + (materialCost(node.UpRightMaterial) * diagonalCost * 3.0F));
+				}
+				if (allowDiagonal && canMoveTo(node.LeftUp, node.LeftUpMaterial) && canTakeDiagonal(node.LeftMaterial, node.UpMaterial)) {
+					relax(node.LeftUp, diagonalCost * (1.0F + extraUpCost) + (materialCost(node.LeftUpMaterial) * diagonalCost * 3.0F));
+				}
 			}
 		}
 	}
@@ -639,8 +664,12 @@ std::shared_ptr<volatile PathRequest> PathFinder::CalculatePathAsync(Vector star
 void PathFinder::RecalculateAllCosts() {
 	RTEAssert(g_SceneMan.GetScene(), "Scene doesn't exist or isn't loaded when recalculating PathFinder!");
 
-	// Deadlock until all path requests are complete
+	// Wait until all path requests are complete. Callers holding GetTerrainMaterialAccessMutex() must ensure no requests
+	// are active first, or a worker blocked in FindClosestNodeToPosition would deadlock with this wait.
 	while (m_CurrentPathingRequests.load() != 0) {};
+
+	// A full recalculation covers every node, so any previously deferred partial updates are obsolete.
+	m_PendingNodeUpdates.clear();
 
 	// I hate this copy, but fuck it.
 	std::vector<int> pathNodesIdsVec;
@@ -700,21 +729,17 @@ bool PathFinder::NodeIsOnSolidGround(const PathNode& node) const {
 
 bool PathFinder::IsMaterialPassable(const Material& material) const {
 	const int index = material.GetIndex();
-	return index == MaterialColorKeys::g_MaterialAir || index == MaterialColorKeys::g_MaterialDoor || material.GetIntegrity() <= s_DigStrength;
-}
-
-float PathFinder::GetMaterialTransitionCost(const Material& material) const {
-	float strength = material.GetIntegrity();
-
-	// Always treat doors as diggable.
-	if (strength > s_DigStrength && material.GetIndex() != MaterialColorKeys::g_MaterialDoor) {
-		strength *= 1000.0F;
+	if (index == MaterialColorKeys::g_MaterialDoor) {
+		// Door material must not disqualify a node center when snapping: own-team doors are erased only while building
+		// that team's graph, and actors standing in doorways still need to snap to their node. SolvePath keeps remaining
+		// door edges blocked separately.
+		return true;
 	}
-
-	return strength;
+	return index == MaterialColorKeys::g_MaterialAir || material.GetIntegrity() <= s_DigStrength;
 }
 
 RTE::PathNode* PathFinder::FindClosestNodeToPosition(const Vector& pos) const {
+	std::lock_guard<std::mutex> terrainMaterialLock(GetTerrainMaterialAccessMutex());
 	const int cellX = std::clamp(static_cast<int>(std::floor(pos.m_X / static_cast<float>(m_NodeDimension))), 0, m_GridWidth - 1);
 	const int cellY = std::clamp(static_cast<int>(std::floor(pos.m_Y / static_cast<float>(m_NodeDimension))), 0, m_GridHeight - 1);
 
@@ -806,7 +831,7 @@ bool PathFinder::UpdateNodeCosts(PathNode* node) const {
 		const Material* oldMat = oldMaterials[i];
 		const Material* newMat = node->AdjacentNodeBlockingMaterials[i];
 
-		// Check if the material strength is more than our delta, or if a door has appeared/disappeared (since we handle their costs in a special manner).
+		// Check if the material strength is more than our delta, or if a door has appeared/disappeared (doors are blocked and must invalidate the graph).
 		float delta = std::abs(oldMat->GetIntegrity() - newMat->GetIntegrity());
 		bool doorChanged = oldMat != newMat && (oldMat->GetIndex() == MaterialColorKeys::g_MaterialDoor || newMat->GetIndex() == MaterialColorKeys::g_MaterialDoor);
 		if (delta > c_NodeCostChangeEpsilon || doorChanged) {
@@ -923,6 +948,32 @@ bool PathFinder::UpdateNodeList(const std::vector<int>& nodeVec) {
 	return anyChange;
 }
 
+bool PathFinder::UpdateNodeListWhenIdle(const std::vector<int>& nodeVec) {
+	if (nodeVec.empty()) {
+		return false;
+	}
+	// Only queue here; callers re-check idleness under the terrain material lock and then apply it via
+	// FlushPendingNodeUpdates. SolvePath reads node adjacency and material pointers directly, so never mutate them here.
+	m_PendingNodeUpdates.insert(m_PendingNodeUpdates.end(), nodeVec.begin(), nodeVec.end());
+	if (m_PendingNodeUpdates.size() > m_NodeGrid.size()) {
+		std::sort(m_PendingNodeUpdates.begin(), m_PendingNodeUpdates.end());
+		m_PendingNodeUpdates.erase(std::unique(m_PendingNodeUpdates.begin(), m_PendingNodeUpdates.end()), m_PendingNodeUpdates.end());
+	}
+	return false;
+}
+
+bool PathFinder::FlushPendingNodeUpdates() {
+	if (m_PendingNodeUpdates.empty() || m_CurrentPathingRequests.load() != 0) {
+		return false;
+	}
+
+	std::vector<int> nodeVec;
+	nodeVec.swap(m_PendingNodeUpdates);
+	std::sort(nodeVec.begin(), nodeVec.end());
+	nodeVec.erase(std::unique(nodeVec.begin(), nodeVec.end()), nodeVec.end());
+	return UpdateNodeList(nodeVec);
+}
+
 void PathFinder::MarkBoxNavigable(Box box, bool navigable) {
 	std::vector<int> pathNodesInBox = GetNodeIdsInBox(box);
 	if (pathNodesInBox.size() >= 512) {
@@ -1032,7 +1083,7 @@ void PathFinder::DebugRender(BITMAP* targetBitmap, const Vector& targetPos, int 
 			return false;
 		}
 		const int index = material->GetIndex();
-		return index == MaterialColorKeys::g_MaterialAir || index == MaterialColorKeys::g_MaterialDoor || material->GetIntegrity() <= c_PathFindingDefaultDigStrength;
+		return index == MaterialColorKeys::g_MaterialAir || (index != MaterialColorKeys::g_MaterialDoor && material->GetIntegrity() <= c_PathFindingDefaultDigStrength);
 	};
 
 	const int cellSize = std::max(1, static_cast<int>(std::round(cellPixels)));
@@ -1050,7 +1101,6 @@ void PathFinder::DebugRender(BITMAP* targetBitmap, const Vector& targetPos, int 
 			if (!node.m_Navigable) {
 				color = g_RedColor;
 			} else {
-				bool anyDoor = false;
 				bool anyDiggable = false;
 				bool anyBlocked = false;
 				for (const Material* material: node.AdjacentNodeBlockingMaterials) {
@@ -1059,7 +1109,7 @@ void PathFinder::DebugRender(BITMAP* targetBitmap, const Vector& targetPos, int 
 					}
 					const int materialIndex = material->GetIndex();
 					if (materialIndex == MaterialColorKeys::g_MaterialDoor) {
-						anyDoor = true;
+						anyBlocked = true;
 					} else if (materialIndex != MaterialColorKeys::g_MaterialAir) {
 						if (material->GetIntegrity() > c_PathFindingDefaultDigStrength) {
 							anyBlocked = true;
@@ -1071,10 +1121,8 @@ void PathFinder::DebugRender(BITMAP* targetBitmap, const Vector& targetPos, int 
 				const int centerMaterialPixel = g_SceneMan.GetTerrain()->GetMaterialPixel(node.Pos.GetFloorIntX(), node.Pos.GetFloorIntY());
 				const Material* centerMaterial = g_SceneMan.GetMaterialFromID(centerMaterialPixel);
 				const bool centerBlocked = centerMaterial && !materialPassable(centerMaterial);
-				if (centerBlocked || (anyBlocked && !anyDoor)) {
+				if (centerBlocked || anyBlocked) {
 					color = g_RedColor;
-				} else if (anyDoor) {
-					color = g_WhiteColor;
 				} else if (anyDiggable) {
 					color = g_YellowGlowColor;
 				}

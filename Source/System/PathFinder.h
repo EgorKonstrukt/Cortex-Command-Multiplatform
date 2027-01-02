@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <functional>
@@ -136,6 +137,29 @@ namespace RTE {
 		/// @return Whether any PathNode costs changed.
 		bool UpdateNodeList(const std::vector<int>& nodeVec);
 
+		/// Queues a set of PathNodes to be applied later, when this PathFinder is idle. Never applies the update itself.
+		/// Callers must apply deferred updates via FlushPendingNodeUpdates while holding the terrain material lock and after confirming no async requests are active.
+		/// @note Must only be called from the main thread.
+		/// @param nodeVec The set of PathNode IDs to queue.
+		/// @return Always false, since the update is deferred.
+		bool UpdateNodeListWhenIdle(const std::vector<int>& nodeVec);
+
+		/// Applies any queued node updates if this PathFinder has no active async pathing requests.
+		/// @note Must only be called from the main thread, with the terrain material lock held and no active async requests.
+		/// @return Whether any PathNode costs changed.
+		bool FlushPendingNodeUpdates();
+
+		/// Whether this PathFinder has node cost updates waiting for its active async pathing requests to finish.
+		/// @note Must only be called from the main thread.
+		/// @return Whether deferred node updates are pending.
+		bool HasPendingNodeUpdates() const { return !m_PendingNodeUpdates.empty(); }
+
+		/// Gets the mutex serializing temporary terrain door-material overrides with path requests reading terrain material pixels.
+		/// Lock order is terrain material mutex, then m_PathCacheMutex. Async workers take this mutex only inside FindClosestNodeToPosition and release it before taking m_PathCacheMutex.
+		/// Never wait for active pathing requests while holding this mutex.
+		/// @return The shared terrain material access mutex.
+		static std::mutex& GetTerrainMaterialAccessMutex();
+
 		/// Returns whether two position represent the same path nodes.
 		/// @param pos1 First coordinates to compare.
 		/// @param pos2 Second coordinates to compare.
@@ -245,6 +269,7 @@ namespace RTE {
 		mutable std::atomic<uint64_t> m_CostRevision; //!< Incremented whenever any node cost changes, invalidating cached paths.
 		mutable std::mutex m_PathCacheMutex; //!< Guards the path result cache.
 		mutable std::unordered_map<PathCacheKey, PathCacheEntry, PathCacheKeyHash> m_PathCache; //!< Caches recently solved paths so repeated requests (e.g. AI item scans) are nearly free.
+		std::vector<int> m_PendingNodeUpdates; //!< PathNode IDs whose costs changed while async pathing requests were active; applied once the PathFinder is idle.
 
 #pragma region Path Cost Updates
 		/// Solves the path between two node IDs with a flat-array A* search.
@@ -276,14 +301,10 @@ namespace RTE {
 		/// @return Whether the node is on solid ground.
 		bool NodeIsOnSolidGround(const PathNode& node) const;
 
-		/// Gets the cost for transitioning through this Material.
-		/// @param material The Material to get the transition cost for.
-		/// @return The transition cost for the Material.
-		float GetMaterialTransitionCost(const Material& material) const;
-
-		/// Returns whether this Material can be passed by the current pathing agent, either by walking/jumping through it or by digging it.
+		/// Returns whether this Material is passable when snapping a position to a PathNode center.
+		/// Door material is always allowed for snapping because own-team doors are only erased while building a team's graph; graph edges still block remaining door material in SolvePath.
 		/// @param material The Material to check.
-		/// @return Whether the Material is passable.
+		/// @return Whether the Material is passable for node snapping.
 		bool IsMaterialPassable(const Material& material) const;
 
 		/// Finds the path node nearest to the given scene position whose center is not inside impassable material, falling back to the nearest node if none is.

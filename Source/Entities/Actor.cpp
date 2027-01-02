@@ -1076,6 +1076,10 @@ void Actor::SetPieMenu(PieMenu* newPieMenu) {
 }
 
 void Actor::OnNewMovePath() {
+	// Use the scene pathfinder's actual grid size; the setting can change after the scene built its path grid.
+	Scene* currentScene = g_SceneMan.GetScene();
+	const int pathFinderGridNodeSize = currentScene ? currentScene->GetPathFinderNodeDimension(static_cast<Activity::Teams>(m_Team)) : SCENEGRIDSIZE;
+
 	if (!m_MovePath.empty()) {
 		// Remove the first one; it's our exact position.
 		m_PrevPathTarget = m_MovePath.front();
@@ -1091,7 +1095,7 @@ void Actor::OnNewMovePath() {
 			const Vector toSecond = g_SceneMan.ShortestDistance(m_Pos, secondWaypoint, false);
 			const float firstDistance = toFirst.GetMagnitude();
 			const float backwardDot = (toFirst.m_X * toSecond.m_X) + (toFirst.m_Y * toSecond.m_Y);
-			if (firstDistance < m_MoveProximityLimit * 0.75F || (backwardDot < 0.0F && firstDistance < static_cast<float>(g_SettingsMan.GetPathFinderGridNodeSize()) * 1.75F)) {
+			if (firstDistance < m_MoveProximityLimit * 0.75F || (backwardDot < 0.0F && firstDistance < static_cast<float>(pathFinderGridNodeSize) * 1.75F)) {
 				m_PrevPathTarget = m_MovePath.front();
 				m_MovePath.pop_front();
 			}
@@ -1113,7 +1117,7 @@ void Actor::OnNewMovePath() {
 	--finalItr;
 	for (std::list<Vector>::iterator lItr = m_MovePath.begin(); lItr != finalItr; ++lItr) {
 		const Vector rawPoint = *lItr;
-		const Vector snappedPoint = g_SceneMan.MovePointToGround(rawPoint, m_CharHeight * 0.2, 0, g_SettingsMan.GetPathFinderGridNodeSize() * 2.5f);
+		const Vector snappedPoint = g_SceneMan.MovePointToGround(rawPoint, m_CharHeight * 0.2, 0, static_cast<float>(pathFinderGridNodeSize) * 2.5f);
 		// Only snap points that move UP to standing height above a floor. Moving a high air waypoint
 		// DOWN toward a floor destroys the vertical clearance the coarse path grid chose around ledges
 		// and walls (e.g. a top-room exit waypoint dragged below a ceiling made actors run into the wall).

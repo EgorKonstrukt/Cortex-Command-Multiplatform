@@ -948,6 +948,14 @@ bool AHuman::EquipDiggingTool(bool doEquip) {
 float AHuman::EstimateDigStrength() const {
 	float maxPenetration = Actor::EstimateDigStrength();
 
+	// Constructor shots report a tiny penetration estimate even though Constructor.lua digs up to 200. Mirror the
+	// SharedBehaviors.GetActorDigStrength heuristic so pathfinding plans match the actor's actual digging capability.
+	// Check this before the detached FG-arm early return so back/inventory constructors still count.
+	constexpr float c_ConstructorDigStrength = 200.0F;
+	if (HasObjectInGroup("Tools - Constructors")) {
+		maxPenetration = std::max(maxPenetration, c_ConstructorDigStrength);
+	}
+
 	if (!(m_pFGArm && m_pFGArm->IsAttached())) {
 		return maxPenetration;
 	}
@@ -1471,9 +1479,9 @@ void AHuman::UpdateWalkAngle(AHuman::Layer whichLayer) {
 		const float maxAngleDegrees = 40.0F;
 		float terrainRotationDegs = std::clamp(angle, -maxAngleDegrees, maxAngleDegrees);
 
-		//const float fastMovementAngleReduction = 10.0F;
-		//const float ourMaxMovementSpeed = std::max(m_Paths[FGROUND][WALK].GetSpeed(), m_Paths[BGROUND][WALK].GetSpeed()) * 0.5F;
-		//float speedRotationDegs = Lerp(0.0F, ourMaxMovementSpeed, fastMovementAngleReduction, -fastMovementAngleReduction, m_Vel.m_X);
+		// const float fastMovementAngleReduction = 10.0F;
+		// const float ourMaxMovementSpeed = std::max(m_Paths[FGROUND][WALK].GetSpeed(), m_Paths[BGROUND][WALK].GetSpeed()) * 0.5F;
+		// float speedRotationDegs = Lerp(0.0F, ourMaxMovementSpeed, fastMovementAngleReduction, -fastMovementAngleReduction, m_Vel.m_X);
 		float speedRotationDegs = 0.0F; // TODO, this makes things stumble more although looks a bit better
 
 		Matrix walkAngle;
@@ -1530,7 +1538,7 @@ void AHuman::UpdateCrouching() {
 void AHuman::UpdateLimbPathSpeed() {
 	if (m_MovementState == WALK || m_MovementState == RUN || m_MovementState == CRAWL) {
 		float travelSpeedMultiplier = 1.0F;
-		
+
 		// If crouching, move at reduced speed
 		if (m_MovementState == WALK) {
 			travelSpeedMultiplier *= Lerp(0.0F, 1.0F, 1.0F, m_CrouchWalkSpeedMultiplier, m_CrouchAmount);
@@ -1793,7 +1801,7 @@ void AHuman::PreControllerUpdate() {
 		if (aimMag < 0.1F) {
 			aimMag = 1.0F;
 		}
-		
+
 		if (m_MovementState == WALK) {
 			aimMag *= 0.3F;
 		}
@@ -2596,7 +2604,7 @@ void AHuman::Update() {
 				float difference = crouchAngleAdjust - rotTarget;
 				rotTarget += Lerp(0.0F, 1.0F, 0.0F, difference, m_CrouchAmount);
 			}
-			
+
 			float rotDiff = rot - rotTarget;
 			if (std::abs(rotDiff) > c_PI * 0.75F) {
 				// We've h-flipped, so just snap to new orientation
@@ -2606,7 +2614,6 @@ void AHuman::Update() {
 				// TODO: make framerate independent
 				m_AngularVel = m_AngularVel * (0.98F - 0.06F * (m_Health / m_MaxHealth)) - (rotDiff * 0.5F);
 			}
-			
 		}
 	} else if (m_Status == UNSTABLE) {
 		float rotTarget = 0;

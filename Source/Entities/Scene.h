@@ -714,6 +714,11 @@ namespace RTE {
 		/// @return A reference to the pathfinder for the given team.
 		PathFinder& GetPathFinder(Activity::Teams team);
 
+		/// Gets the pathfinder node dimension for a given team, falling back to the default grid size if pathfinders are not initialized.
+		/// @param team The team whose pathfinder node dimension to get. Invalid teams fall back to the shared pathfinder.
+		/// @return The node dimension in pixels.
+		int GetPathFinderNodeDimension(Activity::Teams team) const;
+
 		/// Protected member variable and method declarations
 	protected:
 		// Member variables

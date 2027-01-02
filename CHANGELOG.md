@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed Scenario Activity team-tech selection cascading to Browncoats (`Endless War`, AI Battle): the config box now keeps a separate selected index, breaks on the first matching module, and falls back to the first item when no match exists.
 - Fixed the windowed multiplayer start crash when the game loop drew before an Activity/Scene loaded: `RunGameLoop`, `FrameMan::Draw`, and `CameraMan::Update` now skip drawing until an activity and scene terrain exist.
 - Fixed real-client lockstep input capture to read live hardware mouse/keyboard/gamepad state during forced capture (RAII-restored flag, mouse buttons honored in injected mode) instead of capturing the last applied input bundle.
+- Fixed pathfinding across multi-floor and long routes: vertical digging is gated by the request's real dig strength instead of the 35 default and `AHuman` reports 200 dig strength for Constructors; vertical and diagonal climb costs are linear and always allow a one-cell step; enemy and neutral doors are blocked instead of being treated as open; per-finder graph updates no longer stall behind active requests (the node budget is not divided by team count, and updates are deferred and applied under the terrain material lock once the finder is idle); door overrides and `ResetPathFinding` serialize on the terrain material lock after waiting for active requests; and path snapping/grid-size checks use the scene pathfinder's actual node dimension.
 
 ## [7.1.0] - 2026-12-31
 

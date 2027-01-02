@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <mutex>
 #include <shared_mutex>
 
 using namespace RTE;
@@ -2408,8 +2409,13 @@ int Scene::SetOwnerOfAllDoors(int team, int player) {
 }
 
 void Scene::ResetPathFinding() {
+	// Wait for all active requests before taking the terrain material lock: workers may block on that mutex inside
+	// FindClosestNodeToPosition, so waiting while holding it would deadlock.
+	BlockUntilAllPathingRequestsComplete();
+
 	GetPathFinder(Activity::Teams::NoTeam).RecalculateAllCosts();
 	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		std::lock_guard<std::mutex> terrainMaterialLock(PathFinder::GetTerrainMaterialAccessMutex());
 		g_MovableMan.OverrideMaterialDoors(true, team);
 		GetPathFinder(static_cast<Activity::Teams>(team)).RecalculateAllCosts();
 		g_MovableMan.OverrideMaterialDoors(false, team);
@@ -2425,6 +2431,7 @@ void Scene::BlockUntilAllPathingRequestsComplete() {
 void Scene::UpdatePathFinding() {
 	ZoneScoped;
 
+	// Per-finder node budget per call. Do not divide it by the team count or updates starve when many teams are active.
 	constexpr int nodeUpdatesPerCall = 100;
 	constexpr int maxUnupdatedMaterialAreas = 1000;
 
@@ -2434,34 +2441,67 @@ void Scene::UpdatePathFinding() {
 		BlockUntilAllPathingRequestsComplete();
 	}
 
-	// If any pathing requests are active, don't update things yet, wait till they're finished
-	// TODO: this can indefinitely block updates if pathing requests are made every frame. Figure out a solution for this
-	// Either force-complete pathing requests occasionally, or delay starting new pathing requests if we've not updated in a while
-	for (int team = Activity::Teams::NoTeam; team < Activity::Teams::MaxTeamCount; ++team) {
-		if (GetPathFinder(static_cast<Activity::Teams>(team)).GetCurrentPathingRequests() != 0) {
-			return;
-		};
+	// Apply updates that were deferred while a team pathfinder was solving an async request, once it is idle.
+	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+		PathFinder& pathFinder = GetPathFinder(static_cast<Activity::Teams>(team));
+		if (!pathFinder.HasPendingNodeUpdates()) {
+			continue;
+		}
+		// Re-check idleness under the terrain material lock so a request cannot race the pending flush or door override.
+		std::lock_guard<std::mutex> terrainMaterialLock(PathFinder::GetTerrainMaterialAccessMutex());
+		if (pathFinder.GetCurrentPathingRequests() != 0) {
+			continue;
+		}
+		// Remove the material representation of all doors of this team so we can navigate through them (they'll open for us).
+		g_MovableMan.OverrideMaterialDoors(true, team);
+		pathFinder.FlushPendingNodeUpdates();
+		// Place back the material representation of all doors of this team so they are as we found them.
+		g_MovableMan.OverrideMaterialDoors(false, team);
 	}
 
-	int nodesToUpdate = nodeUpdatesPerCall / g_ActivityMan.GetActivity()->GetTeamCount();
+	// SolvePath reads the shared graph's node adjacency and material pointers directly, so keep its terrain box queue
+	// untouched while it is busy and retry on the next call. Team pathfinders are skipped individually below instead of
+	// stalling every team's updates.
+	PathFinder& sharedPathFinder = GetPathFinder(Activity::Teams::NoTeam);
+	if (sharedPathFinder.GetCurrentPathingRequests() != 0) {
+		return;
+	}
+
+	int nodesToUpdate = nodeUpdatesPerCall;
 	if (m_pTerrain->GetUpdatedMaterialAreas().size() > maxUnupdatedMaterialAreas) {
 		// Our list of boxes is getting too big and a bit out of hand, so clear everything.
 		nodesToUpdate = std::numeric_limits<int>::max();
 	}
 
-	// Update our shared pathFinder
-	std::vector<int> updatedNodes = GetPathFinder(Activity::Teams::NoTeam).RecalculateAreaCosts(m_pTerrain->GetUpdatedMaterialAreas(), nodesToUpdate);
+	// Update our shared pathFinder under the terrain material lock and re-check idleness under the lock.
+	std::vector<int> updatedNodes;
+	{
+		std::lock_guard<std::mutex> terrainMaterialLock(PathFinder::GetTerrainMaterialAccessMutex());
+		if (sharedPathFinder.GetCurrentPathingRequests() != 0) {
+			return;
+		}
+		updatedNodes = sharedPathFinder.RecalculateAreaCosts(m_pTerrain->GetUpdatedMaterialAreas(), nodesToUpdate);
+	}
 	if (!updatedNodes.empty()) {
-		// Update each team's pathFinder
+		// Update each team's pathFinder. A finder with an active request defers its update until it is idle.
 		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
 			if (!g_ActivityMan.ActivityRunning() || !g_ActivityMan.GetActivity()->TeamActive(team)) {
+				continue;
+			}
+
+			PathFinder& pathFinder = GetPathFinder(static_cast<Activity::Teams>(team));
+			std::lock_guard<std::mutex> terrainMaterialLock(PathFinder::GetTerrainMaterialAccessMutex());
+			// Re-check idleness under the lock. If busy, queue the update; it is applied under the door override once idle.
+			if (pathFinder.GetCurrentPathingRequests() != 0) {
+				pathFinder.UpdateNodeListWhenIdle(updatedNodes);
 				continue;
 			}
 
 			// Remove the material representation of all doors of this team so we can navigate through them (they'll open for us).
 			g_MovableMan.OverrideMaterialDoors(true, team);
 
-			GetPathFinder(static_cast<Activity::Teams>(team)).UpdateNodeList(updatedNodes);
+			pathFinder.UpdateNodeList(updatedNodes);
+			pathFinder.FlushPendingNodeUpdates();
 
 			// Place back the material representation of all doors of this team so they are as we found them.
 			g_MovableMan.OverrideMaterialDoors(false, team);
@@ -2548,4 +2588,10 @@ PathFinder& Scene::GetPathFinder(Activity::Teams team) {
 
 	// Note - we use + 1 when getting pathfinders by index, because our shared NoTeam pathfinder occupies index 0, and the rest come after that.
 	return *m_pPathFinders[static_cast<int>(team) + 1];
+}
+
+int Scene::GetPathFinderNodeDimension(Activity::Teams team) const {
+	const int index = (team < Activity::NoTeam || team >= Activity::MaxTeamCount) ? 0 : static_cast<int>(team) + 1;
+	const PathFinder* pathFinder = m_pPathFinders[index].get();
+	return pathFinder ? pathFinder->GetNodeDimension() : SCENEGRIDSIZE;
 }
