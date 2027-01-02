@@ -20,6 +20,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version-check:
+    name: Version consistency check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version consistency
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/version.ps1 check
+
   clang-format:
     uses: ./.github/workflows/clang-format.yml
 

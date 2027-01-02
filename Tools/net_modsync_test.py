@@ -42,6 +42,19 @@ HOST_HELLO = b"hello from host mod v1\n"
 HOST_LUA = b"-- Phase 8 verified mod sync test script\nprint('mod sync ok')\n"
 CLIENT_OLD = b"client pre-existing different content\n"
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def read_game_version():
+    header = REPO_ROOT / "Source" / "System" / "GameVersion.h"
+    match = re.search(r'c_VersionString\s*=\s*"([^"]+)"', header.read_text(encoding="utf-8"))
+    if not match:
+        raise RuntimeError(f"Could not read c_VersionString from {header}")
+    return match.group(1)
+
+
+GAME_VERSION = read_game_version()
+
 _RESERVED_PORTS = set()
 _RESERVED_PORTS_LOCK = threading.Lock()
 
@@ -190,7 +203,7 @@ def create_host_module(mods_dir, hello=HOST_HELLO, lua=HOST_LUA):
         "\tDescription = Phase 8 verified mod sync test module\n"
         "\tAuthor = CCCP Test\n"
         "\tVersion = 1\n"
-        "\tSupportedGameVersion = 7.1.0\n"
+        f"\tSupportedGameVersion = {GAME_VERSION}\n"
     )
     (module_dir / "Index.ini").write_text(index)
     (module_dir / "Files" / "Hello.txt").write_bytes(hello)
@@ -394,7 +407,7 @@ def run_accept_case(exe, temp_dir, host_workdir, client_workdir, label, role, pr
     if preexisting_old:
         (target / "Files").mkdir(parents=True, exist_ok=True)
         (target / "Files" / "Hello.txt").write_bytes(CLIENT_OLD)
-        (target / "Index.ini").write_text("DataModule\n\tModuleName = Old Client Mod\n\tSupportedGameVersion = 7.1.0\n")
+        (target / "Index.ini").write_text(f"DataModule\n\tModuleName = Old Client Mod\n\tSupportedGameVersion = {GAME_VERSION}\n")
     settings_before = settings_client.read_text(errors="replace")
     if preexisting_old and "DisableMod" not in settings_before:
         raise AssertionError("test setup failed to seed DisableMod")
@@ -506,7 +519,7 @@ def create_minimal_module_fixture(root, name="BadLink.rte"):
         "\tDescription = Minimal fixture module for manifest failure scenario\n"
         "\tAuthor = CCCP Test\n"
         "\tVersion = 1\n"
-        "\tSupportedGameVersion = 7.1.0\n"
+        f"\tSupportedGameVersion = {GAME_VERSION}\n"
     )
     (module_dir / "Index.ini").write_text(index)
     (module_dir / "Files").mkdir(exist_ok=True)

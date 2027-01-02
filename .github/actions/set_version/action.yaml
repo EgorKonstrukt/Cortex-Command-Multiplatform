@@ -1,25 +1,14 @@
 name: 'Set Version'
-description: 'Updates all references to the current game version'
+description: 'Updates all version references from Source/System/GameVersion.h'
 inputs:
-  new_release_version: 
-    description: 'The new version string'
+  new_release_version:
+    description: 'The new strict x.y.z version string'
     required: true
 runs:
   using: "composite"
   steps:
-    - name: Set Constants.h GameVersion
-      run: sed -i -E '/c_VersionString = /s/"[^"]*"/"${{inputs.new_release_version}}"/' Source/System/GameVersion.h
-      shell: bash
-
-    - uses: actions/setup-python@v5
-
-    - name: Rewrite meson version
-      run: |
-        pip install meson
-        meson rewrite kwargs set project // version ${{ inputs.new_release_version }}
-      shell: bash
-
-    - name: Set Android default versionName
-      shell: bash
-      run: |
-        sed -i -E '/val androidVersionName = /s/\?: "[^"]*"$/?: "${{ inputs.new_release_version }}"/' android/app/build.gradle.kts
+    - name: Set version files
+      shell: pwsh
+      env:
+        NEW_RELEASE_VERSION: ${{ inputs.new_release_version }}
+      run: pwsh -NoProfile -File scripts/version.ps1 set "$env:NEW_RELEASE_VERSION" -MesonRelease

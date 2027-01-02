@@ -27,9 +27,34 @@ env:
   ANDROID_BUILD_TOOLS: "build-tools;36.0.0"
 
 jobs:
+  version-check:
+    name: Version consistency check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || github.sha }}
+
+      - name: Check version consistency
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag) -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            & pwsh -NoProfile -File scripts/version.ps1 check
+          } else {
+            & pwsh -NoProfile -File scripts/version.ps1 check -Tag $tag
+          }
+          exit $LASTEXITCODE
+
   windows:
     name: Windows build + baseline tests (MSBuild Final)
     runs-on: windows-latest
+    needs: version-check
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,6 +113,7 @@ jobs:
   linux:
     name: Linux build + release tar.gz (Meson)
     runs-on: ubuntu-24.04
+    needs: version-check
     steps:
       - uses: actions/checkout@v4
         with:
@@ -266,6 +292,7 @@ jobs:
   android:
     name: Android build (arm64-v8a + x86_64, release signed)
     runs-on: ubuntu-latest
+    needs: version-check
     outputs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
