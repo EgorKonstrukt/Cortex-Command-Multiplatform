@@ -413,17 +413,17 @@ void ScenarioActivityConfigGUI::ResetActivityConfigBox() {
 		std::string teamModule = m_SelectedActivity->GetTeamTech(team);
 		int teamModuleID = g_PresetMan.GetModuleID(teamModule);
 
+		int selectedIndex = 0;
 		if (teamModuleID != -1) {
 			auto items = m_TeamTechComboBoxes.at(team)->GetListPanel()->GetItemList();
 			for (int i = 0; i < items->size(); i++) {
 				if (teamModuleID == items->at(i)->m_ExtraIndex) {
-					teamModuleID = i;
+					selectedIndex = i;
+					break;
 				}
 			}
-			m_TeamTechComboBoxes.at(team)->SetSelectedIndex(teamModuleID);
-		} else {
-			m_TeamTechComboBoxes.at(team)->SetSelectedIndex(0);
 		}
+		m_TeamTechComboBoxes.at(team)->SetSelectedIndex(selectedIndex);
 
 		m_TeamTechComboBoxes.at(team)->SetEnabled(m_SelectedActivity->GetTeamTechSwitchEnabled(team));
 
